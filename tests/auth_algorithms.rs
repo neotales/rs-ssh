@@ -145,7 +145,10 @@ fn skipped_methods_and_real_refusals_have_distinct_server_failure_observations()
 #[test]
 fn rsa_uses_sha512_only_when_listed_and_falls_back_to_sha256_without_ext_info()
 -> Result<(), Box<dyn std::error::Error>> {
-    let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)?;
+    let private = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?;
     for (ext, strict, algorithms, expected) in [
         (true, true, &["rsa-sha2-512"][..], "rsa-sha2-512"),
         (true, false, &["rsa-sha2-512"][..], "rsa-sha2-512"),
@@ -194,7 +197,10 @@ fn every_supported_identity_curve_and_explicit_rsa512_authenticates()
         true,
         true,
     )?;
-    let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)?;
+    let private = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?;
     round_trip(
         PublicKeySigner::rsa_sha512(RsaAuthSigner::from_private_key(private)?),
         &["rsa-sha2-512"],
@@ -259,8 +265,8 @@ fn agents_use_negotiated_rsa_flags_and_all_ecdsa_names_and_reject_mislabeled_pro
 -> Result<(), Box<dyn std::error::Error>> {
     use neotales_ssh::ecdsa_hostkey::{EcdsaP384Signer, EcdsaP521Signer, EcdsaSigner};
     for mismatch in [false, true] {
-        let signer = RsaAuthSigner::from_private_key(rsa::RsaPrivateKey::new(
-            &mut rsa::rand_core::OsRng,
+        let signer = RsaAuthSigner::from_private_key(rsa::PrivateKey::new(
+            &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
             1024,
         )?)?;
         let blob = signer.public_key_blob().to_vec();

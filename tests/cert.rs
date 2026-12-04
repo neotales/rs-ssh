@@ -328,8 +328,16 @@ fn parser_rejects_unsupported_algorithms_malformed_options_and_trailing_data()
 fn rsa_certificate_verifies_and_rejects_tampering_and_sha1_name() -> Result<(), Box<dyn Error>> {
     let signer = fixed_rsa_signer()?;
     let ca_blob = signer.public_key_blob()?;
-    let exponent = signer.public_key().exponent().to_bytes_be();
-    let modulus = signer.public_key().modulus().to_bytes_be();
+    let exponent = signer
+        .public_key()
+        .exponent()
+        .to_be_bytes_trimmed_vartime()
+        .into_vec();
+    let modulus = signer
+        .public_key()
+        .modulus()
+        .to_be_bytes_trimmed_vartime()
+        .into_vec();
     let subject_blob = ca_blob.clone();
     let fixture = make_signed_fixture(
         SSH_RSA_CERT_V01,
@@ -621,16 +629,16 @@ fn replace_signature_algorithm(
 }
 
 fn fixed_rsa_signer() -> Result<rsa_hostkey::RsaHostSigner, Box<dyn Error>> {
-    let p = rsa::BigUint::from_bytes_be(&decode_hex(
+    let p = rsa::BoxedUint::from_be_slice_vartime(&decode_hex(
         "00fd2e217a58d0fda766b6ae4f3a088b0a081c18e7a5b5035466a87c5926a8b90c2d8b18e3eecb91b4bb4f749dc528599446b26df51910cb43917234486a28cf07",
     )?);
-    let q = rsa::BigUint::from_bytes_be(&decode_hex(
+    let q = rsa::BoxedUint::from_be_slice_vartime(&decode_hex(
         "00ccd0ae1cdb32ec05fe6e7a3704f8661e301147571d4fffedf49f676f47bfab1aa197f8fe01bee547c2aee05775b708c5c2dfad737d294571068e126be5536f71",
     )?);
     Ok(rsa_hostkey::RsaHostSigner::from_p_q(
         p,
         q,
-        rsa::BigUint::from(65537_u32),
+        rsa::BoxedUint::from(65537_u32),
     )?)
 }
 

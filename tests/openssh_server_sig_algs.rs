@@ -407,9 +407,9 @@ fn sha512_rsa_signer(directory: &Path) -> Result<PublicKeySigner, Box<dyn Error>
         return Err("ssh-keygen produced something other than an RSA key".into());
     };
     let signer = neotales_ssh::auth::RsaAuthSigner::from_p_q(
-        rsa::BigUint::from_bytes_be(&p),
-        rsa::BigUint::from_bytes_be(&q),
-        rsa::BigUint::from_bytes_be(&e),
+        rsa::BoxedUint::from_be_slice_vartime(&p),
+        rsa::BoxedUint::from_be_slice_vartime(&q),
+        rsa::BoxedUint::from_be_slice_vartime(&e),
     )?;
     Ok(PublicKeySigner::rsa_sha512(signer))
 }

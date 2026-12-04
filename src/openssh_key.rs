@@ -12,6 +12,8 @@
 
 use std::fmt;
 
+use crypto_bigint::ConcatenatingMul as _;
+
 use neotales_ssh::ecdsa_hostkey::{ECDSA_SECRET_SCALAR_LENGTH, EcdsaSigner};
 use neotales_ssh::{Error as WireError, Reader, Writer};
 use neotales_x509::openssh_bcrypt::{self, OpenSshBcryptError};
@@ -731,6 +733,20 @@ fn parse_ecdsa_private(
     Ok(ParsedPrivate::Ecdsa { secret })
 }
 
+fn rsa_uint_from_be(bytes: &[u8]) -> Result<rsa::BoxedUint, OpenSshKeyError> {
+    if bytes.is_empty() || bytes.len() > 2048 {
+        return Err(OpenSshKeyError::InvalidPrivateKey);
+    }
+    let precision = u32::try_from(
+        bytes
+            .len()
+            .checked_mul(8)
+            .ok_or(OpenSshKeyError::InvalidPrivateKey)?,
+    )
+    .map_err(|_| OpenSshKeyError::InvalidPrivateKey)?;
+    rsa::BoxedUint::from_be_slice(bytes, precision).map_err(|_| OpenSshKeyError::InvalidPrivateKey)
+}
+
 fn parse_rsa_private(
     reader: &mut Reader<'_>,
     outer_e: &[u8],
@@ -743,16 +759,17 @@ fn parse_rsa_private(
     let p_bytes = read_positive_rsa_mpint(reader)?;
     let q_bytes = read_positive_rsa_mpint(reader)?;
 
-    let n = Zeroizing::new(rsa::BigUint::from_bytes_be(n_bytes));
-    let e = Zeroizing::new(rsa::BigUint::from_bytes_be(e_bytes));
-    let p = Zeroizing::new(rsa::BigUint::from_bytes_be(p_bytes));
-    let q = Zeroizing::new(rsa::BigUint::from_bytes_be(q_bytes));
-    if p == q || &*p * &*q != *n {
+    let n = Zeroizing::new(rsa_uint_from_be(n_bytes)?);
+    let e = Zeroizing::new(rsa_uint_from_be(e_bytes)?);
+    let p = Zeroizing::new(rsa_uint_from_be(p_bytes)?);
+    let q = Zeroizing::new(rsa_uint_from_be(q_bytes)?);
+    let product = Zeroizing::new(p.concatenating_mul(&*q));
+    if p == q || *product != *n {
         return Err(OpenSshKeyError::InvalidPrivateKey);
     }
 
-    let outer_n = rsa::BigUint::from_bytes_be(outer_n);
-    let outer_e = rsa::BigUint::from_bytes_be(outer_e);
+    let outer_n = rsa_uint_from_be(outer_n)?;
+    let outer_e = rsa_uint_from_be(outer_e)?;
     if outer_n != *n || outer_e != *e {
         return Err(OpenSshKeyError::PublicKeyMismatch);
     }

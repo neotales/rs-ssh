@@ -49,6 +49,10 @@ use std::io::{self, Read, Write};
 use std::rc::Rc;
 
 use client::ClientConfig;
+use crypto_bigint::{
+    BoxedUint, ConcatenatingMul as _, Odd,
+    modular::{BoxedMontyForm, BoxedMontyParams},
+};
 use hostkey::Ed25519Signer;
 use kex::DerivationLengths;
 use kex::dh_group16::{
@@ -60,7 +64,6 @@ use msg::kexinit::{
     KEX_DIFFIE_HELLMAN_GROUP16_SHA512, KexInit,
 };
 use neotales_ssh::{Reader, Writer, decode_mpint, encode_mpint};
-use rsa::BigUint;
 use server::ServerConfig;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -171,18 +174,25 @@ fn fixed_private_exponents_match_independent_modexp_and_mpint()
     let bob_shared = mechanism.agree(bob, &alice_public)?;
     assert_secrets_agree(&alice_shared, &bob_shared);
 
-    let prime = BigUint::parse_bytes(DH_GROUP16_PRIME_HEX.as_bytes(), 16)
+    let prime = BoxedUint::from_be_hex(DH_GROUP16_PRIME_HEX, 4096)
+        .into_option()
         .ok_or("group16 prime did not parse")?;
-    let exponent = BigUint::from_bytes_be(&alice_private) * BigUint::from_bytes_be(&bob_private);
-    let expected = BigUint::from(2_u8).modpow(&exponent, &prime);
+    let alice_u = BoxedUint::from_be_slice(&alice_private, 512)?;
+    let bob_u = BoxedUint::from_be_slice(&bob_private, 512)?;
+    let exponent = alice_u.concatenating_mul(&bob_u);
+    let params = BoxedMontyParams::new(
+        Odd::new(prime.clone())
+            .into_option()
+            .ok_or("prime is not odd")?,
+    );
+    let base = BoxedUint::from_be_slice(&[2_u8], params.bits_precision())?;
+    let expected = BoxedMontyForm::new(base, &params).pow(&exponent).retrieve();
+    let expected_bytes = expected.to_be_bytes_trimmed_vartime().into_vec();
     assert_eq!(
         alice_shared.as_bytes(),
-        &encode_mpint(expected.to_bytes_be())?
+        &encode_mpint(expected_bytes.clone())?
     );
-    assert_eq!(
-        decode_mpint(alice_shared.as_bytes())?,
-        expected.to_bytes_be()
-    );
+    assert_eq!(decode_mpint(alice_shared.as_bytes())?, expected_bytes);
     Ok(())
 }
 
@@ -192,9 +202,12 @@ fn public_values_one_and_p_minus_one_are_rejected() -> Result<(), Box<dyn std::e
     let mut private = [0_u8; 64];
     private[63] = 2;
     let ephemeral = mechanism.from_private_bytes(private)?;
-    let prime = BigUint::parse_bytes(DH_GROUP16_PRIME_HEX.as_bytes(), 16)
+    let prime = BoxedUint::from_be_hex(DH_GROUP16_PRIME_HEX, 4096)
+        .into_option()
         .ok_or("group16 prime did not parse")?;
-    let p_minus_one = (&prime - BigUint::from(1_u8)).to_bytes_be();
+    let p_minus_one = (&prime - BoxedUint::one())
+        .to_be_bytes_trimmed_vartime()
+        .into_vec();
     // `.err()` rather than comparing the whole `Result`: the `Ok` arm carries a
     // `SharedSecret`, and this file does not compare two of those with `==`.
     assert_eq!(

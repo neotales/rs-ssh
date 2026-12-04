@@ -358,22 +358,26 @@ fn public_point(seed: &[u8; 32]) -> [u8; 32] {
 fn identity_import_preserves_all_three_openssh_algorithms_with_and_without_encryption()
 -> Result<(), Box<dyn Error>> {
     use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-    let rsa = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)?;
+    let rsa = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?;
     let mut rsa_public = Writer::new();
     rsa_public.write_string("ssh-rsa")?;
-    positive_mpint(&mut rsa_public, &rsa.e().to_bytes_be())?;
-    positive_mpint(&mut rsa_public, &rsa.n().to_bytes_be())?;
+    positive_mpint(&mut rsa_public, &rsa.e_bytes())?;
+    positive_mpint(&mut rsa_public, &rsa.n_bytes())?;
     let mut rsa_fields = Writer::new();
     rsa_fields.write_string("ssh-rsa")?;
+    let iqmp = rsa.crt_coefficient().ok_or("missing CRT coefficient")?;
     for value in [
-        rsa.n(),
+        rsa.n().as_ref(),
         rsa.e(),
         rsa.d(),
-        &rsa.crt_coefficient().ok_or("missing CRT coefficient")?,
-        &rsa.primes()[0],
-        &rsa.primes()[1],
+        &iqmp,
+        rsa.primes()[0].as_ref(),
+        rsa.primes()[1].as_ref(),
     ] {
-        positive_mpint(&mut rsa_fields, &value.to_bytes_be())?;
+        positive_mpint(&mut rsa_fields, &value.to_be_bytes_trimmed_vartime())?;
     }
     rsa_fields.write_string(COMMENT)?;
     let ecdsa = EcdsaSigner::from_private_bytes([2; 32])?;

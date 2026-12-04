@@ -12,7 +12,7 @@ authors.workspace = true
 neotales-ssh = { path = ".." }
 testcontainers = "=0.28.0"
 tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
-base64 = "0.22"
+base64 = "0.23"
 tempfile = "3.24"
 
 [lints]

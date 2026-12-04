@@ -286,15 +286,15 @@ fn the_existing_signer_variants_are_unchanged() -> Result<(), Box<dyn std::error
 
     // The RSA constructor keeps its existing spelling and type.
     let rsa = RsaAuthSigner::from_p_q(
-        rsa::BigUint::from_bytes_be(&hex(
+        rsa::BoxedUint::from_be_slice_vartime(&hex(
             "fd2e217a58d0fda766b6ae4f3a088b0a081c18e7a5b5035466a87c5926a8b90\
              c2d8b18e3eecb91b4bb4f749dc528599446b26df51910cb43917234486a28cf07",
         )?),
-        rsa::BigUint::from_bytes_be(&hex(
+        rsa::BoxedUint::from_be_slice_vartime(&hex(
             "ccd0ae1cdb32ec05fe6e7a3704f8661e301147571d4fffedf49f676f47bfab1\
              aa197f8fe01bee547c2aee05775b708c5c2dfad737d294571068e126be5536f71",
         )?),
-        rsa::BigUint::from(65537_u32),
+        rsa::BoxedUint::from(65537_u32),
     )?;
     let identity = PublicKeySigner::rsa(rsa);
     assert_eq!(identity.algorithm(), "rsa-sha2-256");

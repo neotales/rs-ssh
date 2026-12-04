@@ -184,7 +184,7 @@ pub fn check_public_key_type(algorithm: &str) -> Result<(), RsaHostKeyError> {
 /// not by itself establish application trust in the key.
 #[derive(Clone, Eq, PartialEq)]
 pub struct RsaPublicKey {
-    key: rsa::RsaPublicKey,
+    key: rsa::PublicKey,
     blob: Vec<u8>,
 }
 
@@ -215,11 +215,8 @@ impl RsaPublicKey {
             return Err(RsaHostKeyError::InvalidPublicKey);
         }
 
-        let key = rsa::RsaPublicKey::new(
-            rsa::BigUint::from_bytes_be(modulus),
-            rsa::BigUint::from_bytes_be(exponent),
-        )
-        .map_err(|_error| RsaHostKeyError::InvalidPublicKey)?;
+        let key = rsa::PublicKey::new(rsa_uint_from_be(modulus)?, rsa_uint_from_be(exponent)?)
+            .map_err(|_error| RsaHostKeyError::InvalidPublicKey)?;
         Ok(Self {
             key,
             blob: blob.to_vec(),
@@ -233,8 +230,8 @@ impl RsaPublicKey {
     /// Returns [`RsaHostKeyError::InvalidPublicKey`] if the components cannot
     /// form a valid RSA public key or cannot be encoded in the SSH wire
     /// format.
-    pub fn from_public_key(key: &rsa::RsaPublicKey) -> Result<Self, RsaHostKeyError> {
-        let key = rsa::RsaPublicKey::new(key.n().clone(), key.e().clone())
+    pub fn from_public_key(key: &rsa::PublicKey) -> Result<Self, RsaHostKeyError> {
+        let key = rsa::PublicKey::new(key.n().as_ref().clone(), key.e().clone())
             .map_err(|_error| RsaHostKeyError::InvalidPublicKey)?;
         let blob = encode_public_blob(&key)?;
         Ok(Self { key, blob })
@@ -265,19 +262,19 @@ impl RsaPublicKey {
 
     /// Returns the validated upstream RSA public key.
     #[must_use]
-    pub const fn public_key(&self) -> &rsa::RsaPublicKey {
+    pub const fn public_key(&self) -> &rsa::PublicKey {
         &self.key
     }
 
     /// Returns the RSA modulus.
     #[must_use]
-    pub fn modulus(&self) -> &rsa::BigUint {
-        self.key.n()
+    pub fn modulus(&self) -> &rsa::BoxedUint {
+        self.key.n().as_ref()
     }
 
     /// Returns the RSA public exponent.
     #[must_use]
-    pub fn exponent(&self) -> &rsa::BigUint {
+    pub fn exponent(&self) -> &rsa::BoxedUint {
         self.key.e()
     }
 
@@ -303,7 +300,7 @@ impl fmt::Debug for RsaPublicKey {
 /// components on drop.  The signer exposes only the public blob and never
 /// formats its private key.
 pub struct RsaHostSigner {
-    key: rsa::RsaPrivateKey,
+    key: rsa::PrivateKey,
     public_key: RsaPublicKey,
     algorithm: RsaHostKeyAlgorithm,
 }
@@ -315,7 +312,7 @@ impl RsaHostSigner {
     ///
     /// Returns [`RsaHostKeyError::InvalidPublicKey`] if the corresponding
     /// public components cannot be encoded as an SSH blob.
-    pub fn from_private_key(key: rsa::RsaPrivateKey) -> Result<Self, RsaHostKeyError> {
+    pub fn from_private_key(key: rsa::PrivateKey) -> Result<Self, RsaHostKeyError> {
         Self::from_private_key_with_algorithm(key, RsaHostKeyAlgorithm::Sha256)
     }
 
@@ -330,7 +327,7 @@ impl RsaHostSigner {
     /// algorithm or [`RsaHostKeyError::InvalidPublicKey`] if the public key
     /// cannot be encoded.
     pub fn from_private_key_with_algorithm<A>(
-        key: rsa::RsaPrivateKey,
+        key: rsa::PrivateKey,
         algorithm: A,
     ) -> Result<Self, RsaHostKeyError>
     where
@@ -350,7 +347,7 @@ impl RsaHostSigner {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::from_private_key_with_algorithm`].
-    pub fn new<A>(key: rsa::RsaPrivateKey, algorithm: A) -> Result<Self, RsaHostKeyError>
+    pub fn new<A>(key: rsa::PrivateKey, algorithm: A) -> Result<Self, RsaHostKeyError>
     where
         A: TryInto<RsaHostKeyAlgorithm>,
     {
@@ -364,11 +361,11 @@ impl RsaHostSigner {
     /// Returns [`RsaHostKeyError::InvalidPublicKey`] if the components do not
     /// form a valid RSA private key.
     pub fn from_p_q(
-        p: rsa::BigUint,
-        q: rsa::BigUint,
-        exponent: rsa::BigUint,
+        p: rsa::BoxedUint,
+        q: rsa::BoxedUint,
+        exponent: rsa::BoxedUint,
     ) -> Result<Self, RsaHostKeyError> {
-        let key = rsa::RsaPrivateKey::from_p_q(p, q, exponent)
+        let key = rsa::PrivateKey::from_p_q(p, q, exponent)
             .map_err(|_error| RsaHostKeyError::InvalidPublicKey)?;
         Self::from_private_key(key)
     }
@@ -381,16 +378,16 @@ impl RsaHostSigner {
     /// algorithm or [`RsaHostKeyError::InvalidPublicKey`] for invalid RSA
     /// components.
     pub fn from_p_q_with_algorithm<A>(
-        p: rsa::BigUint,
-        q: rsa::BigUint,
-        exponent: rsa::BigUint,
+        p: rsa::BoxedUint,
+        q: rsa::BoxedUint,
+        exponent: rsa::BoxedUint,
         algorithm: A,
     ) -> Result<Self, RsaHostKeyError>
     where
         A: TryInto<RsaHostKeyAlgorithm>,
     {
         let algorithm = parse_algorithm(algorithm)?;
-        let key = rsa::RsaPrivateKey::from_p_q(p, q, exponent)
+        let key = rsa::PrivateKey::from_p_q(p, q, exponent)
             .map_err(|_error| RsaHostKeyError::InvalidPublicKey)?;
         Self::from_private_key_with_algorithm(key, algorithm)
     }
@@ -737,11 +734,25 @@ fn encode_positive_mpint(writer: &mut Writer, value: &[u8]) -> Result<(), WireEr
     writer.write_mpint(positive.as_slice())
 }
 
-fn encode_public_blob(key: &rsa::RsaPublicKey) -> Result<Vec<u8>, RsaHostKeyError> {
+fn rsa_uint_from_be(bytes: &[u8]) -> Result<rsa::BoxedUint, RsaHostKeyError> {
+    if bytes.is_empty() || bytes.len() > 2048 {
+        return Err(RsaHostKeyError::InvalidPublicKey);
+    }
+    let precision = u32::try_from(
+        bytes
+            .len()
+            .checked_mul(8)
+            .ok_or(RsaHostKeyError::InvalidPublicKey)?,
+    )
+    .map_err(|_| RsaHostKeyError::InvalidPublicKey)?;
+    rsa::BoxedUint::from_be_slice(bytes, precision).map_err(|_| RsaHostKeyError::InvalidPublicKey)
+}
+
+fn encode_public_blob(key: &rsa::PublicKey) -> Result<Vec<u8>, RsaHostKeyError> {
     let mut writer = Writer::new();
     writer.write_string(SSH_RSA)?;
-    encode_positive_mpint(&mut writer, &key.e().to_bytes_be())?;
-    encode_positive_mpint(&mut writer, &key.n().to_bytes_be())?;
+    encode_positive_mpint(&mut writer, &key.e_bytes())?;
+    encode_positive_mpint(&mut writer, &key.n_bytes())?;
     Ok(writer.into_bytes())
 }
 
@@ -779,7 +790,7 @@ fn decode_signature_blob_with_legacy(
 
 fn legacy_sha1_padding() -> rsa::Pkcs1v15Sign {
     // RFC 8017 Appendix B.1: DER DigestInfo for id-sha1, including NULL.
-    // rsa uses digest 0.10; the workspace SHA-1 implementation uses 0.11.
+    // Pkcs1v15Sign carries the explicit DigestInfo prefix for SHA-1 verification.
     rsa::Pkcs1v15Sign {
         hash_len: Some(20),
         prefix: Box::new([

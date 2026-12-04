@@ -58,7 +58,10 @@ fn custom_legacy_proposals_fail_closed_without_config_opt_in() {
 #[test]
 fn legacy_opt_in_completes_host_signature_packets_and_rekey()
 -> Result<(), Box<dyn std::error::Error>> {
-    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)?;
+    let key = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?;
     let expected = RsaHostSigner::from_private_key(key.clone())?.public_key_blob()?;
     for (kex, cipher, mac) in [
         ("curve25519-sha256", "aes128-cbc", "hmac-sha1"),
@@ -221,8 +224,8 @@ fn explicit_zlib_selection_is_rejected_by_both_handshakes() -> Result<(), Box<dy
 
 fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
     let ed = Ed25519Signer::from_seed(&mut [7; 32]);
-    let rsa = RsaHostSigner::from_private_key(rsa::RsaPrivateKey::new(
-        &mut rsa::rand_core::OsRng,
+    let rsa = RsaHostSigner::from_private_key(rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
         1024,
     )?)?;
     let ecdsa = EcdsaSigner::from_private_bytes([3; 32])?;

@@ -20,7 +20,6 @@ pub const MAX_PRIVATE_KEY_DER: usize = 1024 * 1024;
 /// or malformed input. Decoder diagnostics never expose input/key material.
 pub fn import_pkcs8_der(bytes: &[u8]) -> Result<PublicKeySigner, AuthError> {
     use ed25519_dalek::pkcs8::DecodePrivateKey as _;
-    use rsa::pkcs8::DecodePrivateKey as _;
     if bytes.is_empty() || bytes.len() > MAX_PRIVATE_KEY_DER {
         return Err(AuthError::InvalidKey);
     }
@@ -30,7 +29,7 @@ pub fn import_pkcs8_der(bytes: &[u8]) -> Result<PublicKeySigner, AuthError> {
             &mut seed,
         )));
     }
-    if let Ok(key) = rsa::RsaPrivateKey::from_pkcs8_der(bytes) {
+    if let Ok(key) = rsa::PrivateKey::from_pkcs8_der(bytes) {
         return RsaAuthSigner::from_private_key(key).map(PublicKeySigner::rsa);
     }
     if let Ok(key) = p256::SecretKey::from_pkcs8_der(bytes) {
@@ -73,11 +72,19 @@ pub fn import_openssh(bytes: &[u8], passphrase: &mut [u8]) -> Result<PublicKeySi
         OpenSshPrivateKey::Ecdsa { secret, .. } => EcdsaSigner::from_slice(secret.as_slice())
             .map(PublicKeySigner::ecdsa)
             .map_err(|_| AuthError::InvalidKey),
-        OpenSshPrivateKey::Rsa { p, q, e, .. } => RsaAuthSigner::from_p_q(
-            rsa::BigUint::from_bytes_be(&p),
-            rsa::BigUint::from_bytes_be(&q),
-            rsa::BigUint::from_bytes_be(&e),
-        )
-        .map(PublicKeySigner::rsa),
+        OpenSshPrivateKey::Rsa { p, q, e, .. } => {
+            let p_prec = u32::try_from(p.len().saturating_mul(8).max(8))
+                .map_err(|_| AuthError::InvalidKey)?;
+            let q_prec = u32::try_from(q.len().saturating_mul(8).max(8))
+                .map_err(|_| AuthError::InvalidKey)?;
+            let e_prec = u32::try_from(e.len().saturating_mul(8).max(8))
+                .map_err(|_| AuthError::InvalidKey)?;
+            RsaAuthSigner::from_p_q(
+                rsa::BoxedUint::from_be_slice(&p, p_prec).map_err(|_| AuthError::InvalidKey)?,
+                rsa::BoxedUint::from_be_slice(&q, q_prec).map_err(|_| AuthError::InvalidKey)?,
+                rsa::BoxedUint::from_be_slice(&e, e_prec).map_err(|_| AuthError::InvalidKey)?,
+            )
+            .map(PublicKeySigner::rsa)
+        }
     }
 }

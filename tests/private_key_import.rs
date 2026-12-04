@@ -10,14 +10,16 @@ use neotales_ssh::{
 fn pkcs8_imports_ed25519_rsa_and_all_implemented_nist_curves()
 -> Result<(), Box<dyn std::error::Error>> {
     use ed25519_dalek::pkcs8::EncodePrivateKey as _;
-    use rsa::pkcs8::EncodePrivateKey as _;
     let ed = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
     let imported = import_pkcs8_der(ed.to_pkcs8_der()?.as_bytes())?;
     assert_eq!(
         imported.public_key_blob()?,
         Ed25519Signer::from_seed(&mut [11; 32]).public_key_blob()?
     );
-    let rsa = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)?;
+    let rsa = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?;
     let imported = import_pkcs8_der(rsa.to_pkcs8_der()?.as_bytes())?;
     assert_eq!(
         imported.public_key_blob()?,

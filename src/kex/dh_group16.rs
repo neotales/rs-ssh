@@ -17,7 +17,10 @@
 
 use neotales_ssh::{Error as WireError, Reader, Writer};
 use {
-    rsa::BigUint,
+    crypto_bigint::{
+        BoxedUint, Odd,
+        modular::{BoxedMontyForm, BoxedMontyParams},
+    },
     sha2::{Digest, Sha512},
     zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing},
 };
@@ -170,10 +173,9 @@ impl DhGroup16 {
     pub(crate) fn group1_public(ephemeral: &EphemeralKey) -> Result<Vec<u8>, KexError> {
         let private =
             ephemeral.material_ref::<Group16Private>(KEX_DIFFIE_HELLMAN_GROUP16_SHA512)?;
-        let exponent = Zeroizing::new(BigUint::from_bytes_be(&private.0));
-        Ok(BigUint::from(2_u8)
-            .modpow(&exponent, &group1_prime()?)
-            .to_bytes_be())
+        let exponent = Zeroizing::new(private_uint(&private.0)?);
+        let shared = modpow_odd(&BoxedUint::from(2_u8), &exponent, &group1_prime()?)?;
+        Ok(shared.to_be_bytes_trimmed_vartime().into_vec())
     }
 
     /// Validates the peer against the trusted group1 prime before agreement.
@@ -185,15 +187,15 @@ impl DhGroup16 {
             return Err(KexError::InvalidPublicKey);
         }
         let prime = group1_prime()?;
-        let peer = BigUint::from_bytes_be(peer);
+        let peer = public_uint(peer)?;
         if peer <= one() || peer >= &prime - one() {
             return Err(KexError::InvalidPublicKey);
         }
         let private =
             ephemeral.into_material::<Group16Private>(KEX_DIFFIE_HELLMAN_GROUP16_SHA512)?;
-        let exponent = Zeroizing::new(BigUint::from_bytes_be(&private.0));
-        let shared = Zeroizing::new(peer.modpow(&exponent, &prime));
-        let magnitude = Zeroizing::new(shared.to_bytes_be());
+        let exponent = Zeroizing::new(private_uint(&private.0)?);
+        let shared = Zeroizing::new(modpow_odd(&peer, &exponent, &prime)?);
+        let magnitude = Zeroizing::new(shared.to_be_bytes_trimmed_vartime().into_vec());
         SharedSecret::from_raw(&magnitude)
     }
 
@@ -216,7 +218,7 @@ impl DhGroup16 {
     /// Returns [`KexError::InvalidProposal`] if the compiled-in constant is
     /// malformed.
     pub(crate) fn prime_bytes(&self) -> Result<Vec<u8>, KexError> {
-        Ok(group16_prime()?.to_bytes_be())
+        Ok(group16_prime()?.to_be_bytes_trimmed_vartime().into_vec())
     }
 
     /// Selects the mechanism by its exact SSH algorithm name.
@@ -407,7 +409,9 @@ impl DhGroup16 {
     fn public_key_impl(&self, ephemeral: &EphemeralKey) -> Result<Vec<u8>, KexError> {
         let private =
             ephemeral.material_ref::<Group16Private>(KEX_DIFFIE_HELLMAN_GROUP16_SHA512)?;
-        let public = public_from_private(&private.0)?.to_bytes_be();
+        let public = public_from_private(&private.0)?
+            .to_be_bytes_trimmed_vartime()
+            .into_vec();
         parse_public_value(&public)?;
         Ok(public)
     }
@@ -454,9 +458,9 @@ impl DhGroup16 {
         let private =
             ephemeral.into_material::<Group16Private>(KEX_DIFFIE_HELLMAN_GROUP16_SHA512)?;
         let prime = group16_prime()?;
-        let private = Zeroizing::new(BigUint::from_bytes_be(&private.0));
-        let shared = Zeroizing::new(peer.modpow(&private, &prime));
-        let magnitude = Zeroizing::new(shared.to_bytes_be());
+        let private = Zeroizing::new(private_uint(&private.0)?);
+        let shared = Zeroizing::new(modpow_odd(&peer, &private, &prime)?);
+        let magnitude = Zeroizing::new(shared.to_be_bytes_trimmed_vartime().into_vec());
         SharedSecret::from_raw(&magnitude)
     }
 }
@@ -1181,13 +1185,15 @@ pub(crate) fn derive_group16_keys(
     derive_keys_sha512(shared_secret, exchange_hash, session_id, lengths)
 }
 
-fn group16_prime() -> Result<BigUint, KexError> {
-    BigUint::parse_bytes(DH_GROUP16_PRIME_HEX.as_bytes(), 16).ok_or(KexError::InvalidProposal)
+fn group16_prime() -> Result<BoxedUint, KexError> {
+    BoxedUint::from_be_hex(DH_GROUP16_PRIME_HEX, 4096)
+        .into_option()
+        .ok_or(KexError::InvalidProposal)
 }
 
-fn group1_prime() -> Result<BigUint, KexError> {
+fn group1_prime() -> Result<BoxedUint, KexError> {
     // RFC 4253 section 8.1 (Oakley group 2), not RFC 2409's 768-bit group.
-    BigUint::parse_bytes(
+    BoxedUint::from_be_hex(
         concat!(
             "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1",
             "29024E088A67CC74020BBEA63B139B22514A08798E3404DD",
@@ -1195,20 +1201,57 @@ fn group1_prime() -> Result<BigUint, KexError> {
             "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED",
             "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381",
             "FFFFFFFFFFFFFFFF"
-        )
-        .as_bytes(),
-        16,
+        ),
+        1024,
     )
+    .into_option()
     .ok_or(KexError::InvalidProposal)
 }
 
-fn one() -> BigUint {
-    BigUint::from_bytes_be(&[1])
+fn one() -> BoxedUint {
+    BoxedUint::one()
+}
+
+fn private_uint(private: &[u8; DH_GROUP16_PRIVATE_LENGTH]) -> Result<BoxedUint, KexError> {
+    let bits = u32::try_from(DH_GROUP16_PRIVATE_LENGTH.saturating_mul(8))
+        .map_err(|_| KexError::InvalidPublicKey)?;
+    BoxedUint::from_be_slice(private, bits).map_err(|_| KexError::InvalidPublicKey)
+}
+
+fn public_uint(bytes: &[u8]) -> Result<BoxedUint, KexError> {
+    if bytes.is_empty() || bytes.len() > DH_GROUP16_PRIME_LENGTH {
+        return Err(KexError::InvalidPublicKey);
+    }
+    let precision = u32::try_from(
+        bytes
+            .len()
+            .checked_mul(8)
+            .ok_or(KexError::InvalidPublicKey)?,
+    )
+    .map_err(|_| KexError::InvalidPublicKey)?;
+    BoxedUint::from_be_slice(bytes, precision).map_err(|_| KexError::InvalidPublicKey)
+}
+
+fn modpow_odd(
+    base: &BoxedUint,
+    exponent: &BoxedUint,
+    prime: &BoxedUint,
+) -> Result<BoxedUint, KexError> {
+    let odd_prime = Odd::new(prime.clone())
+        .into_option()
+        .ok_or(KexError::InvalidProposal)?;
+    let params = BoxedMontyParams::new(odd_prime);
+    let base_bytes = base.to_be_bytes_trimmed_vartime();
+    let base_sized = BoxedUint::from_be_slice(&base_bytes, params.bits_precision())
+        .map_err(|_| KexError::InvalidPublicKey)?;
+    Ok(BoxedMontyForm::new(base_sized, &params)
+        .pow(exponent)
+        .retrieve())
 }
 
 fn validate_private_bytes(private: &[u8; DH_GROUP16_PRIVATE_LENGTH]) -> Result<(), KexError> {
     let prime = group16_prime()?;
-    let value = BigUint::from_bytes_be(private);
+    let value = private_uint(private)?;
     let upper = &prime - one();
     if value <= one() || value >= upper {
         return Err(KexError::InvalidPublicKey);
@@ -1216,16 +1259,16 @@ fn validate_private_bytes(private: &[u8; DH_GROUP16_PRIVATE_LENGTH]) -> Result<(
     Ok(())
 }
 
-fn public_from_private(private: &[u8; DH_GROUP16_PRIVATE_LENGTH]) -> Result<BigUint, KexError> {
+fn public_from_private(private: &[u8; DH_GROUP16_PRIVATE_LENGTH]) -> Result<BoxedUint, KexError> {
     validate_private_bytes(private)?;
     let prime = group16_prime()?;
-    let exponent = Zeroizing::new(BigUint::from_bytes_be(private));
-    Ok(BigUint::from(DH_GROUP16_GENERATOR).modpow(&exponent, &prime))
+    let exponent = Zeroizing::new(private_uint(private)?);
+    modpow_odd(&BoxedUint::from(DH_GROUP16_GENERATOR), &exponent, &prime)
 }
 
-fn parse_public_value(value: &[u8]) -> Result<BigUint, KexError> {
+fn parse_public_value(value: &[u8]) -> Result<BoxedUint, KexError> {
     let magnitude = normalize_public_value(value)?;
-    let value = BigUint::from_bytes_be(&magnitude);
+    let value = public_uint(&magnitude)?;
     let prime = group16_prime()?;
     let upper = &prime - one();
     if value <= one() || value >= upper {

@@ -255,7 +255,7 @@ pub type ClientAuthError = AuthError;
 /// type field remains the RFC 4253 `ssh-rsa` form.
 #[derive(Clone)]
 pub struct RsaPublicKey {
-    key: rsa::RsaPublicKey,
+    key: rsa::PublicKey,
     blob: Vec<u8>,
 }
 
@@ -283,11 +283,8 @@ impl RsaPublicKey {
             return Err(AuthError::InvalidKey);
         }
 
-        let key = rsa::RsaPublicKey::new(
-            rsa::BigUint::from_bytes_be(modulus),
-            rsa::BigUint::from_bytes_be(exponent),
-        )
-        .map_err(|_error| AuthError::InvalidKey)?;
+        let key = rsa::PublicKey::new(rsa_uint_from_be(modulus)?, rsa_uint_from_be(exponent)?)
+            .map_err(|_error| AuthError::InvalidKey)?;
         Ok(Self {
             blob: blob.to_vec(),
             key,
@@ -299,8 +296,8 @@ impl RsaPublicKey {
     /// # Errors
     ///
     /// Returns [`AuthError::InvalidKey`] if the key cannot be encoded.
-    pub fn from_public_key(key: &rsa::RsaPublicKey) -> Result<Self, AuthError> {
-        let key = rsa::RsaPublicKey::new(key.n().clone(), key.e().clone())
+    pub fn from_public_key(key: &rsa::PublicKey) -> Result<Self, AuthError> {
+        let key = rsa::PublicKey::new(key.n().as_ref().clone(), key.e().clone())
             .map_err(|_error| AuthError::InvalidKey)?;
         let blob = encode_rsa_blob(&key)?;
         Ok(Self { key, blob })
@@ -326,7 +323,7 @@ impl RsaPublicKey {
 
     /// Returns the validated upstream RSA public key.
     #[must_use]
-    pub const fn public_key(&self) -> &rsa::RsaPublicKey {
+    pub const fn public_key(&self) -> &rsa::PublicKey {
         &self.key
     }
 }
@@ -347,7 +344,7 @@ impl fmt::Debug for RsaPublicKey {
 /// uses PKCS#1 v1.5 with a SHA-256 digest; RSA-PSS and SHA-1 are not accepted
 /// by the server verifier.
 pub struct RsaAuthSigner {
-    key: rsa::RsaPrivateKey,
+    key: rsa::PrivateKey,
     public_key: RsaPublicKey,
 }
 
@@ -358,7 +355,7 @@ impl RsaAuthSigner {
     ///
     /// Returns [`AuthError::InvalidKey`] if its public component cannot be
     /// encoded as an SSH blob.
-    pub fn from_private_key(key: rsa::RsaPrivateKey) -> Result<Self, AuthError> {
+    pub fn from_private_key(key: rsa::PrivateKey) -> Result<Self, AuthError> {
         let public = key.to_public_key();
         let public_key = RsaPublicKey::from_public_key(&public)?;
         Ok(Self { key, public_key })
@@ -374,12 +371,12 @@ impl RsaAuthSigner {
     /// Returns [`AuthError::InvalidKey`] if the components do not form a valid
     /// RSA private key.
     pub fn from_p_q(
-        p: rsa::BigUint,
-        q: rsa::BigUint,
-        exponent: rsa::BigUint,
+        p: rsa::BoxedUint,
+        q: rsa::BoxedUint,
+        exponent: rsa::BoxedUint,
     ) -> Result<Self, AuthError> {
         let key =
-            rsa::RsaPrivateKey::from_p_q(p, q, exponent).map_err(|_error| AuthError::InvalidKey)?;
+            rsa::PrivateKey::from_p_q(p, q, exponent).map_err(|_error| AuthError::InvalidKey)?;
         Self::from_private_key(key)
     }
 
@@ -4139,11 +4136,20 @@ fn decode_rsa_signature<'a>(blob: &'a [u8], algorithm: &str) -> Result<&'a [u8],
     Ok(signature)
 }
 
-fn encode_rsa_blob(key: &rsa::RsaPublicKey) -> Result<Vec<u8>, AuthError> {
+fn rsa_uint_from_be(bytes: &[u8]) -> Result<rsa::BoxedUint, AuthError> {
+    if bytes.is_empty() || bytes.len() > 2048 {
+        return Err(AuthError::InvalidKey);
+    }
+    let precision = u32::try_from(bytes.len().checked_mul(8).ok_or(AuthError::InvalidKey)?)
+        .map_err(|_| AuthError::InvalidKey)?;
+    rsa::BoxedUint::from_be_slice(bytes, precision).map_err(|_| AuthError::InvalidKey)
+}
+
+fn encode_rsa_blob(key: &rsa::PublicKey) -> Result<Vec<u8>, AuthError> {
     let mut writer = Writer::new();
     writer.write_string(SSH_RSA)?;
-    let exponent = positive_mpint_bytes(&key.e().to_bytes_be())?;
-    let modulus = positive_mpint_bytes(&key.n().to_bytes_be())?;
+    let exponent = positive_mpint_bytes(&key.e_bytes())?;
+    let modulus = positive_mpint_bytes(&key.n_bytes())?;
     let mut blob = writer.into_bytes();
     append_positive_mpint(&mut blob, &exponent)?;
     append_positive_mpint(&mut blob, &modulus)?;

@@ -102,7 +102,10 @@ fn explicit_read_only_signer_enumerates_and_signs_without_mutation()
 
 #[test]
 fn read_only_rsa_signing_enforces_sha2_flags() -> Result<(), Box<dyn std::error::Error>> {
-    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)?;
+    let key = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?;
     let signer = neotales_ssh::auth::RsaAuthSigner::from_private_key(key)?;
     let blob = signer.public_key_blob().to_vec();
     let public = neotales_ssh::rsa_hostkey::RsaPublicKey::from_blob(&blob)?;
@@ -178,18 +181,22 @@ fn added_rsa_and_p256_keys_sign_and_unsupported_flags_fail_closed()
 -> Result<(), Box<dyn std::error::Error>> {
     use rsa::traits::{PrivateKeyParts, PublicKeyParts};
     let mut client = AgentClient::new(Loopback::default());
-    let rsa = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)?;
+    let rsa = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?;
     let mut record = Writer::new();
     record.write_string("ssh-rsa")?;
+    let iqmp = rsa.crt_coefficient().ok_or("missing coefficient")?;
     for value in [
-        rsa.n(),
+        rsa.n().as_ref(),
         rsa.e(),
         rsa.d(),
-        &rsa.crt_coefficient().ok_or("missing coefficient")?,
-        &rsa.primes()[0],
-        &rsa.primes()[1],
+        &iqmp,
+        rsa.primes()[0].as_ref(),
+        rsa.primes()[1].as_ref(),
     ] {
-        let bytes = value.to_bytes_be();
+        let bytes = value.to_be_bytes_trimmed_vartime();
         let mut positive = Vec::new();
         if bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
             positive.push(0);
