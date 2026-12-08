@@ -593,9 +593,9 @@ fn ed25519_seed(key: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let mut passphrase: [u8; 0] = [];
     match OpenSshPrivateKey::parse(&decoded, &mut passphrase)? {
         OpenSshPrivateKey::Ed25519 { seed, .. } => Ok(*seed),
-        OpenSshPrivateKey::Ecdsa { .. } | OpenSshPrivateKey::Rsa { .. } => {
-            Err("the generated key is not Ed25519".into())
-        }
+        OpenSshPrivateKey::Ecdsa { .. }
+        | OpenSshPrivateKey::Rsa { .. }
+        | OpenSshPrivateKey::Composite { .. } => Err("the generated key is not Ed25519".into()),
     }
 }
 

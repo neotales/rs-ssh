@@ -653,10 +653,23 @@ impl ClientConfig {
         now: u64,
     ) -> Result<ClientTransport<S>, HandshakeError> {
         let mut config = self.clone();
-        config
-            .kexinit
-            .server_host_key_algorithms
-            .insert(0, neotales_ssh::cert::SSH_ED25519_CERT_V01.to_owned());
+        for cert_alg in [
+            neotales_ssh::cert::SSH_ED25519_CERT_V01,
+            neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
+            neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT,
+        ] {
+            if !config
+                .kexinit
+                .server_host_key_algorithms
+                .iter()
+                .any(|entry| entry == cert_alg)
+            {
+                config
+                    .kexinit
+                    .server_host_key_algorithms
+                    .insert(0, cert_alg.to_owned());
+            }
+        }
         config.connect_with_host_keys(stream, |key| -> Result<(), ()> {
             if let HostPublicKey::Certificate(blob) = key {
                 neotales_ssh::cert::verify_host_certificate(blob, hosts, host, port, now)
@@ -1637,6 +1650,9 @@ fn supported_client_kexinit(cookie: [u8; 16]) -> KexInit {
         cookie,
         vec![
             KEX_MLKEM768X25519_SHA256.to_owned(),
+            crate::kex::mlkem_nist::MLKEM1024_NISTP384_NAME.to_owned(),
+            crate::kex::mlkem_nist::MLKEM768_NISTP256_NAME.to_owned(),
+            crate::kex::sntrup::NAME.to_owned(),
             CURVE25519_SHA256.to_owned(),
             CURVE25519_SHA256_LIBSSH.to_owned(),
             ECDH_SHA2_NISTP256.to_owned(),

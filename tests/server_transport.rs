@@ -1954,6 +1954,9 @@ fn default_server_proposal_matches_the_supported_client_lists() {
         proposal.kex_algorithms,
         [
             "mlkem768x25519-sha256",
+            "mlkem1024nistp384-sha384",
+            "mlkem768nistp256-sha256",
+            "sntrup761x25519-sha512@openssh.com",
             CURVE25519_SHA256,
             CURVE25519_SHA256_LIBSSH,
             ECDH_SHA2_NISTP256,

@@ -648,6 +648,15 @@ fn map_agent_error(error: &AgentError) -> AuthError {
 
 /// A client-side public-key signer usable by the authentication loop.
 pub enum PublicKeySigner {
+    /// Explicit composite OpenSSH 10.6+ post-quantum + classical identity.
+    Composite(Box<neotales_ssh::composite_hostkey::CompositeSigner>),
+    /// Composite PQ + classical subject and OpenSSH user certificate.
+    CompositeCertificate {
+        /// Subject signer, with redacted Debug output.
+        signer: Box<neotales_ssh::composite_hostkey::CompositeSigner>,
+        /// Existing certificate, not issued by this API.
+        blob: Vec<u8>,
+    },
     /// Explicit pure ML-DSA identity; never selected implicitly.
     Mldsa(neotales_ssh::mldsa_hostkey::MldsaSigner),
     /// ML-DSA subject and existing Go-vendor user certificate.
@@ -691,6 +700,38 @@ pub enum PublicKeySigner {
 }
 
 impl PublicKeySigner {
+    /// Offers a composite OpenSSH 10.6+ post-quantum + classical identity.
+    #[must_use]
+    pub fn composite(signer: neotales_ssh::composite_hostkey::CompositeSigner) -> Self {
+        Self::Composite(Box::new(signer))
+    }
+
+    /// Associates an existing OpenSSH composite user certificate with its subject key.
+    /// CA, principal and time trust are checked by the server, not here.
+    ///
+    /// # Errors
+    /// Rejects a wrong role, algorithm, or subject key.
+    pub fn composite_certificate(
+        signer: neotales_ssh::composite_hostkey::CompositeSigner,
+        blob: &[u8],
+    ) -> Result<Self, AuthError> {
+        let certificate =
+            neotales_ssh::cert::parse_certificate(blob).map_err(|_| AuthError::InvalidKey)?;
+        if certificate.algorithm() != signer.certificate_algorithm_name()
+            || certificate.certificate_type() != neotales_ssh::cert::CertificateType::User
+            || certificate.subject_public_key_blob()
+                != signer
+                    .public_key_blob()
+                    .map_err(|_| AuthError::InvalidKey)?
+        {
+            return Err(AuthError::InvalidKey);
+        }
+        Ok(Self::CompositeCertificate {
+            signer: Box::new(signer),
+            blob: blob.to_vec(),
+        })
+    }
+
     /// Offers an explicit ML-DSA identity. The server must opt in separately.
     #[must_use]
     pub const fn mldsa(signer: neotales_ssh::mldsa_hostkey::MldsaSigner) -> Self {
@@ -794,6 +835,8 @@ impl PublicKeySigner {
     #[must_use]
     pub fn algorithm(&self) -> &'static str {
         match self {
+            Self::Composite(signer) => signer.algorithm_name(),
+            Self::CompositeCertificate { signer, .. } => signer.certificate_algorithm_name(),
             Self::Mldsa(signer) => signer.public_key().algorithm().name(),
             Self::MldsaCertificate { signer, .. } => {
                 mldsa_certificate_name(signer.public_key().algorithm())
@@ -817,6 +860,8 @@ impl PublicKeySigner {
     /// Returns an [`AuthError`] if the fixed key encoding fails.
     pub fn public_key_blob(&self) -> Result<Vec<u8>, AuthError> {
         match self {
+            Self::Composite(signer) => signer.public_key_blob().map_err(|_| AuthError::InvalidKey),
+            Self::CompositeCertificate { blob, .. } => Ok(blob.clone()),
             Self::Mldsa(signer) => signer
                 .public_key()
                 .to_blob()
@@ -842,6 +887,9 @@ impl PublicKeySigner {
 
     fn sign(&self, bytes: &[u8]) -> Result<Vec<u8>, AuthError> {
         match self {
+            Self::Composite(signer) | Self::CompositeCertificate { signer, .. } => {
+                signer.sign(bytes).map_err(|_| AuthError::InvalidProof)
+            }
             Self::Mldsa(signer) | Self::MldsaCertificate { signer, .. } => {
                 signer.sign(bytes).map_err(|_| AuthError::InvalidProof)
             }
@@ -1746,6 +1794,8 @@ impl ServerAuthPolicy {
             banner: None,
             max_attempts,
             signature_algorithms: vec![
+                neotales_ssh::cert::SSH_MLDSA44_ED25519,
+                neotales_ssh::cert::SSH_MLDSA87_P384,
                 SSH_ED25519,
                 SSH_RSA_SHA2_256,
                 SSH_RSA_SHA2_512,
@@ -1764,20 +1814,22 @@ impl ServerAuthPolicy {
         self
     }
 
-    /// Enables Ed25519 user certificates under explicit CA, clock, and
-    /// account-principal policy. Critical options are rejected, never ignored.
+    /// Enables Ed25519 and composite PQ user certificates under explicit CA,
+    /// clock, and account-principal policy. Critical options are rejected, never ignored.
     #[must_use]
     pub fn with_user_certificate_trust(
         mut self,
         trust: neotales_ssh::cert::UserCertificateTrust,
     ) -> Self {
         self.user_certificate_trust = Some(trust);
-        if !self
-            .signature_algorithms
-            .contains(&neotales_ssh::cert::SSH_ED25519_CERT_V01)
-        {
-            self.signature_algorithms
-                .push(neotales_ssh::cert::SSH_ED25519_CERT_V01);
+        for cert_alg in [
+            neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT,
+            neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
+            neotales_ssh::cert::SSH_ED25519_CERT_V01,
+        ] {
+            if !self.signature_algorithms.contains(&cert_alg) {
+                self.signature_algorithms.push(cert_alg);
+            }
         }
         self
     }
@@ -1793,6 +1845,14 @@ impl ServerAuthPolicy {
         let mut selected = Vec::new();
         for algorithm in algorithms {
             let name = match *algorithm {
+                neotales_ssh::cert::SSH_MLDSA44_ED25519 => neotales_ssh::cert::SSH_MLDSA44_ED25519,
+                neotales_ssh::cert::SSH_MLDSA87_P384 => neotales_ssh::cert::SSH_MLDSA87_P384,
+                neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT => {
+                    neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT
+                }
+                neotales_ssh::cert::SSH_MLDSA87_P384_CERT => {
+                    neotales_ssh::cert::SSH_MLDSA87_P384_CERT
+                }
                 "ssh-mldsa-44" => "ssh-mldsa-44",
                 "ssh-mldsa-65" => "ssh-mldsa-65",
                 "ssh-mldsa-87" => "ssh-mldsa-87",
@@ -3988,6 +4048,7 @@ fn parse_userauth_header(payload: &[u8]) -> Result<RequestHeader<'_>, AuthError>
 }
 
 enum ParsedPublicKey {
+    Composite(neotales_ssh::composite_hostkey::CompositePublicKey),
     Mldsa(neotales_ssh::mldsa_hostkey::MldsaPublicKey),
     SecurityKey(&'static str, Vec<u8>),
     Ed25519(Ed25519PublicKey),
@@ -4000,6 +4061,8 @@ enum ParsedPublicKey {
 fn is_user_certificate_algorithm(algorithm: &[u8]) -> bool {
     use neotales_ssh::cert;
     [
+        cert::SSH_MLDSA44_ED25519_CERT,
+        cert::SSH_MLDSA87_P384_CERT,
         cert::SSH_ED25519_CERT_V01,
         cert::SSH_MLDSA44_CERT_V01,
         cert::SSH_MLDSA65_CERT_V01,
@@ -4010,6 +4073,16 @@ fn is_user_certificate_algorithm(algorithm: &[u8]) -> bool {
 }
 
 fn parse_public_key(algorithm: &[u8], blob: &[u8]) -> Result<ParsedPublicKey, AuthError> {
+    if algorithm == neotales_ssh::cert::SSH_MLDSA44_ED25519.as_bytes()
+        || algorithm == neotales_ssh::cert::SSH_MLDSA87_P384.as_bytes()
+    {
+        let key = neotales_ssh::composite_hostkey::CompositePublicKey::from_blob(blob)
+            .map_err(|_| AuthError::InvalidKey)?;
+        if key.algorithm_name().as_bytes() != algorithm {
+            return Err(AuthError::InvalidKey);
+        }
+        return Ok(ParsedPublicKey::Composite(key));
+    }
     if matches!(
         algorithm,
         b"ssh-mldsa-44" | b"ssh-mldsa-65" | b"ssh-mldsa-87"
@@ -4072,6 +4145,7 @@ fn validate_authorized_blob(blob: &[u8]) -> Result<(), AuthError> {
 
 fn verify_public_key(key: &ParsedPublicKey, signature_blob: &[u8], signed_bytes: &[u8]) -> bool {
     match key {
+        ParsedPublicKey::Composite(key) => key.verify(signature_blob, signed_bytes).is_ok(),
         ParsedPublicKey::Mldsa(key) => key.verify(signature_blob, signed_bytes).is_ok(),
         ParsedPublicKey::SecurityKey(..) => false, // Only explicit verifier capability can accept.
         ParsedPublicKey::Ed25519(key) => {

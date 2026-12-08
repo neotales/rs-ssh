@@ -25,7 +25,13 @@ const REQUEST: [u32; 3] = [4096, 4096, 4096];
 pub(crate) fn supported(name: &str) -> bool {
     matches!(
         name,
-        P384 | P521 | GEX | GEX_SHA1 | GROUP1 | super::sntrup::NAME
+        P384 | P521
+            | GEX
+            | GEX_SHA1
+            | GROUP1
+            | super::sntrup::NAME
+            | super::mlkem_nist::MLKEM768_NISTP256_NAME
+            | super::mlkem_nist::MLKEM1024_NISTP384_NAME
     )
 }
 
@@ -95,6 +101,7 @@ impl Context {
 
 enum Secret {
     Sntrup(super::sntrup::Client),
+    MlkemNist(super::mlkem_nist::Client),
     P384(p384::SecretKey),
     P521(p521::SecretKey),
     Dh(EphemeralKey),
@@ -104,6 +111,12 @@ impl Secret {
     fn generate(algorithm: &str) -> Result<Self, KexError> {
         if algorithm == super::sntrup::NAME {
             return super::sntrup::Client::new().map(Self::Sntrup);
+        }
+        if matches!(
+            algorithm,
+            super::mlkem_nist::MLKEM768_NISTP256_NAME | super::mlkem_nist::MLKEM1024_NISTP384_NAME
+        ) {
+            return super::mlkem_nist::Client::new(algorithm).map(Self::MlkemNist);
         }
         if algorithm == GROUP1 {
             return DhGroup16::new().generate_private().map(Self::Group1);
@@ -132,6 +145,7 @@ impl Secret {
     fn public(&self) -> Result<Vec<u8>, KexError> {
         match self {
             Self::Sntrup(client) => Ok(client.public.clone()),
+            Self::MlkemNist(client) => Ok(client.public.clone()),
             Self::P384(key) => Ok(key.public_key().to_sec1_point(false).to_bytes().to_vec()),
             Self::P521(key) => Ok(key.public_key().to_sec1_point(false).to_bytes().to_vec()),
             Self::Dh(key) => DhGroup16::new().public_key(key),
@@ -159,6 +173,7 @@ impl Secret {
         }
         match self {
             Self::Sntrup(client) => client.complete(peer),
+            Self::MlkemNist(client) => client.complete(peer),
             Self::P384(key) => curve!(key, p384, 97),
             Self::P521(key) => curve!(key, p521, 133),
             Self::Dh(key) => DhGroup16::new().agree(key, peer),
@@ -253,10 +268,15 @@ impl Client {
         let peer = if expected == 33 || self.context.algorithm == GROUP1 {
             magnitude(&mut reader)?
         } else {
-            reader.read_string_with_limit(if self.context.algorithm == super::sntrup::NAME {
-                super::sntrup::SERVER_LEN
-            } else {
-                133
+            reader.read_string_with_limit(match self.context.algorithm.as_str() {
+                super::sntrup::NAME => super::sntrup::SERVER_LEN,
+                super::mlkem_nist::MLKEM768_NISTP256_NAME => {
+                    super::mlkem_nist::MLKEM768_SERVER_MAX_LEN
+                }
+                super::mlkem_nist::MLKEM1024_NISTP384_NAME => {
+                    super::mlkem_nist::MLKEM1024_SERVER_MAX_LEN
+                }
+                _ => 133,
             })?
         };
         let signature = reader.read_string()?.to_vec();
@@ -354,10 +374,15 @@ impl Server {
         let client = if gex || self.context.algorithm == GROUP1 {
             magnitude(&mut reader)?
         } else {
-            reader.read_string_with_limit(if self.context.algorithm == super::sntrup::NAME {
-                super::sntrup::CLIENT_LEN
-            } else {
-                133
+            reader.read_string_with_limit(match self.context.algorithm.as_str() {
+                super::sntrup::NAME => super::sntrup::CLIENT_LEN,
+                super::mlkem_nist::MLKEM768_NISTP256_NAME => {
+                    super::mlkem_nist::MLKEM768_CLIENT_MAX_LEN
+                }
+                super::mlkem_nist::MLKEM1024_NISTP384_NAME => {
+                    super::mlkem_nist::MLKEM1024_CLIENT_MAX_LEN
+                }
+                _ => 133,
             })?
         };
         if !reader.is_empty() {
@@ -365,6 +390,11 @@ impl Server {
         }
         let (public, shared) = if self.context.algorithm == super::sntrup::NAME {
             super::sntrup::respond(client)?
+        } else if matches!(
+            self.context.algorithm.as_str(),
+            super::mlkem_nist::MLKEM768_NISTP256_NAME | super::mlkem_nist::MLKEM1024_NISTP384_NAME
+        ) {
+            super::mlkem_nist::respond(&self.context.algorithm, client)?
         } else {
             let secret = Secret::generate(&self.context.algorithm)?;
             let public = secret.public()?;
@@ -431,7 +461,7 @@ fn positive(writer: &mut Writer, value: &[u8]) -> Result<(), KexError> {
 fn hash(algorithm: &str, input: &[u8]) -> Vec<u8> {
     match algorithm {
         GROUP1 | GEX_SHA1 => sha1::Sha1::digest(input).to_vec(),
-        P384 => Sha384::digest(input).to_vec(),
+        P384 | super::mlkem_nist::MLKEM1024_NISTP384_NAME => Sha384::digest(input).to_vec(),
         P521 | super::sntrup::NAME => Sha512::digest(input).to_vec(),
         _ => Sha256::digest(input).to_vec(),
     }
@@ -444,9 +474,9 @@ pub(crate) fn derive(
     lengths: DerivationLengths,
 ) -> Result<DerivedKeys, KexError> {
     let width = match algorithm {
-        P384 => 48,
+        P384 | super::mlkem_nist::MLKEM1024_NISTP384_NAME => 48,
         P521 | super::sntrup::NAME => 64,
-        GEX => 32,
+        GEX | super::mlkem_nist::MLKEM768_NISTP256_NAME => 32,
         GROUP1 | GEX_SHA1 => 20,
         _ => return Err(KexError::AlgorithmMismatch),
     };

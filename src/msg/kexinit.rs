@@ -327,6 +327,8 @@ pub(crate) const MAC_SHA2_512_ETM_OPENSSH: &str = MAC_HMAC_SHA2_512_ETM_OPENSSH;
 pub(crate) const SUPPORTED_KEX_ALGORITHMS: &[&str] = &[
     "sntrup761x25519-sha512@openssh.com",
     KEX_MLKEM768X25519_SHA256,
+    "mlkem1024nistp384-sha384",
+    "mlkem768nistp256-sha256",
     KEX_CURVE25519_SHA256,
     KEX_CURVE25519_SHA256_LIBCSSH,
     KEX_ECDH_SHA2_NISTP256,
@@ -346,6 +348,10 @@ pub(crate) const SUPPORTED_KEX_ALGORITHMS: &[&str] = &[
 /// Ed25519, RSA SHA-2, and ECDSA NIST curves are wired into both handshakes. A server
 /// advertises only names for which it has a configured signing key.
 pub(crate) const SUPPORTED_HOST_KEY_ALGORITHMS: &[&str] = &[
+    "ssh-mldsa44-ed25519",
+    "ssh-mldsa87-p384",
+    "ssh-mldsa44-ed25519-cert",
+    "ssh-mldsa87-p384-cert",
     "ssh-mldsa-44",
     "ssh-mldsa-65",
     "ssh-mldsa-87",
@@ -380,6 +386,8 @@ pub(crate) const KNOWN_KEX_ALGORITHMS: &[&str] = &[
     KEX_DIFFIE_HELLMAN_GROUP14_SHA256,
     KEX_DIFFIE_HELLMAN_GROUP16_SHA512,
     KEX_MLKEM768X25519_SHA256,
+    "mlkem1024nistp384-sha384",
+    "mlkem768nistp256-sha256",
 ];
 
 /// Every host-key name this crate recognises and can sign with or verify.
@@ -390,6 +398,10 @@ pub(crate) const KNOWN_KEX_ALGORITHMS: &[&str] = &[
 /// This list also includes recognized host-key names without a full transport
 /// implementation, if any.
 pub(crate) const KNOWN_HOST_KEY_ALGORITHMS: &[&str] = &[
+    "ssh-mldsa44-ed25519",
+    "ssh-mldsa87-p384",
+    "ssh-mldsa44-ed25519-cert",
+    "ssh-mldsa87-p384-cert",
     "ssh-mldsa-44",
     "ssh-mldsa-65",
     "ssh-mldsa-87",
@@ -452,11 +464,17 @@ pub(crate) const SUPPORTED_ALGORITHMS: &[&str] = &[
     KEX_ECDH_SHA2_NISTP521,
     KEX_DIFFIE_HELLMAN_GROUP_EXCHANGE_SHA256,
     KEX_MLKEM768X25519_SHA256,
+    "mlkem1024nistp384-sha384",
+    "mlkem768nistp256-sha256",
     KEX_CURVE25519_SHA256,
     KEX_CURVE25519_SHA256_LIBCSSH,
     KEX_ECDH_SHA2_NISTP256,
     KEX_DIFFIE_HELLMAN_GROUP16_SHA512,
     // SUPPORTED_HOST_KEY_ALGORITHMS
+    "ssh-mldsa44-ed25519",
+    "ssh-mldsa87-p384",
+    "ssh-mldsa44-ed25519-cert",
+    "ssh-mldsa87-p384-cert",
     "ssh-mldsa-44",
     "ssh-mldsa-65",
     "ssh-mldsa-87",
@@ -500,6 +518,9 @@ pub(crate) const SUPPORTED_ALGORITHMS: &[&str] = &[
 /// `tests/kexinit.rs` asserts there are none.
 pub(crate) const DEFAULT_KEX_ALGORITHMS: &[&str] = &[
     KEX_MLKEM768X25519_SHA256,
+    "mlkem1024nistp384-sha384",
+    "mlkem768nistp256-sha256",
+    "sntrup761x25519-sha512@openssh.com",
     KEX_CURVE25519_SHA256,
     KEX_CURVE25519_SHA256_LIBCSSH,
     KEX_ECDH_SHA2_NISTP256,
@@ -514,6 +535,8 @@ pub(crate) const DEFAULT_KEX_ALGORITHMS: &[&str] = &[
 /// Every entry is in [`SUPPORTED_HOST_KEY_ALGORITHMS`]. Server configurations
 /// further restrict the proposal to the keys they actually hold.
 pub(crate) const DEFAULT_HOST_KEY_ALGORITHMS: &[&str] = &[
+    "ssh-mldsa44-ed25519",
+    "ssh-mldsa87-p384",
     HOST_KEY_SSH_ED25519,
     HOST_KEY_RSA_SHA2_512,
     HOST_KEY_RSA_SHA2_256,
@@ -569,6 +592,9 @@ pub(crate) fn default_compression_proposal() -> &'static [&'static str] {
 /// marker is safe to propose unconditionally.
 pub(crate) const DEFAULT_CLIENT_KEX_ALGORITHMS: &[&str] = &[
     KEX_MLKEM768X25519_SHA256,
+    "mlkem1024nistp384-sha384",
+    "mlkem768nistp256-sha256",
+    "sntrup761x25519-sha512@openssh.com",
     KEX_CURVE25519_SHA256,
     KEX_CURVE25519_SHA256_LIBCSSH,
     KEX_ECDH_SHA2_NISTP256,
@@ -585,6 +611,9 @@ pub(crate) const DEFAULT_CLIENT_KEX_ALGORITHMS: &[&str] = &[
 /// of the strict-key-exchange pair.
 pub(crate) const DEFAULT_SERVER_KEX_ALGORITHMS: &[&str] = &[
     KEX_MLKEM768X25519_SHA256,
+    "mlkem1024nistp384-sha384",
+    "mlkem768nistp256-sha256",
+    "sntrup761x25519-sha512@openssh.com",
     KEX_CURVE25519_SHA256,
     KEX_CURVE25519_SHA256_LIBCSSH,
     KEX_ECDH_SHA2_NISTP256,

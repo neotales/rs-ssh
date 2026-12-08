@@ -1084,6 +1084,9 @@ fn default_proposal_advertises_only_implemented_mechanisms_and_required_categori
         kexinit.kex_algorithms,
         [
             "mlkem768x25519-sha256",
+            "mlkem1024nistp384-sha384",
+            "mlkem768nistp256-sha256",
+            "sntrup761x25519-sha512@openssh.com",
             CURVE25519_SHA256,
             CURVE25519_SHA256_LIBSSH,
             ECDH_SHA2_NISTP256,
@@ -1099,6 +1102,8 @@ fn default_proposal_advertises_only_implemented_mechanisms_and_required_categori
     assert_eq!(
         kexinit.server_host_key_algorithms,
         [
+            "ssh-mldsa44-ed25519",
+            "ssh-mldsa87-p384",
             HOST_KEY_SSH_ED25519,
             "rsa-sha2-512",
             "rsa-sha2-256",

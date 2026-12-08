@@ -56,6 +56,8 @@ fn new_and_baseline_exchanges_complete_with_correct_session_widths_and_stages()
         ("ecdh-sha2-nistp256", 32),
         ("diffie-hellman-group16-sha512", 64),
         ("mlkem768x25519-sha256", 32),
+        ("mlkem1024nistp384-sha384", 48),
+        ("mlkem768nistp256-sha256", 32),
         ("sntrup761x25519-sha512@openssh.com", 64),
         ("ecdh-sha2-nistp384", 48),
         ("ecdh-sha2-nistp521", 64),
@@ -147,10 +149,13 @@ fn defaults_retain_existing_choices_and_advertise_only_modern_names_once() {
     let server = ServerConfig::new(Ed25519Signer::from_seed(&mut [92; 32]));
     for proposal in [client.kexinit(), server.kexinit()] {
         for name in [
+            "mlkem768x25519-sha256",
+            "mlkem1024nistp384-sha384",
+            "mlkem768nistp256-sha256",
+            "sntrup761x25519-sha512@openssh.com",
             "curve25519-sha256",
             "ecdh-sha2-nistp256",
             "diffie-hellman-group16-sha512",
-            "mlkem768x25519-sha256",
             "ecdh-sha2-nistp384",
             "ecdh-sha2-nistp521",
             "diffie-hellman-group-exchange-sha256",
@@ -164,10 +169,18 @@ fn defaults_retain_existing_choices_and_advertise_only_modern_names_once() {
                 1
             );
         }
+        assert_eq!(
+            &proposal.kex_algorithms[..4],
+            &[
+                "mlkem768x25519-sha256",
+                "mlkem1024nistp384-sha384",
+                "mlkem768nistp256-sha256",
+                "sntrup761x25519-sha512@openssh.com",
+            ]
+        );
         for name in [
             "diffie-hellman-group-exchange-sha1",
             "diffie-hellman-group1-sha1",
-            "sntrup761x25519-sha512@openssh.com",
         ] {
             assert!(!proposal.kex_algorithms.iter().any(|entry| entry == name));
         }

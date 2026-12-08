@@ -90,6 +90,8 @@ pub(crate) mod msg {
         pub const SUPPORTED_KEX_ALGORITHMS: &[&str] = &[
             "sntrup761x25519-sha512@openssh.com",
             KEX_MLKEM768X25519_SHA256,
+            "mlkem1024nistp384-sha384",
+            "mlkem768nistp256-sha256",
             CURVE25519_SHA256,
             CURVE25519_SHA256_LIBSSH,
             ECDH_SHA2_NISTP256,
@@ -99,6 +101,10 @@ pub(crate) mod msg {
             "diffie-hellman-group-exchange-sha256",
         ];
         pub const SUPPORTED_HOST_KEY_ALGORITHMS: &[&str] = &[
+            "ssh-mldsa44-ed25519",
+            "ssh-mldsa87-p384",
+            "ssh-mldsa44-ed25519-cert",
+            "ssh-mldsa87-p384-cert",
             "ssh-mldsa-44",
             "ssh-mldsa-65",
             "ssh-mldsa-87",
@@ -112,6 +118,8 @@ pub(crate) mod msg {
         ];
 
         pub const DEFAULT_HOST_KEY_ALGORITHMS: &[&str] = &[
+            "ssh-mldsa44-ed25519",
+            "ssh-mldsa87-p384",
             HOST_KEY_SSH_ED25519,
             "rsa-sha2-512",
             "rsa-sha2-256",
@@ -286,6 +294,7 @@ pub mod agent;
 pub mod agent_server;
 pub mod cert;
 pub mod chacha_cipher;
+pub mod composite_hostkey;
 pub mod compression;
 pub mod ecdsa_hostkey;
 #[path = "msg/ext_info.rs"]

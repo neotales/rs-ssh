@@ -538,6 +538,68 @@ impl ServerConfig {
         self
     }
 
+    /// Adds a composite OpenSSH 10.6+ post-quantum host key.
+    #[must_use]
+    pub fn with_composite_host_key(
+        mut self,
+        signer: neotales_ssh::composite_hostkey::CompositeSigner,
+    ) -> Self {
+        let name = signer.algorithm_name();
+        self.additional_signers
+            .push(Arc::new(HostSigner::Composite(Box::new(signer))));
+        if !self
+            .kexinit
+            .server_host_key_algorithms
+            .iter()
+            .any(|entry| entry == name)
+        {
+            self.kexinit
+                .server_host_key_algorithms
+                .push(name.to_owned());
+        }
+        self
+    }
+
+    /// Adds a composite OpenSSH 10.6+ host certificate paired with its subject signer.
+    ///
+    /// # Errors
+    /// Returns [`HostKeyError::InvalidPublicKey`] if the certificate is not a valid host
+    /// certificate for `signer`.
+    pub fn with_composite_host_certificate(
+        mut self,
+        certificate_blob: Vec<u8>,
+        signer: neotales_ssh::composite_hostkey::CompositeSigner,
+    ) -> Result<Self, HostKeyError> {
+        let certificate = neotales_ssh::cert::parse_certificate(&certificate_blob)
+            .map_err(|_| HostKeyError::InvalidPublicKey)?;
+        let expected_cert_alg = signer.certificate_algorithm_name();
+        if certificate.algorithm() != expected_cert_alg
+            || certificate.certificate_type() != neotales_ssh::cert::CertificateType::Host
+            || certificate.subject_public_key_blob()
+                != signer
+                    .public_key_blob()
+                    .map_err(|_| HostKeyError::InvalidPublicKey)?
+        {
+            return Err(HostKeyError::InvalidPublicKey);
+        }
+        self.additional_signers
+            .push(Arc::new(HostSigner::CompositeCertificate {
+                signer: Box::new(signer),
+                blob: certificate_blob,
+            }));
+        if !self
+            .kexinit
+            .server_host_key_algorithms
+            .iter()
+            .any(|entry| entry == expected_cert_alg)
+        {
+            self.kexinit
+                .server_host_key_algorithms
+                .insert(0, expected_cert_alg.to_owned());
+        }
+        Ok(self)
+    }
+
     fn select_signer(&self, algorithm: &str) -> Option<Arc<HostSigner>> {
         if algorithm == HOST_KEY_SSH_ED25519 {
             return Some(Arc::new(HostSigner::Ed25519(Arc::clone(&self.signer))));
@@ -3125,6 +3187,9 @@ fn supported_server_kexinit(cookie: [u8; 16]) -> KexInit {
         cookie,
         vec![
             KEX_MLKEM768X25519_SHA256.to_owned(),
+            crate::kex::mlkem_nist::MLKEM1024_NISTP384_NAME.to_owned(),
+            crate::kex::mlkem_nist::MLKEM768_NISTP256_NAME.to_owned(),
+            crate::kex::sntrup::NAME.to_owned(),
             CURVE25519_SHA256.to_owned(),
             CURVE25519_SHA256_LIBSSH.to_owned(),
             ECDH_SHA2_NISTP256.to_owned(),

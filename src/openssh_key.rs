@@ -14,6 +14,7 @@ use std::fmt;
 
 use crypto_bigint::ConcatenatingMul as _;
 
+use neotales_ssh::composite_hostkey::{CompositeAlgorithm, CompositePublicKey, CompositeSigner};
 use neotales_ssh::ecdsa_hostkey::{ECDSA_SECRET_SCALAR_LENGTH, EcdsaSigner};
 use neotales_ssh::{Error as WireError, Reader, Writer};
 use neotales_x509::openssh_bcrypt::{self, OpenSshBcryptError};
@@ -32,6 +33,10 @@ const KDF_BCRYPT: &[u8] = b"bcrypt";
 const SSH_ED25519: &[u8] = b"ssh-ed25519";
 const SSH_RSA: &[u8] = b"ssh-rsa";
 const SSH_ECDSA_SHA2_NISTP256: &[u8] = b"ecdsa-sha2-nistp256";
+const SSH_MLDSA44_ED25519: &[u8] = b"ssh-mldsa44-ed25519";
+const SSH_MLDSA87_P384: &[u8] = b"ssh-mldsa87-p384";
+const COMPOSITE_SEED_LENGTH: usize = 32;
+const P384_SCALAR_LENGTH: usize = 48;
 const ECDSA_CURVE_NISTP256: &[u8] = b"nistp256";
 const ED25519_SEED_LENGTH: usize = 32;
 const ED25519_PRIVATE_LENGTH: usize = 64;
@@ -188,6 +193,15 @@ pub enum OpenSshPrivateKey {
         /// The raw OpenSSH comment bytes.
         comment: Vec<u8>,
     },
+    /// A composite OpenSSH 10.6+ post-quantum + classical key and its blob.
+    Composite {
+        /// The decoded composite signer (zeroized on drop).
+        signer: Box<CompositeSigner>,
+        /// The complete `ssh-mldsa44-ed25519` or `ssh-mldsa87-p384` public-key blob.
+        public_blob: Vec<u8>,
+        /// The raw OpenSSH comment bytes.
+        comment: Vec<u8>,
+    },
 }
 
 impl OpenSshPrivateKey {
@@ -216,7 +230,8 @@ impl OpenSshPrivateKey {
         match self {
             Self::Ed25519 { public_blob, .. }
             | Self::Ecdsa { public_blob, .. }
-            | Self::Rsa { public_blob, .. } => public_blob,
+            | Self::Rsa { public_blob, .. }
+            | Self::Composite { public_blob, .. } => public_blob,
         }
     }
 
@@ -232,7 +247,8 @@ impl OpenSshPrivateKey {
         match self {
             Self::Ed25519 { comment, .. }
             | Self::Ecdsa { comment, .. }
-            | Self::Rsa { comment, .. } => comment,
+            | Self::Rsa { comment, .. }
+            | Self::Composite { comment, .. } => comment,
         }
     }
 
@@ -241,7 +257,7 @@ impl OpenSshPrivateKey {
     pub fn seed(&self) -> Option<&[u8]> {
         match self {
             Self::Ed25519 { seed, .. } => Some(seed.as_slice()),
-            Self::Ecdsa { .. } | Self::Rsa { .. } => None,
+            Self::Ecdsa { .. } | Self::Rsa { .. } | Self::Composite { .. } => None,
         }
     }
 
@@ -250,16 +266,25 @@ impl OpenSshPrivateKey {
     pub fn ecdsa_secret(&self) -> Option<&[u8; ECDSA_SECRET_SCALAR_LENGTH]> {
         match self {
             Self::Ecdsa { secret, .. } => Some(&**secret),
-            Self::Ed25519 { .. } | Self::Rsa { .. } => None,
+            Self::Ed25519 { .. } | Self::Rsa { .. } | Self::Composite { .. } => None,
         }
     }
 
-    /// Returns `(p, q, e)` for RSA, or `None` for an Ed25519 key.
+    /// Returns `(p, q, e)` for RSA, or `None` for any other key type.
     #[must_use]
     pub fn rsa_components(&self) -> Option<(&[u8], &[u8], &[u8])> {
         match self {
             Self::Rsa { p, q, e, .. } => Some((p.as_slice(), q.as_slice(), e.as_slice())),
-            Self::Ed25519 { .. } | Self::Ecdsa { .. } => None,
+            Self::Ed25519 { .. } | Self::Ecdsa { .. } | Self::Composite { .. } => None,
+        }
+    }
+
+    /// Returns the composite signer, or `None` for any other key type.
+    #[must_use]
+    pub fn composite_signer(&self) -> Option<&CompositeSigner> {
+        match self {
+            Self::Composite { signer, .. } => Some(signer),
+            Self::Ed25519 { .. } | Self::Ecdsa { .. } | Self::Rsa { .. } => None,
         }
     }
 }
@@ -282,6 +307,11 @@ impl fmt::Debug for OpenSshPrivateKey {
                 comment,
                 ..
             } => ("ssh-rsa", public_blob.len(), comment.len()),
+            Self::Composite {
+                signer,
+                public_blob,
+                comment,
+            } => (signer.algorithm_name(), public_blob.len(), comment.len()),
         };
         formatter
             .debug_struct("OpenSshPrivateKey")
@@ -472,6 +502,10 @@ enum PublicKeyMaterial {
         e: Vec<u8>,
         n: Vec<u8>,
     },
+    Composite {
+        algorithm: CompositeAlgorithm,
+        public_field: Vec<u8>,
+    },
 }
 
 enum ParsedPrivate {
@@ -485,6 +519,9 @@ enum ParsedPrivate {
         p: Zeroizing<Vec<u8>>,
         q: Zeroizing<Vec<u8>>,
         e: Zeroizing<Vec<u8>>,
+    },
+    Composite {
+        signer: Box<CompositeSigner>,
     },
 }
 
@@ -581,6 +618,27 @@ fn parse_public_blob(blob: &[u8]) -> Result<PublicKeyMaterial, OpenSshKeyError> 
                 secret: None,
             }
         }
+        value if value == SSH_MLDSA44_ED25519 => {
+            let public_field = read_public_string(&mut reader)?.to_vec();
+            CompositePublicKey::from_public_field(
+                CompositeAlgorithm::MlDsa44Ed25519,
+                &public_field,
+            )
+            .map_err(|_| OpenSshKeyError::InvalidPublicKey)?;
+            PublicKeyMaterial::Composite {
+                algorithm: CompositeAlgorithm::MlDsa44Ed25519,
+                public_field,
+            }
+        }
+        value if value == SSH_MLDSA87_P384 => {
+            let public_field = read_public_string(&mut reader)?.to_vec();
+            CompositePublicKey::from_public_field(CompositeAlgorithm::MlDsa87P384, &public_field)
+                .map_err(|_| OpenSshKeyError::InvalidPublicKey)?;
+            PublicKeyMaterial::Composite {
+                algorithm: CompositeAlgorithm::MlDsa87P384,
+                public_field,
+            }
+        }
         _ => return Err(OpenSshKeyError::UnsupportedKeyType),
     };
     if !reader.is_empty() {
@@ -612,7 +670,9 @@ fn parse_private_section(
             PublicKeyMaterial::Ed25519(outer_public) => {
                 parse_ed25519_private(&mut reader, &outer_public)?
             }
-            PublicKeyMaterial::Ecdsa { .. } | PublicKeyMaterial::Rsa { .. } => {
+            PublicKeyMaterial::Ecdsa { .. }
+            | PublicKeyMaterial::Rsa { .. }
+            | PublicKeyMaterial::Composite { .. } => {
                 return Err(OpenSshKeyError::PublicKeyMismatch);
             }
         },
@@ -620,15 +680,33 @@ fn parse_private_section(
             PublicKeyMaterial::Ecdsa { point, .. } => {
                 parse_ecdsa_private(&mut reader, &point, &public_blob)?
             }
-            PublicKeyMaterial::Ed25519(_) | PublicKeyMaterial::Rsa { .. } => {
+            PublicKeyMaterial::Ed25519(_)
+            | PublicKeyMaterial::Rsa { .. }
+            | PublicKeyMaterial::Composite { .. } => {
                 return Err(OpenSshKeyError::PublicKeyMismatch);
             }
         },
         value if value == SSH_RSA => match public_material {
             PublicKeyMaterial::Rsa { e, n } => parse_rsa_private(&mut reader, &e, &n)?,
-            PublicKeyMaterial::Ed25519(_) | PublicKeyMaterial::Ecdsa { .. } => {
+            PublicKeyMaterial::Ed25519(_)
+            | PublicKeyMaterial::Ecdsa { .. }
+            | PublicKeyMaterial::Composite { .. } => {
                 return Err(OpenSshKeyError::PublicKeyMismatch);
             }
+        },
+        value if value == SSH_MLDSA44_ED25519 => match public_material {
+            PublicKeyMaterial::Composite {
+                algorithm: CompositeAlgorithm::MlDsa44Ed25519,
+                public_field,
+            } => parse_mldsa44_ed25519_private(&mut reader, &public_field, &public_blob)?,
+            _ => return Err(OpenSshKeyError::PublicKeyMismatch),
+        },
+        value if value == SSH_MLDSA87_P384 => match public_material {
+            PublicKeyMaterial::Composite {
+                algorithm: CompositeAlgorithm::MlDsa87P384,
+                public_field,
+            } => parse_mldsa87_p384_private(&mut reader, &public_field, &public_blob)?,
+            _ => return Err(OpenSshKeyError::PublicKeyMismatch),
         },
         _ => return Err(OpenSshKeyError::UnsupportedKeyType),
     };
@@ -653,6 +731,11 @@ fn parse_private_section(
             p,
             q,
             e,
+            public_blob,
+            comment,
+        }),
+        ParsedPrivate::Composite { signer } => Ok(OpenSshPrivateKey::Composite {
+            signer,
             public_blob,
             comment,
         }),
@@ -731,6 +814,72 @@ fn parse_ecdsa_private(
         return Err(OpenSshKeyError::PublicKeyMismatch);
     }
     Ok(ParsedPrivate::Ecdsa { secret })
+}
+
+fn parse_mldsa44_ed25519_private(
+    reader: &mut Reader<'_>,
+    outer_public_field: &[u8],
+    public_blob: &[u8],
+) -> Result<ParsedPrivate, OpenSshKeyError> {
+    let declared_public = read_string(reader)?;
+    if declared_public != outer_public_field {
+        return Err(OpenSshKeyError::PublicKeyMismatch);
+    }
+    let sk = read_string(reader)?;
+    if sk.len() != 2 * COMPOSITE_SEED_LENGTH {
+        return Err(OpenSshKeyError::InvalidPrivateKey);
+    }
+    let mut mldsa_seed = Zeroizing::new([0_u8; COMPOSITE_SEED_LENGTH]);
+    let mut ed_seed = Zeroizing::new([0_u8; COMPOSITE_SEED_LENGTH]);
+    mldsa_seed.copy_from_slice(&sk[..COMPOSITE_SEED_LENGTH]);
+    ed_seed.copy_from_slice(&sk[COMPOSITE_SEED_LENGTH..]);
+    let signer = CompositeSigner::from_mldsa44_ed25519_seeds(&mut mldsa_seed, &mut ed_seed);
+    let derived = signer
+        .public_key_blob()
+        .map_err(|_| OpenSshKeyError::InvalidPrivateKey)?;
+    if derived != public_blob {
+        return Err(OpenSshKeyError::PublicKeyMismatch);
+    }
+    Ok(ParsedPrivate::Composite {
+        signer: Box::new(signer),
+    })
+}
+
+fn parse_mldsa87_p384_private(
+    reader: &mut Reader<'_>,
+    outer_public_field: &[u8],
+    public_blob: &[u8],
+) -> Result<ParsedPrivate, OpenSshKeyError> {
+    let declared_public = read_string(reader)?;
+    if declared_public != outer_public_field {
+        return Err(OpenSshKeyError::PublicKeyMismatch);
+    }
+    let skbuf = read_string(reader)?;
+    if skbuf.len() <= COMPOSITE_SEED_LENGTH {
+        return Err(OpenSshKeyError::InvalidPrivateKey);
+    }
+    let (mldsa_seed_bytes, ec_bytes) = skbuf.split_at(COMPOSITE_SEED_LENGTH);
+    let mut inner = Reader::new(ec_bytes);
+    let scalar = read_positive_mpint(&mut inner)?;
+    if !inner.is_empty() || scalar.len() > P384_SCALAR_LENGTH {
+        return Err(OpenSshKeyError::InvalidPrivateKey);
+    }
+    let mut mldsa_seed = Zeroizing::new([0_u8; COMPOSITE_SEED_LENGTH]);
+    mldsa_seed.copy_from_slice(mldsa_seed_bytes);
+    let mut p384_scalar = Zeroizing::new([0_u8; P384_SCALAR_LENGTH]);
+    let scalar_start = P384_SCALAR_LENGTH - scalar.len();
+    p384_scalar[scalar_start..].copy_from_slice(scalar);
+    let signer = CompositeSigner::from_mldsa87_p384_secrets(&mut mldsa_seed, &mut p384_scalar)
+        .map_err(|_| OpenSshKeyError::InvalidPrivateKey)?;
+    let derived = signer
+        .public_key_blob()
+        .map_err(|_| OpenSshKeyError::InvalidPrivateKey)?;
+    if derived != public_blob {
+        return Err(OpenSshKeyError::PublicKeyMismatch);
+    }
+    Ok(ParsedPrivate::Composite {
+        signer: Box::new(signer),
+    })
 }
 
 fn rsa_uint_from_be(bytes: &[u8]) -> Result<rsa::BoxedUint, OpenSshKeyError> {
@@ -948,6 +1097,109 @@ mod tests {
         assert_eq!(parsed_seed.as_slice(), seed);
         assert_eq!(parsed_blob, public_blob);
         assert_eq!(comment, b"comment123456");
+        Ok(())
+    }
+
+    #[test]
+    fn parses_mldsa44_ed25519_and_mldsa87_p384_openssh_key_v1_fixtures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::CompositeSigner;
+        fn wrap_openssh_v1(public_blob: &[u8], private_payload: Vec<u8>) -> Vec<u8> {
+            let mut input = b"openssh-key-v1\0".to_vec();
+            input.extend_from_slice(&ssh_string(b"none"));
+            input.extend_from_slice(&ssh_string(b"none"));
+            input.extend_from_slice(&ssh_string(&[]));
+            input.extend_from_slice(&1_u32.to_be_bytes());
+            input.extend_from_slice(&ssh_string(public_blob));
+            let mut padded = private_payload;
+            let padding_length = (8 - (padded.len() % 8)) % 8;
+            for value in 1..=padding_length {
+                padded.push(u8::try_from(value).expect("padding fits in u8"));
+            }
+            input.extend_from_slice(&ssh_string(&padded));
+            input
+        }
+
+        // 1. ssh-mldsa44-ed25519 fixture
+        let mldsa_seed_raw = [0x12_u8; 32];
+        let ed_seed_raw = [0x34_u8; 32];
+        let signer_44 = {
+            let mut m = mldsa_seed_raw;
+            let mut e = ed_seed_raw;
+            CompositeSigner::from_mldsa44_ed25519_seeds(&mut m, &mut e)
+        };
+        let pub_blob_44 = signer_44.public_key_blob()?;
+        let pub_field_44 = signer_44.public_key().public_field().to_vec();
+        let mut sk_44 = mldsa_seed_raw.to_vec();
+        sk_44.extend_from_slice(&ed_seed_raw);
+        let priv_44 = {
+            let mut w = Writer::new();
+            w.write_uint32(7);
+            w.write_uint32(7);
+            w.write_string("ssh-mldsa44-ed25519")?;
+            w.write_string(&pub_field_44)?;
+            w.write_string(&sk_44)?;
+            w.write_string(b"pq-ed")?;
+            w.into_bytes()
+        };
+        let mut empty_pass = [];
+        let parsed_44 =
+            parse_openssh_private_key(&wrap_openssh_v1(&pub_blob_44, priv_44), &mut empty_pass)?;
+        let parsed_signer_44 = parsed_44
+            .composite_signer()
+            .ok_or("expected composite signer")?;
+        let sig_44 = parsed_signer_44.sign(b"hello-44")?;
+        signer_44.public_key().verify(&sig_44, b"hello-44")?;
+
+        // 2. ssh-mldsa87-p384 fixture
+        let mldsa87_seed_raw = [0x56_u8; 32];
+        let p384_scalar_raw = [0x78_u8; 48];
+        let signer_87 = {
+            let mut m = mldsa87_seed_raw;
+            let mut p = p384_scalar_raw;
+            CompositeSigner::from_mldsa87_p384_secrets(&mut m, &mut p)?
+        };
+        let pub_blob_87 = signer_87.public_key_blob()?;
+        let pub_field_87 = signer_87.public_key().public_field().to_vec();
+        let mut skbuf_87 = Writer::new();
+        skbuf_87.write_raw(&mldsa87_seed_raw);
+        skbuf_87.write_mpint(p384_scalar_raw)?;
+        let priv_87 = {
+            let mut w = Writer::new();
+            w.write_uint32(11);
+            w.write_uint32(11);
+            w.write_string("ssh-mldsa87-p384")?;
+            w.write_string(&pub_field_87)?;
+            w.write_string(skbuf_87.as_slice())?;
+            w.write_string(b"pq-p384")?;
+            w.into_bytes()
+        };
+        let parsed_87 =
+            parse_openssh_private_key(&wrap_openssh_v1(&pub_blob_87, priv_87), &mut empty_pass)?;
+        let parsed_signer_87 = parsed_87
+            .composite_signer()
+            .ok_or("expected composite signer")?;
+        let sig_87 = parsed_signer_87.sign(b"hello-87")?;
+        signer_87.public_key().verify(&sig_87, b"hello-87")?;
+
+        // 3. Reject public-key / private-key mismatch
+        let mut mismatched_sk_44 = sk_44;
+        mismatched_sk_44[0] ^= 0xff;
+        let bad_priv = {
+            let mut w = Writer::new();
+            w.write_uint32(13);
+            w.write_uint32(13);
+            w.write_string("ssh-mldsa44-ed25519")?;
+            w.write_string(&pub_field_44)?;
+            w.write_string(&mismatched_sk_44)?;
+            w.write_string(b"bad")?;
+            w.into_bytes()
+        };
+        assert_eq!(
+            parse_openssh_private_key(&wrap_openssh_v1(&pub_blob_44, bad_priv), &mut empty_pass)
+                .unwrap_err(),
+            OpenSshKeyError::PublicKeyMismatch
+        );
         Ok(())
     }
 

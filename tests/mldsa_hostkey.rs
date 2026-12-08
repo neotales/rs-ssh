@@ -161,7 +161,7 @@ fn mldsa_is_opt_in_and_does_not_replace_existing_host_algorithms() {
             !proposal
                 .server_host_key_algorithms
                 .iter()
-                .any(|name| name.starts_with("ssh-mldsa"))
+                .any(|name| name.starts_with("ssh-mldsa-"))
         );
     }
     let enabled = client.clone().with_mldsa_host_keys().with_mldsa_host_keys();
