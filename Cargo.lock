@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-ssh"
-version = "0.0.0-alpha.4"
+version = "0.0.0-alpha.5"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-ssh-e2e"
-version = "0.0.0-alpha.4"
+version = "0.0.0-alpha.5"
 dependencies = [
  "base64 0.23.1",
  "neotales-ssh",
@@ -1682,15 +1682,16 @@ dependencies = [
 
 [[package]]
 name = "neotales-x509"
-version = "0.0.0-alpha.5"
+version = "0.0.0-alpha.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5aa76c4c828323bf5c4ed8411bc8b5cfea6057554644ac269ba2878129932b7f"
+checksum = "a74d842c34e1eb7f2df6a52198523cd51d2167d10e16c999c4baceb5360981e7"
 dependencies = [
  "aes",
  "base64 0.23.1",
  "blowfish",
  "ctr",
  "ed25519-dalek",
+ "getrandom 0.4.3",
  "ml-dsa",
  "p256",
  "p384",
@@ -1700,6 +1701,7 @@ dependencies = [
  "sha2",
  "subtle",
  "time",
+ "x509-parser",
  "zeroize",
 ]
 
