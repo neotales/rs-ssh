@@ -1,0 +1,27 @@
+name: Setup VaelJS
+description: Install pinned VaelJS (vjs) CLI with SHA256 verification.
+
+runs:
+  using: composite
+  steps:
+    - name: Download and verify vjs
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="v0.0.0-alpha.13"
+        asset="vjs-${version}-linux-amd64.tar.gz"
+        url="https://github.com/neotales/vaeljs/releases/download/${version}/${asset}"
+        expected_sha256="087eb239de58be0d57aeb31c8fbf132c6f4ee3e35838501052a485b193c9d0df"
+
+        archive="${RUNNER_TEMP}/${asset}"
+        bin_dir="${RUNNER_TEMP}/vjs/bin"
+
+        curl -fsSL -o "${archive}" "${url}"
+        echo "${expected_sha256}  ${archive}" | sha256sum -c -
+
+        mkdir -p "${bin_dir}"
+        tar -xzf "${archive}" -C "${bin_dir}" vjs
+        chmod +x "${bin_dir}/vjs"
+        rm -f "${archive}"
+
+        echo "${bin_dir}" >> "$GITHUB_PATH"

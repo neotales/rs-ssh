@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+usage() {
+  cat <<'EOF'
+Usage: tools/unreachable-pub [--manifest-dir DIR] [--json] [--per-file] [--skip-test-targets]
+EOF
+}
+
+export UNREACHABLE_PUB_MANIFEST_DIR="${UNREACHABLE_PUB_MANIFEST_DIR:-}"
+export UNREACHABLE_PUB_JSON="${UNREACHABLE_PUB_JSON:-0}"
+export UNREACHABLE_PUB_PER_FILE="${UNREACHABLE_PUB_PER_FILE:-0}"
+export UNREACHABLE_PUB_SKIP_TEST_TARGETS="${UNREACHABLE_PUB_SKIP_TEST_TARGETS:-0}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --manifest-dir)
+      if [ "$#" -lt 2 ]; then
+        printf 'error: --manifest-dir requires a value\n' >&2
+        usage >&2
+        exit 2
+      fi
+      UNREACHABLE_PUB_MANIFEST_DIR="$2"
+      shift 2
+      ;;
+    --manifest-dir=*)
+      UNREACHABLE_PUB_MANIFEST_DIR="${1#--manifest-dir=}"
+      shift
+      ;;
+    --json)
+      UNREACHABLE_PUB_JSON=1
+      shift
+      ;;
+    --per-file)
+      UNREACHABLE_PUB_PER_FILE=1
+      shift
+      ;;
+    --skip-test-targets)
+      UNREACHABLE_PUB_SKIP_TEST_TARGETS=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'error: unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+exec vjs "$script_dir/unreachable-pub.vts"

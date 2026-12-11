@@ -66,38 +66,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Compare the tag with Cargo.toml
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import sys
-          import tomllib
-
-          with open("Cargo.toml", "rb") as handle:
-              manifest = tomllib.load(handle)
-
-          package = manifest.get("package")
-          if not isinstance(package, dict):
-              sys.exit("Cargo.toml has no [package] table")
-
-          version = package.get("version")
-          if not isinstance(version, str):
-              sys.exit(
-                  "Cargo.toml [package] version is not a literal string. "
-                  "The root package `neotales-ssh` must carry the published version."
-              )
-
-          tag = os.environ["TAG"]
-          expected = f"v{version}"
-          print(f"tag: {tag}")
-          print(f"Cargo.toml version: {version}")
-          if tag != expected:
-              print(f"::error::tag {tag} does not match {expected} from Cargo.toml")
-              sys.exit(1)
-          PY
+        run: vjs .github/scripts/check-tag-version.vts
 
   publish:
     name: publish to crates.io
@@ -121,6 +95,8 @@ jobs:
         with:
           cache-key: release-publish
 
+      - uses: ./.github/actions/setup-vjs
+
       # Fails when the crate does not exist on crates.io yet, or when the
       # trusted publisher does not match this repository, this workflow file and
       # an empty environment. That is the intended failure: there is nothing to
@@ -138,15 +114,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
-          version=$(python3 - <<'PY'
-          import tomllib
-          with open("Cargo.toml", "rb") as handle:
-              version = tomllib.load(handle)["package"]["version"]
-          if not isinstance(version, str):
-              raise SystemExit("Cargo.toml version is not a string")
-          print(version)
-          PY
-          )
+          version=$(vjs .github/scripts/package-version.vts)
           code=$(curl -sS -o /dev/null -w '%{http_code}' \
             -H 'User-Agent: neotales-release (https://github.com/neotales)' \
             "https://crates.io/api/v1/crates/neotales-ssh/${version}" || echo 000)

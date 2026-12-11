@@ -15,7 +15,7 @@ Count it with:
 
 ```sh
 export PATH="$HOME/.local/share/mise/installs/rust/1.98.1:$PATH"
-ssh/ssh/tools/unreachable-pub.py --per-file
+ssh/ssh/tools/unreachable-pub --per-file
 ```
 
 The tool exits non-zero if the library target is not zero, so it is usable as a
@@ -174,4 +174,4 @@ the check that the sweep did not narrow anything a public signature mentions.
 ## See also
 
 - [`../README.md`](../README.md) — what the crate is.
-- `tools/unreachable-pub.py` — the measurement, and the gate.
+- `tools/unreachable-pub` (`tools/unreachable-pub.vts`) — the measurement, and the gate.

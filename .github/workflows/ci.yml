@@ -94,34 +94,12 @@ jobs:
         with:
           cache-key: msrv
 
+      - uses: ./.github/actions/setup-vjs
+
       # Every workspace member must declare the same minimum, not just the
       # first package cargo happens to list.
       - name: Check the declared minimum Rust version
-        run: |
-          set -euo pipefail
-          cargo metadata --no-deps --format-version 1 > metadata.json
-          python3 - <<'PY'
-          import json
-          import sys
-
-          with open("metadata.json", encoding="utf-8") as handle:
-              packages = json.load(handle)["packages"]
-
-          if not packages:
-              sys.exit("cargo metadata listed no packages")
-
-          failed = False
-          for package in packages:
-              declared = package.get("rust_version") or ""
-              print(f"{package['name']}: rust-version {declared or '<unset>'}")
-              if declared != "1.100":
-                  print(
-                      f"::error::{package['name']} must declare "
-                      f'rust-version = "1.100", found {declared or "<unset>"}.'
-                  )
-                  failed = True
-          sys.exit(1 if failed else 0)
-          PY
+        run: vjs .github/scripts/check-msrv.vts
 
       # The whole workspace, so the unpublished `e2e` member is compiled on the
       # minimum version too. Its runtime gate is unset here, so the real peers

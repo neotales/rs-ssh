@@ -1,0 +1,27 @@
+import { readTextFile } from "vael:fs";
+import process from "node:process";
+import { parseToml, type TomlTable } from "./toml.vts";
+
+function isPlainObject(value: unknown): value is TomlTable {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function main(): number {
+  const manifest = parseToml(readTextFile("Cargo.toml"));
+  const pkg = manifest.package;
+  if (!isPlainObject(pkg)) {
+    console.error("Cargo.toml has no [package] table");
+    return 1;
+  }
+
+  const version = pkg.version;
+  if (typeof version !== "string") {
+    console.error("Cargo.toml version is not a string");
+    return 1;
+  }
+
+  console.log(version);
+  return 0;
+}
+
+process.exitCode = main();

@@ -1,0 +1,252 @@
+#!/usr/bin/env vjs
+// Count `unreachable_pub` items in `neotales-ssh`, separated by target.
+
+import { execSync } from "vael:exec";
+import { posix as path } from "vael:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const HERE = path.dirname(SCRIPT_PATH);
+const DEFAULT_CRATE = path.dirname(HERE);
+const OWN_DIRECTORY = "/src/";
+
+interface SpanRecord {
+  is_primary?: unknown;
+  file_name?: unknown;
+  line_start?: unknown;
+}
+
+interface DiagnosticMessage {
+  code?: { code?: unknown } | null;
+  spans?: SpanRecord[];
+}
+
+interface CargoJsonRecord {
+  message?: DiagnosticMessage | null;
+  target?: { kind?: unknown; name?: unknown } | null;
+}
+
+interface SourceItem {
+  readonly file: string;
+  readonly line: number;
+}
+
+function isOwnSource(fileName: string, crateDirName: string): boolean {
+  const normalized = path.normalize(fileName.replace(/\\/g, "/"));
+  if (!normalized.includes(OWN_DIRECTORY)) {
+    return false;
+  }
+  const parts = normalized.split("/");
+  const idx = parts.indexOf(crateDirName);
+  return idx !== -1 && idx < parts.length - 1;
+}
+
+function runCargoClippy(
+  crateDir: string,
+  targetFlag: "--lib" | "--tests",
+  label: string,
+): string {
+  const result = execSync(
+    [
+      "cargo",
+      "clippy",
+      "--manifest-path",
+      path.join(crateDir, "Cargo.toml"),
+      targetFlag,
+      "--all-features",
+      "--message-format=json",
+    ],
+    {
+      stdout: "piped",
+      stderr: "piped",
+    },
+  );
+  const stdout = result.text();
+  if (!result.success && stdout.length === 0) {
+    const err = result.errorText();
+    if (err.length > 0) {
+      process.stderr.write(err);
+    }
+    console.error(`${label} failed: exit ${result.code}`);
+    process.exit(1);
+  }
+  if (result.truncated) {
+    console.error(`${label} output was truncated`);
+    process.exit(1);
+  }
+  return stdout;
+}
+
+function itemKey(item: SourceItem): string {
+  return `${item.file}\0${item.line}`;
+}
+
+function sortItems(items: Iterable<SourceItem>): SourceItem[] {
+  return Array.from(items).sort((a, b) => {
+    if (a.file < b.file) return -1;
+    if (a.file > b.file) return 1;
+    return a.line - b.line;
+  });
+}
+
+function collect(crateDir: string, crateDirName: string): SourceItem[] {
+  const lib = new Map<string, SourceItem>();
+  const stdout = runCargoClippy(crateDir, "--lib", "cargo clippy");
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) {
+      continue;
+    }
+    let record: CargoJsonRecord;
+    try {
+      record = JSON.parse(line) as CargoJsonRecord;
+    } catch {
+      continue;
+    }
+    const message = record.message;
+    if (!message || message.code?.code !== "unreachable_pub") {
+      continue;
+    }
+    for (const span of message.spans ?? []) {
+      if (!span.is_primary) {
+        continue;
+      }
+      const name = typeof span.file_name === "string" ? span.file_name : "";
+      if (!isOwnSource(name, crateDirName)) {
+        continue;
+      }
+      if (typeof span.line_start !== "number") {
+        continue;
+      }
+      const item: SourceItem = { file: name, line: span.line_start };
+      lib.set(itemKey(item), item);
+    }
+  }
+
+  return sortItems(lib.values());
+}
+
+function collectTests(crateDir: string, crateDirName: string): Map<string, SourceItem> {
+  const found = new Map<string, SourceItem>();
+  const stdout = runCargoClippy(crateDir, "--tests", "cargo clippy --tests");
+  const expectedLibTarget = crateDirName.replace(/-/g, "_");
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) {
+      continue;
+    }
+    let record: CargoJsonRecord;
+    try {
+      record = JSON.parse(line) as CargoJsonRecord;
+    } catch {
+      continue;
+    }
+    const message = record.message;
+    if (!message || message.code?.code !== "unreachable_pub") {
+      continue;
+    }
+    const rawName = record.target?.name;
+    const targetName = Array.isArray(rawName) ? rawName[0] : rawName;
+    if (targetName === expectedLibTarget) {
+      continue;
+    }
+    for (const span of message.spans ?? []) {
+      if (!span.is_primary) {
+        continue;
+      }
+      const fileName = typeof span.file_name === "string" ? span.file_name : "";
+      if (!isOwnSource(fileName, crateDirName)) {
+        continue;
+      }
+      if (typeof span.line_start !== "number") {
+        continue;
+      }
+      const item: SourceItem = { file: fileName, line: span.line_start };
+      found.set(itemKey(item), item);
+    }
+  }
+
+  return found;
+}
+
+function byFile(items: SourceItem[]): Array<[string, number]> {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    counts.set(item.file, (counts.get(item.file) ?? 0) + 1);
+  }
+  return Array.from(counts.entries()).sort((a, b) => {
+    if (b[1] !== a[1]) return b[1] - a[1];
+    return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+  });
+}
+
+function sortedRecord(entries: Array<[string, number]>): Record<string, number> {
+  const sorted = [...entries].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const out: Record<string, number> = {};
+  for (const [k, v] of sorted) {
+    out[k] = v;
+  }
+  return out;
+}
+
+function main(): number {
+  const manifestDirEnv = process.env.UNREACHABLE_PUB_MANIFEST_DIR;
+  const crateDir = path.resolve(
+    manifestDirEnv && manifestDirEnv.length > 0 ? manifestDirEnv : DEFAULT_CRATE,
+  );
+  const crateDirName = path.basename(crateDir);
+  const jsonOutput = process.env.UNREACHABLE_PUB_JSON === "1";
+  const perFile = process.env.UNREACHABLE_PUB_PER_FILE === "1";
+  const skipTestTargets = process.env.UNREACHABLE_PUB_SKIP_TEST_TARGETS === "1";
+
+  const library = collect(crateDir, crateDirName);
+  const libKeys = new Set(library.map(itemKey));
+
+  const testOnlyItems: SourceItem[] = [];
+  if (!skipTestTargets) {
+    const testMap = collectTests(crateDir, crateDirName);
+    for (const [key, item] of testMap.entries()) {
+      if (!libKeys.has(key)) {
+        testOnlyItems.push(item);
+      }
+    }
+  }
+
+  const libraryByFile = byFile(library);
+  const testTargetsByFile = byFile(sortItems(testOnlyItems));
+
+  if (jsonOutput) {
+    const report = {
+      library: library.length,
+      library_by_file: sortedRecord(libraryByFile),
+      test_targets_by_file: sortedRecord(testTargetsByFile),
+      test_targets_only: testOnlyItems.length,
+    };
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`library target (the published surface): ${library.length}`);
+    console.log(`test targets only (harness artefact):    ${testOnlyItems.length}`);
+    if (perFile) {
+      for (const [name, count] of libraryByFile) {
+        console.log(`  ${String(count).padStart(5, " ")}  ${name}`);
+      }
+      for (const [name, count] of testTargetsByFile) {
+        console.log(`  ${String(count).padStart(5, " ")}  ${name}  (test targets only)`);
+      }
+    }
+  }
+
+  if (library.length > 0) {
+    console.error(
+      "library target is not zero; see docs/visibility.md for the one item " +
+        "that is expected to remain and why",
+    );
+    return 1;
+  }
+  return 0;
+}
+
+process.exitCode = main();

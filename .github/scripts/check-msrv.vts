@@ -1,0 +1,47 @@
+import { execSync } from "vael:exec";
+import process from "node:process";
+
+const EXPECTED_MSRV = "1.100";
+
+interface CargoPackage {
+  name?: string;
+  rust_version?: string | null;
+}
+
+interface CargoMetadata {
+  packages?: CargoPackage[];
+}
+
+function main(): number {
+  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+    stdout: "piped",
+    stderr: "inherit",
+  });
+  if (!output.success) {
+    console.error("::error::cargo metadata failed");
+    return 1;
+  }
+
+  const metadata = JSON.parse(output.text()) as CargoMetadata;
+  const packages = metadata.packages ?? [];
+  if (packages.length === 0) {
+    console.error("::error::cargo metadata listed no packages");
+    return 1;
+  }
+
+  let failed = false;
+  for (const pkg of packages) {
+    const name = pkg.name ?? "<unnamed>";
+    const declared = pkg.rust_version ?? "";
+    console.log(`${name}: rust-version ${declared || "<unset>"}`);
+    if (declared !== EXPECTED_MSRV) {
+      console.error(
+        `::error::${name} must declare rust-version = "${EXPECTED_MSRV}", found ${declared || "<unset>"}.`,
+      );
+      failed = true;
+    }
+  }
+  return failed ? 1 : 0;
+}
+
+process.exitCode = main();
