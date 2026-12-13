@@ -9,6 +9,8 @@
 //! to the stream, while callers that supply another [`Read`] + [`Write`]
 //! transport remain responsible for its I/O policy. `connect_pipe` opens only
 //! a caller-supplied local Windows pipe path, without discovery or environment.
+//! Every request frame is flushed before its response is read, so a buffered
+//! transport delivers the request rather than leaving it in its buffer.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -140,9 +142,12 @@ impl From<WireError> for AgentError {
 
 /// A sequential SSH agent protocol client over any byte transport.
 ///
-/// Each request writes one complete frame and waits for exactly one complete
-/// response frame. The client itself has no timer; callers using a generic
-/// transport must enforce their own read/write budget.
+/// Each request writes one complete frame, flushes the transport, and waits for
+/// exactly one complete response frame. The flush is what lets a buffered
+/// [`Read`] + [`Write`] transport send the request before the client blocks on
+/// the response; it is not a durability signal for the agent. The client itself
+/// has no timer; callers using a generic transport must enforce their own
+/// read/write budget.
 #[derive(Debug)]
 pub struct AgentClient<T> {
     transport: T,
@@ -371,6 +376,9 @@ where
         let length = u32::try_from(payload.len()).map_err(|_| AgentError::FrameTooLarge)?;
         self.transport.write_all(&length.to_be_bytes())?;
         self.transport.write_all(payload)?;
+        // A buffered transport holds the request until it is flushed, and the
+        // client cannot read a response to a request the agent has not seen.
+        self.transport.flush().map_err(AgentError::Io)?;
         Ok(())
     }
 
@@ -422,32 +430,97 @@ pub fn connect_unix(path: impl AsRef<Path>) -> Result<AgentClient<io::Empty>, Ag
     Err(AgentError::UnsupportedPlatform)
 }
 
-/// Opens a caller-supplied local Windows named pipe in synchronous byte mode.
-/// Accepts the explicit `\\.\pipe\` namespace only, with a nonempty name.
-/// No default pipe name or process environment is consulted. The caller owns
-/// blocking-I/O policy; unlike `UnixStream`, `File` has no portable timeout setter.
+/// The literal namespace prefix a local Windows named-pipe path must start with.
+const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\";
+
+/// `SECURITY_SQOS_PRESENT`: the quality-of-service word is in the open attributes.
+#[cfg(windows)]
+const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+
+/// `SECURITY_IDENTIFICATION`: the server may identify the client, never impersonate it.
+#[cfg(windows)]
+const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+
+/// Validates a caller-supplied local Windows named-pipe path and returns its name.
+///
+/// The returned string is the part after `\\.\pipe\`, including any separator
+/// between nested components. This function is compiled on every platform and
+/// performs no I/O, so the same rules are exercised by tests on Unix.
+/// [`connect_pipe`] applies it before opening a pipe on Windows.
+///
+/// A path is accepted only when:
+///
+/// - it is valid UTF-8, because the pipe name is later handed to the OS as text;
+/// - it starts with the literal `\\.\pipe\` device namespace, which keeps the
+///   open inside the local pipe namespace instead of naming a file;
+/// - the remaining name is non-empty;
+/// - the name contains neither `/` nor a NUL byte, so a Unix-style separator or
+///   an over-long name truncated at a NUL cannot masquerade as a pipe; and
+/// - no `\`-separated component is empty, `.`, or `..`.
+///
+/// Refusing `.` and `..` is what stops `\\.\pipe\..\C:\secret` from naming the
+/// `C:\secret` file through the device namespace, and refusing empty
+/// components also rejects `\\.\pipe\a\\b` and a trailing separator.
 ///
 /// # Errors
-/// Returns a fixed invalid-frame error for non-pipe paths, or an I/O error
-/// when the pipe is absent, busy, or access is denied. No retries are hidden.
-#[cfg(windows)]
-pub fn connect_pipe(path: impl AsRef<Path>) -> Result<AgentClient<std::fs::File>, AgentError> {
-    let path = path.as_ref();
-    if !path
-        .to_str()
-        .is_some_and(|value| value.starts_with(r"\\.\pipe\") && value.len() > 9)
+///
+/// Returns [`AgentError::InvalidFrame`] for any path that fails one of the
+/// rules above. Nothing is opened.
+pub fn validate_windows_pipe_path(path: &Path) -> Result<&str, AgentError> {
+    let encoded = path.to_str().ok_or(AgentError::InvalidFrame)?;
+    let name = encoded
+        .strip_prefix(WINDOWS_PIPE_PREFIX)
+        .ok_or(AgentError::InvalidFrame)?;
+    if name.is_empty() || name.contains('/') || name.contains('\0') {
+        return Err(AgentError::InvalidFrame);
+    }
+    if name
+        .split('\\')
+        .any(|component| component.is_empty() || component == "." || component == "..")
     {
         return Err(AgentError::InvalidFrame);
     }
+    Ok(name)
+}
+
+/// Opens a caller-supplied local Windows named pipe in synchronous byte mode.
+///
+/// The path must pass [`validate_windows_pipe_path`]: the explicit `\\.\pipe\`
+/// namespace, a non-empty name, no `/` or NUL byte, and no empty, `.` or `..`
+/// component. The handle requests
+/// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, so the pipe server may
+/// identify this process but cannot impersonate it while answering. No default
+/// pipe name or process environment is consulted. The caller owns blocking-I/O
+/// policy; unlike `UnixStream`, `File` has no portable timeout setter.
+///
+/// # Errors
+///
+/// Returns [`AgentError::InvalidFrame`] for a path that is not a local named
+/// pipe, or [`AgentError::Io`] when the pipe is absent, busy, or access is
+/// denied. No retries are hidden.
+#[cfg(windows)]
+pub fn connect_pipe(path: impl AsRef<Path>) -> Result<AgentClient<std::fs::File>, AgentError> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let path = path.as_ref();
+    validate_windows_pipe_path(path)?;
     let stream = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
         .open(path)?;
     Ok(AgentClient::new(stream))
 }
 
 /// Reports that Windows named pipes are unavailable on this platform.
-/// Does not access the supplied path or pretend it is a regular file/socket.
+///
+/// The supplied path is ignored without a filesystem access and without
+/// validation, so every call returns [`AgentError::UnsupportedPlatform`] even
+/// for a path that [`validate_windows_pipe_path`] would reject. A caller can
+/// therefore build the same pipe path on any platform and learn that the
+/// connector is absent, rather than have the path mistaken for a file or
+/// socket. On Windows, [`validate_windows_pipe_path`] documents the rules
+/// [`connect_pipe`] applies before opening.
 ///
 /// # Errors
 /// Always returns `AgentError::UnsupportedPlatform`.
@@ -494,5 +567,85 @@ fn default_signing_flags(key_blob: &[u8]) -> Result<u32, AgentError> {
         | b"ecdsa-sha2-nistp521" => Ok(0),
         b"ssh-rsa" => Ok(SSH_AGENT_RSA_SHA2_256),
         _ => Err(AgentError::UnsupportedKey),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{AgentError, validate_windows_pipe_path};
+
+    #[test]
+    fn rejects_pipe_paths_that_escape_or_misname_the_namespace() {
+        for path in [
+            r"\\.\pipe\",
+            r"\\.\pipe\..\C:\foo",
+            r"\\.\pipe\..\PhysicalDrive0",
+            r"\\.\pipe\../UNC/evil",
+            r"\\.\pipe\a/b",
+            r"\\.\pipe\a\.\b",
+            r"\\.\pipe\a\..\b",
+            r"\\.\pipe\a\\b",
+            "\\\\.\\pipe\\a\0b",
+            r"C:\pipe\foo",
+        ] {
+            assert!(
+                matches!(
+                    validate_windows_pipe_path(Path::new(path)),
+                    Err(AgentError::InvalidFrame)
+                ),
+                "expected {path:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_name_without_the_local_pipe_prefix() {
+        for path in [
+            r"\\.\pipe",
+            r"\\.\pipeopenssh-ssh-agent",
+            r"\\.\PIPE\openssh-ssh-agent",
+            r"\\localhost\pipe\openssh-ssh-agent",
+            r"\pipe\openssh-ssh-agent",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    validate_windows_pipe_path(Path::new(path)),
+                    Err(AgentError::InvalidFrame)
+                ),
+                "expected {path:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_only_a_plain_local_pipe_name() {
+        let name = validate_windows_pipe_path(Path::new(r"\\.\pipe\openssh-ssh-agent"))
+            .expect("a plain local pipe name is accepted");
+        assert_eq!(name, "openssh-ssh-agent");
+
+        let nested = validate_windows_pipe_path(Path::new(r"\\.\pipe\sub\agent"))
+            .expect("a nested local pipe name is accepted");
+        assert_eq!(nested, r"sub\agent");
+
+        // Names that merely look like traversal are still plain components.
+        let dotted = validate_windows_pipe_path(Path::new(r"\\.\pipe\a..b"))
+            .expect("an embedded double dot is not a traversal component");
+        assert_eq!(dotted, "a..b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_pipe_path_that_is_not_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"\\.\\pipe\\\xff"));
+        assert!(matches!(
+            validate_windows_pipe_path(path),
+            Err(AgentError::InvalidFrame)
+        ));
     }
 }

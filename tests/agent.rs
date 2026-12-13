@@ -273,3 +273,52 @@ fn socket_path_uses_the_last_explicit_auth_sock_and_ignores_the_process() {
     assert_eq!(socket_path_from_env(&cleared), None);
     assert_eq!(socket_path_from_env(&[] as &[(&str, &str)]), None);
 }
+
+/// A transport whose server sees a request only once the client flushes.
+///
+/// `read` never invents a response: bytes exist only after `flush` has handed
+/// the buffered request to the scripted server, so a client that skips the
+/// flush observes end-of-file instead of an answer.
+#[derive(Default)]
+struct BufferedAgent {
+    pending: Vec<u8>,
+    requests: Vec<Vec<u8>>,
+    response: Cursor<Vec<u8>>,
+    flushes: usize,
+}
+
+impl Read for BufferedAgent {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.response.read(buffer)
+    }
+}
+
+impl Write for BufferedAgent {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.pending.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        self.requests.push(std::mem::take(&mut self.pending));
+        // Length 5, `SSH_AGENT_IDENTITIES_ANSWER`, and a zero identity count.
+        self.response = Cursor::new(vec![0, 0, 0, 5, SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0]);
+        Ok(())
+    }
+}
+
+#[test]
+fn delivers_a_request_only_after_flushing_the_transport() -> Result<(), Box<dyn Error>> {
+    let mut client = AgentClient::new(BufferedAgent::default());
+    let identities = client.identities()?;
+    assert_eq!(identities.len(), 0);
+
+    let transport = client.into_inner();
+    assert_eq!(transport.flushes, 1);
+    assert_eq!(
+        transport.requests,
+        [vec![0, 0, 0, 1, SSH_AGENTC_REQUEST_IDENTITIES]]
+    );
+    Ok(())
+}
