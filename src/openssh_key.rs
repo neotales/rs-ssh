@@ -70,6 +70,12 @@ pub enum OpenSshKeyError {
     InvalidCipherBlockSize,
     /// The two OpenSSH check integers did not match.
     WrongPassphrase,
+    /// The header asked for more bcrypt work than the KDF budget allows.
+    ///
+    /// This is a work-budget refusal for the untrusted import path, not a
+    /// passphrase failure. The default budget is 4,096 rounds and 8,192 total
+    /// bcrypt blocks.
+    KdfWorkLimitExceeded,
     /// The private or public key algorithm is not supported.
     UnsupportedKeyType,
     /// An SSH public-key blob was malformed.
@@ -113,6 +119,7 @@ impl OpenSshKeyError {
                 "OpenSSH private-key section has an invalid cipher block length"
             }
             Self::WrongPassphrase => "OpenSSH private-key passphrase is incorrect",
+            Self::KdfWorkLimitExceeded => "OpenSSH key KDF work limit exceeded",
             Self::UnsupportedKeyType => "OpenSSH private-key algorithm is unsupported",
             Self::InvalidPublicKey => "OpenSSH public-key blob is invalid",
             Self::InvalidPrivateKey => "OpenSSH private-key fields are invalid",
@@ -217,9 +224,11 @@ impl OpenSshPrivateKey {
     /// padding, or mismatched public and private key components. RSA component
     /// magnitudes above 8192 bits are rejected as
     /// [`OpenSshKeyError::InvalidPublicKey`] or
-    /// [`OpenSshKeyError::InvalidPrivateKey`] before RSA arithmetic. The
-    /// Docker client's 128-round bcrypt limit is its own policy, not a limit
-    /// imposed by this method.
+    /// [`OpenSshKeyError::InvalidPrivateKey`] before RSA arithmetic. An
+    /// encrypted header whose bcrypt work exceeds the default budget is
+    /// rejected as [`OpenSshKeyError::KdfWorkLimitExceeded`], never reported as
+    /// a wrong passphrase. The Docker client's 128-round bcrypt limit is its
+    /// own policy, not a limit imposed by this method.
     pub fn parse(bytes: &[u8], passphrase: &mut [u8]) -> Result<Self, OpenSshKeyError> {
         parse_openssh_private_key(bytes, passphrase)
     }
@@ -349,7 +358,8 @@ pub type OpenSSHPrivateKey = OpenSshPrivateKey;
 /// unsupported cipher or KDF, has a mismatched check integer, contains an
 /// unsupported key type, has invalid padding, or has inconsistent public and
 /// private key components. RSA components larger than 8192 bits are rejected
-/// as invalid public or private key data.
+/// as invalid public or private key data. An encrypted header above the KDF
+/// work budget is rejected as [`OpenSshKeyError::KdfWorkLimitExceeded`].
 pub fn parse_openssh_private_key(
     bytes: &[u8],
     passphrase: &mut [u8],
@@ -558,10 +568,9 @@ fn decrypt_private_section(
     passphrase: &[u8],
 ) -> Result<(), OpenSshKeyError> {
     let passphrase_copy = Zeroizing::new(passphrase.to_vec());
-    let derived = Zeroizing::new(
+    let derived =
         openssh_bcrypt::derive_key(passphrase_copy.as_slice(), salt, rounds, DERIVED_KEY_LENGTH)
-            .map_err(map_bcrypt_error)?,
-    );
+            .map_err(map_bcrypt_error)?;
     let key_bytes = derived
         .get(..32)
         .ok_or(OpenSshKeyError::InvalidKdfOptions)?;
@@ -580,10 +589,14 @@ fn decrypt_private_section(
 fn map_bcrypt_error(error: OpenSshBcryptError) -> OpenSshKeyError {
     match error {
         OpenSshBcryptError::EmptyPassword => OpenSshKeyError::WrongPassphrase,
-        OpenSshBcryptError::PasswordTooLong
-        | OpenSshBcryptError::InvalidRounds
-        | OpenSshBcryptError::InvalidSalt
-        | OpenSshBcryptError::InvalidOutputLength => OpenSshKeyError::InvalidKdfOptions,
+        OpenSshBcryptError::RoundsExceedLimit | OpenSshBcryptError::BlocksExceedLimit => {
+            OpenSshKeyError::KdfWorkLimitExceeded
+        }
+        // `PasswordTooLong`, `InvalidRounds`, `InvalidSalt`,
+        // `InvalidOutputLength`, and any variant added to the
+        // `#[non_exhaustive]` error later are malformed KDF options for this
+        // parser, and all of them fail closed.
+        _ => OpenSshKeyError::InvalidKdfOptions,
     }
 }
 
@@ -1029,6 +1042,33 @@ mod tests {
     };
     use ed25519_dalek::SigningKey;
     use neotales_ssh::Writer;
+
+    #[test]
+    fn maps_kdf_budget_errors_separately_from_a_wrong_passphrase() {
+        use super::map_bcrypt_error;
+        use neotales_x509::openssh_bcrypt::OpenSshBcryptError;
+
+        assert_eq!(
+            map_bcrypt_error(OpenSshBcryptError::RoundsExceedLimit),
+            OpenSshKeyError::KdfWorkLimitExceeded
+        );
+        assert_eq!(
+            map_bcrypt_error(OpenSshBcryptError::BlocksExceedLimit),
+            OpenSshKeyError::KdfWorkLimitExceeded
+        );
+        assert_eq!(
+            map_bcrypt_error(OpenSshBcryptError::EmptyPassword),
+            OpenSshKeyError::WrongPassphrase
+        );
+        assert_eq!(
+            map_bcrypt_error(OpenSshBcryptError::InvalidSalt),
+            OpenSshKeyError::InvalidKdfOptions
+        );
+        assert_eq!(
+            OpenSshKeyError::KdfWorkLimitExceeded.to_string(),
+            "OpenSSH key KDF work limit exceeded"
+        );
+    }
 
     #[test]
     fn rejects_bad_magic() {

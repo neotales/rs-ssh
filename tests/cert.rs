@@ -13,7 +13,8 @@ use neotales_ssh::cert::{
     CRITICAL_OPTION_FORCE_COMMAND, CRITICAL_OPTION_SOURCE_ADDRESS, CertificateError,
     CertificateType, ED25519_PUBLIC_KEY_LENGTH, SSH_ECDSA_SHA2_NISTP256_CERT_V01,
     SSH_ECDSA_SHA2_NISTP384_CERT_V01, SSH_ECDSA_SHA2_NISTP521_CERT_V01, SSH_ED25519,
-    SSH_ED25519_CERT_V01, SSH_RSA, SSH_RSA_CERT_V01, parse_certificate, verify_certificate,
+    SSH_ED25519_CERT_V01, SSH_RSA, SSH_RSA_CERT_V01, VerificationPolicy, parse_certificate,
+    verify_certificate, verify_certificate_with_policy,
 };
 use neotales_ssh::{Reader, Writer, ecdsa_hostkey, rsa_hostkey};
 
@@ -48,7 +49,7 @@ fn valid_certificate_round_trips_fields_options_and_ca_blob() -> Result<(), Box<
     let source_address = nested_string(b"192.0.2.0/24,198.51.100.7")?;
     let force_command = nested_string(b"internal-sftp")?;
     let fixture = make_fixture(
-        &["host.example", "host-alias"],
+        &["alice", "alice-alias"],
         &[
             (CRITICAL_OPTION_FORCE_COMMAND, force_command.clone()),
             (CRITICAL_OPTION_SOURCE_ADDRESS, source_address.clone()),
@@ -57,14 +58,14 @@ fn valid_certificate_round_trips_fields_options_and_ca_blob() -> Result<(), Box<
             ("permit-pty", Vec::new()),
             ("vendor.example/extension", b"retained".to_vec()),
         ],
-        CertificateType::Host,
+        CertificateType::User,
         VALID_AFTER,
         VALID_BEFORE,
     )?;
 
     let parsed = parse_certificate(&fixture.certificate)?;
     assert_eq!(parsed.algorithm(), SSH_ED25519_CERT_V01);
-    assert_eq!(parsed.certificate_type(), CertificateType::Host);
+    assert_eq!(parsed.certificate_type(), CertificateType::User);
     assert_eq!(parsed.serial(), 7);
     assert_eq!(parsed.key_id(), "test certificate");
     assert_eq!(
@@ -73,30 +74,24 @@ fn valid_certificate_round_trips_fields_options_and_ca_blob() -> Result<(), Box<
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["host.example", "host-alias"]
+        ["alice", "alice-alias"]
     );
     assert_eq!(parsed.nonce(), &[0xa5; 32]);
     assert_eq!(parsed.valid_after(), VALID_AFTER);
     assert_eq!(parsed.valid_before(), VALID_BEFORE);
     assert_eq!(parsed.subject_public_key(), Some(&fixture.subject_point));
-    assert_eq!(parsed.signature_key(), fixture.ca_blob.as_slice());
+    assert_eq!(parsed.signature_key_blob(), fixture.ca_blob.as_slice());
     assert_eq!(parsed.extensions().len(), 2);
     assert_eq!(parsed.extensions()[1].data(), b"retained");
     assert_eq!(parsed.extensions()[1].data_len(), b"retained".len());
 
-    let allowed = [
-        CRITICAL_OPTION_FORCE_COMMAND,
-        CRITICAL_OPTION_SOURCE_ADDRESS,
-    ];
-    let verified = verify_certificate(
-        &fixture.certificate,
-        CertificateType::Host,
-        "host.example",
-        NOW,
-        &allowed,
-        &fixture.ca_blob,
-    )?;
-    assert_eq!(verified.certificate_type(), CertificateType::Host);
+    // `force-command` needs explicit caller enforcement and `source-address`
+    // needs the observed peer address; both are user-certificate options.
+    let policy = VerificationPolicy::new(&fixture.ca_blob, CertificateType::User, "alice", NOW)
+        .allow_force_command_for_caller_enforcement(true)
+        .client_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10)));
+    let verified = verify_certificate_with_policy(&fixture.certificate, &policy)?;
+    assert_eq!(verified.certificate_type(), CertificateType::User);
     assert_eq!(verified.certificate().key_id(), "test certificate");
     assert_eq!(verified.source_address(), Some(&source_address[4..]));
     assert_eq!(verified.force_command(), Some(&force_command[4..]));
@@ -205,43 +200,51 @@ fn signature_principal_type_and_time_checks_fail_closed() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn unknown_critical_options_require_explicit_allowance_but_extensions_are_retained()
--> Result<(), Box<dyn Error>> {
+fn unknown_critical_options_are_rejected_and_extensions_are_retained() -> Result<(), Box<dyn Error>>
+{
     let unknown_data = b"opaque value".to_vec();
     let fixture = make_fixture(
         &["host.example"],
         &[("vendor.example/critical", unknown_data.clone())],
-        &[("vendor.example/extension", b"ignored".to_vec())],
+        &[],
         CertificateType::Host,
         VALID_AFTER,
         VALID_BEFORE,
     )?;
 
-    assert_eq!(
-        verify_certificate(
-            &fixture.certificate,
-            CertificateType::Host,
-            "host.example",
-            NOW,
-            &[],
-            &fixture.ca_point,
-        ),
-        Err(CertificateError::CriticalOptionNotAllowed)
-    );
+    // Unknown critical options always fail, even when the caller names them in
+    // the legacy allowed list: only `force-command` can be opted into, and only
+    // for user certificates.
+    for allowed in [&[][..], &["vendor.example/critical"][..]] {
+        assert_eq!(
+            verify_certificate(
+                &fixture.certificate,
+                CertificateType::Host,
+                "host.example",
+                NOW,
+                allowed,
+                &fixture.ca_point,
+            ),
+            Err(CertificateError::CriticalOptionNotAllowed)
+        );
+    }
 
+    let extensions = make_fixture(
+        &["host.example"],
+        &[],
+        &[("vendor.example/extension", b"ignored".to_vec())],
+        CertificateType::Host,
+        VALID_AFTER,
+        VALID_BEFORE,
+    )?;
     let verified = verify_certificate(
-        &fixture.certificate,
+        &extensions.certificate,
         CertificateType::Host,
         "host.example",
         NOW,
-        &["vendor.example/critical"],
-        &fixture.ca_point,
+        &[],
+        &extensions.ca_point,
     )?;
-    assert_eq!(
-        verified.critical_options()[0].name(),
-        "vendor.example/critical"
-    );
-    assert_eq!(verified.critical_options()[0].data(), unknown_data);
     assert_eq!(verified.extensions()[0].name(), "vendor.example/extension");
     assert_eq!(verified.extensions()[0].data(), b"ignored");
     Ok(())
@@ -326,7 +329,7 @@ fn parser_rejects_unsupported_algorithms_malformed_options_and_trailing_data()
 
 #[test]
 fn rsa_certificate_verifies_and_rejects_tampering_and_sha1_name() -> Result<(), Box<dyn Error>> {
-    let signer = fixed_rsa_signer()?;
+    let signer = rsa_signer(2048)?;
     let ca_blob = signer.public_key_blob()?;
     let exponent = signer
         .public_key()
@@ -398,6 +401,56 @@ fn rsa_certificate_verifies_and_rejects_tampering_and_sha1_name() -> Result<(), 
         ),
         Err(CertificateError::UnsupportedAlgorithm)
     );
+    Ok(())
+}
+
+#[test]
+fn rsa_certificate_below_2048_bits_is_rejected_by_default() -> Result<(), Box<dyn Error>> {
+    let signer = rsa_signer(1024)?;
+    let ca_blob = signer.public_key_blob()?;
+    let exponent = signer
+        .public_key()
+        .exponent()
+        .to_be_bytes_trimmed_vartime()
+        .into_vec();
+    let modulus = signer
+        .public_key()
+        .modulus()
+        .to_be_bytes_trimmed_vartime()
+        .into_vec();
+    let fixture = make_signed_fixture(
+        SSH_RSA_CERT_V01,
+        &ca_blob,
+        |writer| {
+            write_positive_mpint(writer, exponent.as_slice())?;
+            write_positive_mpint(writer, modulus.as_slice())?;
+            Ok(())
+        },
+        |prefix| {
+            signer
+                .sign_sha256(prefix)
+                .map_err(|error| Box::new(error) as Box<dyn Error>)
+        },
+    )?;
+
+    // 1024-bit RSA certificates are below `neotales-x509` 0.1.0's default
+    // 2048-bit floor and must fail closed.
+    assert_eq!(
+        verify_certificate(
+            &fixture.certificate,
+            CertificateType::Host,
+            "host.example",
+            NOW,
+            &[],
+            &ca_blob,
+        ),
+        Err(CertificateError::RsaKeyTooSmall)
+    );
+
+    // The floor is policy-controlled for deliberate legacy interoperability.
+    let legacy = VerificationPolicy::new(&ca_blob, CertificateType::Host, "host.example", NOW)
+        .allow_legacy_1024_rsa(true);
+    verify_certificate_with_policy(&fixture.certificate, &legacy)?;
     Ok(())
 }
 
@@ -628,18 +681,12 @@ fn replace_signature_algorithm(
     Ok(writer.into_bytes())
 }
 
-fn fixed_rsa_signer() -> Result<rsa_hostkey::RsaHostSigner, Box<dyn Error>> {
-    let p = rsa::BoxedUint::from_be_slice_vartime(&decode_hex(
-        "00fd2e217a58d0fda766b6ae4f3a088b0a081c18e7a5b5035466a87c5926a8b90c2d8b18e3eecb91b4bb4f749dc528599446b26df51910cb43917234486a28cf07",
-    )?);
-    let q = rsa::BoxedUint::from_be_slice_vartime(&decode_hex(
-        "00ccd0ae1cdb32ec05fe6e7a3704f8661e301147571d4fffedf49f676f47bfab1aa197f8fe01bee547c2aee05775b708c5c2dfad737d294571068e126be5536f71",
-    )?);
-    Ok(rsa_hostkey::RsaHostSigner::from_p_q(
-        p,
-        q,
-        rsa::BoxedUint::from(65537_u32),
-    )?)
+/// Generates a fresh RSA signer of `bits` bits so the fixture carries no
+/// private key material in the repository.
+fn rsa_signer(bits: usize) -> Result<rsa_hostkey::RsaHostSigner, Box<dyn Error>> {
+    let mut rng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
+    let key = rsa::PrivateKey::new(&mut rng, bits)?;
+    Ok(rsa_hostkey::RsaHostSigner::from_private_key(key)?)
 }
 
 fn write_positive_mpint(writer: &mut Writer, value: &[u8]) -> Result<(), Box<dyn Error>> {
@@ -649,22 +696,6 @@ fn write_positive_mpint(writer: &mut Writer, value: &[u8]) -> Result<(), Box<dyn
     }
     writer.write_mpint(positive.as_slice())?;
     Ok(())
-}
-
-fn decode_hex(value: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-    if !value.len().is_multiple_of(2) {
-        return Err("hex input has odd length".into());
-    }
-    value
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let text = std::str::from_utf8(pair)?;
-            Ok(u8::from_str_radix(text, 16)?)
-        })
-        .collect()
 }
 
 fn patterned_bytes<const N: usize>(start: u8) -> [u8; N] {

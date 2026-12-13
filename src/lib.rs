@@ -371,19 +371,26 @@ pub use session::{
     SessionPolicy,
 };
 
-/// A string that wipes itself when it is dropped.
+/// A value that wipes its memory when it is dropped.
+///
+/// `Zeroizing<T>` is a generic wrapper over `zeroize::Zeroize`: it zeroizes the
+/// wrapped value on drop. `Zeroizing<String>` therefore wipes a string, and
+/// `Zeroizing<Vec<u8>>` wipes a byte buffer.
 ///
 /// Re-exported because [`ClientAuthMethod::Password`] carries one. That variant
 /// is public, so a consumer that wants to construct or match it has to name the
 /// type, and a name is only usable if the crate it comes from is a dependency of
 /// the consumer. `neotales-ssh` depends on `zeroize` directly for exactly that
 /// reason; without this re-export the only route to the type was
-/// `zeroize::Zeroizing`, which would have made this
-/// crate's public API depend on a path inside a different crate's API.
+/// `zeroize::Zeroizing`, which would have made this crate's public API depend on
+/// a path inside a different crate's API.
 ///
 /// It is the same `zeroize` the crypto area resolves, so a value of this type is
 /// one type and the zeroization semantics are the same ones the crypto crates
-/// document.
+/// document. Like `zeroize`, `neotales-x509` (which supplies the OpenSSH
+/// certificate and bcrypt API re-exported under [`cert`] and
+/// [`openssh_key`]) is an intentional public dependency: its types appear in
+/// this crate's public API and must be nameable by consumers.
 pub use zeroize::Zeroizing;
 
 pub use error::Error;

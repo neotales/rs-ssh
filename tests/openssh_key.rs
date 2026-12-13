@@ -70,6 +70,39 @@ fn aes256_ctr_bcrypt_fixture_parses_with_the_correct_passphrase() -> Result<(), 
 }
 
 #[test]
+fn encrypted_key_above_default_round_budget_is_a_work_limit_error() -> Result<(), Box<dyn Error>> {
+    // The header declares 4,097 bcrypt rounds, one above the default
+    // `DEFAULT_MAX_ROUNDS`. The parser must refuse the work before deriving
+    // and report a budget refusal, never a wrong passphrase. The ciphertext
+    // itself is irrelevant: the KDF check happens first.
+    let rounds = 4_097_u32;
+    let public = public_point(&SEED);
+    let mut private = pad_private_section(ed25519_private_section(&SEED, &public)?, AES_BLOCK_SIZE);
+    let derived = derive_key(PASSPHRASE, SALT, ROUNDS, 48)?;
+    let mut cipher = ctr::Ctr128BE::<aes::Aes256>::new_from_slices(&derived[..32], &derived[32..])?;
+    cipher.apply_keystream(&mut private);
+
+    let mut kdf_options = Vec::new();
+    kdf_options.extend_from_slice(&ssh_string(SALT)?);
+    kdf_options.extend_from_slice(&rounds.to_be_bytes());
+    let fixture = container(
+        b"aes256-ctr",
+        b"bcrypt",
+        &kdf_options,
+        1,
+        &public_blob(&public)?,
+        &private,
+    )?;
+    let mut passphrase = PASSPHRASE.to_vec();
+    assert_eq!(
+        parse_openssh_private_key(&fixture, &mut passphrase).err(),
+        Some(OpenSshKeyError::KdfWorkLimitExceeded)
+    );
+    assert!(passphrase.iter().all(|byte| *byte == 0));
+    Ok(())
+}
+
+#[test]
 fn oversized_rsa_private_exponent_and_coefficient_are_rejected() -> Result<(), Box<dyn Error>> {
     for oversized in [2_usize, 3] {
         let mut public = Writer::new();

@@ -31,6 +31,21 @@ fn enabled() -> bool {
     false
 }
 
+/// On CI the peer lane is mandatory: a missing Docker daemon or `sshd` is a
+/// failure, not a skip. Local runs leave the gate unset and skip gracefully.
+fn peer_required() -> bool {
+    std::env::var("NEOTALES_SSH_E2E_REQUIRE_DOCKER").as_deref() == Ok("1")
+}
+
+fn docker_available() -> bool {
+    Command::new("docker")
+        .arg("info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn identity(seed: u8) -> Ed25519Signer {
     Ed25519Signer::from_seed(&mut [seed; 32])
 }
@@ -97,13 +112,10 @@ async fn testcontainers_openssh() -> Result<(), Error> {
     if !enabled() {
         return Ok(());
     }
-    if !Command::new("docker")
-        .arg("info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-    {
+    if !docker_available() {
+        if peer_required() {
+            return Err("NEOTALES_SSH_E2E_REQUIRE_DOCKER=1 but `docker info` failed".into());
+        }
         eprintln!("skipping Docker SSH peer: Docker is unavailable");
         return Ok(());
     }
@@ -164,6 +176,11 @@ fn native_openssh() -> Result<(), Error> {
         return Ok(());
     }
     let (Some(sshd), Some(keygen)) = (program("sshd"), program("ssh-keygen")) else {
+        if peer_required() {
+            return Err(
+                "NEOTALES_SSH_E2E_REQUIRE_DOCKER=1 but sshd or ssh-keygen is missing".into(),
+            );
+        }
         eprintln!("skipping native SSH peer: sshd or ssh-keygen is missing");
         return Ok(());
     };
