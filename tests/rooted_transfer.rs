@@ -74,7 +74,7 @@ mod linux {
 
     use neotales_ssh::scp::{self, RootedScpServer};
     use neotales_ssh::sftp::{self, MAX_SFTP_PACKET_SIZE, SftpError};
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::unix::ffi::OsStrExt;
     use std::time::Duration;
 
@@ -277,5 +277,31 @@ mod linux {
             std::fs::read(outside.path().join("secret")).unwrap(),
             b"outside"
         );
+    }
+
+    #[test]
+    fn rooted_scp_receive_validates_headers_before_creating_a_file() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Immediate EOF after the ready byte: no header, no file.
+        let (mut client, server) = pipe();
+        let mut server = RootedScpServer::new(server, root.path()).unwrap();
+        let worker = std::thread::spawn(move || server.receive_file("eof"));
+        let mut ready = [0_u8; 1];
+        client.read_exact(&mut ready).unwrap();
+        drop(client);
+        assert!(worker.join().unwrap().is_err());
+        assert!(!root.path().join("eof").exists());
+
+        // A malformed C header after the ready byte: no file.
+        let (mut client, server) = pipe();
+        let mut server = RootedScpServer::new(server, root.path()).unwrap();
+        let worker = std::thread::spawn(move || server.receive_file("malformed"));
+        let mut ready = [0_u8; 1];
+        client.read_exact(&mut ready).unwrap();
+        client.write_all(b"C0644 not-a-size malformed\n").unwrap();
+        assert!(worker.join().unwrap().is_err());
+        assert!(!root.path().join("malformed").exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 }

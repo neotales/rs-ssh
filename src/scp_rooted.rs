@@ -37,11 +37,15 @@ impl<T: Read + Write> RootedScpServer<T> {
     /// Receives one upload into an explicit root-relative or in-root absolute path.
     ///
     /// Replaces existing contents. Mode/time metadata is validated, not applied.
-    /// Success is acknowledged only after the body is written and flushed.
+    /// The peer's `T`/`C` headers are validated before the destination is created
+    /// or truncated, so a malformed header or an immediate disconnect leaves the
+    /// filesystem untouched. Success is acknowledged only after the body is
+    /// written and flushed.
     ///
     /// # Errors
-    /// Returns a path, protocol or I/O error. Failure can leave a partial file;
-    /// the caller should close the stream after failure (no protocol recovery).
+    /// Returns a path, protocol or I/O error. Failure after a valid header can
+    /// leave a partial file; the caller should close the stream after failure
+    /// (no protocol recovery).
     pub fn receive_file(&mut self, path: impl AsRef<[u8]>) -> Result<(), ScpError> {
         let result = self.receive(path.as_ref());
         self.report_failure(result)
@@ -72,14 +76,8 @@ impl<T: Read + Write> RootedScpServer<T> {
     }
 
     fn receive(&mut self, path: &[u8]) -> Result<(), ScpError> {
-        let mut file = self.root.open(
-            path,
-            TransferOpenOptions {
-                access: TransferAccess::Write,
-                create: true,
-                ..TransferOpenOptions::default()
-            },
-        )?;
+        // Read and validate the peer's header before touching the filesystem:
+        // a malformed header or immediate disconnect must create no artifact.
         write_ack(&mut self.transport)?;
         let first = read_header_line(&mut self.transport)?;
         let line = if first.first() == Some(&b'T') {
@@ -90,6 +88,14 @@ impl<T: Read + Write> RootedScpServer<T> {
             first
         };
         let header = parse_file_header(&line)?;
+        let mut file = self.root.open(
+            path,
+            TransferOpenOptions {
+                access: TransferAccess::Write,
+                create: true,
+                ..TransferOpenOptions::default()
+            },
+        )?;
         file.set_len(0)?;
         write_ack(&mut self.transport)?;
         copy_exact(&mut self.transport, &mut file, header.size)?;
@@ -115,9 +121,12 @@ impl<T: Read + Write> RootedScpServer<T> {
         let line = encode_file_line(basename, size, DEFAULT_SCP_MODE)?;
         read_ack(&mut self.transport)?;
         self.transport.write_all(&line)?;
+        // The receiver answers a header only after reading all of it.
+        self.transport.flush()?;
         read_ack(&mut self.transport)?;
         copy_exact(&mut file, &mut self.transport, size)?;
         self.transport.write_all(&[SCP_ACK])?;
+        // The body and its trailer must be visible before the final answer.
         self.transport.flush()?;
         read_ack(&mut self.transport)
     }

@@ -14,11 +14,11 @@ fn remote_shell_policy_preserves_windows_paths_and_quotes_without_posix_escaping
     let path = br"C:\Program Files\O'Brien";
     assert_eq!(
         upload_command_with_shell(path, RemoteShell::PowerShell)?,
-        "scp -t -- 'C:\\Program Files\\O''Brien'"
+        "scp -t '--' 'C:\\Program Files\\O''Brien'"
     );
     assert_eq!(
         download_command_with_shell(path, RemoteShell::PowerShell)?,
-        "scp -f -- 'C:\\Program Files\\O''Brien'"
+        "scp -f '--' 'C:\\Program Files\\O''Brien'"
     );
     assert_ne!(
         upload_command(path)?,
@@ -39,8 +39,9 @@ use std::error::Error;
 use std::io::{self, Cursor, Read, Write};
 
 use scp::{
-    MAX_SCP_FILE_SIZE, ScpDirectoryEntry, ScpError, ScpFile, download, download_command,
-    download_directory, upload, upload_command, upload_directory,
+    MAX_SCP_DIRECTORY_BYTES, MAX_SCP_FILE_SIZE, ScpDirectoryEntry, ScpError, ScpFile, download,
+    download_command, download_directory, download_directory_with_limit, upload, upload_command,
+    upload_directory,
 };
 
 struct ScriptedStream {
@@ -377,6 +378,202 @@ fn malformed_time_and_basename_headers_are_rejected() {
         download(&mut invalid_name),
         Err(ScpError::InvalidBasename)
     ));
+}
+
+#[test]
+fn powershell_commands_quote_the_option_terminator_and_reject_unicode_quotes()
+-> Result<(), Box<dyn Error>> {
+    use scp::{RemoteShell, download_command_with_shell, upload_command_with_shell};
+
+    // PowerShell strips an unquoted `--` before reaching scp.exe, so a path
+    // beginning with `-` would otherwise be bound as an option.
+    assert_eq!(
+        upload_command_with_shell("-rf", RemoteShell::PowerShell)?,
+        "scp -t '--' '-rf'"
+    );
+    assert_eq!(
+        download_command_with_shell("-oProxyCommand=calc", RemoteShell::PowerShell)?,
+        "scp -f '--' '-oProxyCommand=calc'"
+    );
+
+    // PowerShell's lexer treats all four Unicode single quotes as delimiters.
+    for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+        let path = format!("C:\\dir\\a{quote}b");
+        assert!(matches!(
+            upload_command_with_shell(path.as_bytes(), RemoteShell::PowerShell),
+            Err(ScpError::InvalidPath)
+        ));
+        assert!(matches!(
+            download_command_with_shell(path.as_bytes(), RemoteShell::PowerShell),
+            Err(ScpError::InvalidPath)
+        ));
+        // A POSIX shell does not treat them as delimiters, so they stay path bytes.
+        assert!(
+            upload_command_with_shell(path.as_bytes(), RemoteShell::Posix)?.contains(path.as_str())
+        );
+    }
+
+    // The ASCII quote is still doubled rather than rejected.
+    assert_eq!(
+        upload_command_with_shell("it's", RemoteShell::PowerShell)?,
+        "scp -t '--' 'it''s'"
+    );
+    Ok(())
+}
+
+#[test]
+fn single_file_basenames_reject_dot_dotdot_and_windows_streams() {
+    for basename in [b".".as_slice(), b"..", b"foo:ads", b"C:outside"] {
+        // A hostile source must not be able to hand back a traversal name.
+        let mut wire = b"C0644 4 ".to_vec();
+        wire.extend_from_slice(basename);
+        wire.extend_from_slice(b"\nabcde\0");
+        assert!(matches!(
+            download(&mut ScriptedStream::new(wire)),
+            Err(ScpError::InvalidBasename)
+        ));
+
+        // The same names are rejected before an upload writes anything.
+        let mut stream = ScriptedStream::new(Vec::new());
+        assert!(matches!(
+            upload(&mut stream, basename, b"body", None),
+            Err(ScpError::InvalidBasename)
+        ));
+        assert_eq!(stream.output, []);
+        assert_eq!(stream.read_lengths, []);
+    }
+}
+
+#[test]
+fn directory_download_enforces_an_aggregate_byte_budget() -> Result<(), Box<dyn Error>> {
+    assert_eq!(MAX_SCP_DIRECTORY_BYTES, MAX_SCP_FILE_SIZE);
+    let wire = b"D0755 0 tree\nC0644 5 one.txt\nabcde\0C0644 5 two.txt\nabcde\0E\n".to_vec();
+
+    // Each file fits individually; together they exceed an 8-byte budget. The
+    // second record is rejected from its header, before its body is allocated
+    // or acknowledged.
+    let mut receiver = ScriptedStream::new(wire.clone());
+    let error = download_directory_with_limit(&mut receiver, 8)
+        .expect_err("aggregate budget must be enforced");
+    assert!(matches!(error, ScpError::FileTooLarge));
+    // Root readiness, D, C, and the first body each consumed one ack; the
+    // second file was rejected at its header and never read or acknowledged.
+    assert_eq!(receiver.output, vec![0, 0, 0, 0]);
+
+    // The same tree fits a budget that covers the aggregate.
+    let mut receiver = ScriptedStream::new(wire);
+    let directory = download_directory_with_limit(&mut receiver, 10)?;
+    assert_eq!(directory.basename, b"tree");
+    assert_eq!(directory.entries.len(), 2);
+    assert_eq!(directory.entries[1].data, b"abcde");
+    Ok(())
+}
+
+#[test]
+fn protocol_writes_are_flushed_before_reading_the_peer_response() -> Result<(), Box<dyn Error>> {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    // A duplex pair whose written bytes stay invisible to the peer until the
+    // writer flushes. A missing flush surfaces as a `WouldBlock` read error
+    // rather than a hang, so a regression fails exactly where it is.
+    struct BufferedEnd {
+        inbox: Arc<Mutex<VecDeque<u8>>>,
+        pending: Arc<Mutex<Vec<u8>>>,
+        peer_inbox: Arc<Mutex<VecDeque<u8>>>,
+    }
+
+    impl Read for BufferedEnd {
+        fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+            if target.is_empty() {
+                return Ok(0);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                {
+                    let mut inbox = self.inbox.lock().expect("inbox lock");
+                    let length = target.len().min(inbox.len());
+                    if length != 0 {
+                        for slot in &mut target[..length] {
+                            *slot = inbox.pop_front().expect("queue length is known");
+                        }
+                        return Ok(length);
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    // Nothing was flushed within the deadline: the writer is
+                    // holding bytes that the peer needs to see.
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    impl Write for BufferedEnd {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.pending
+                .lock()
+                .expect("pending lock")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut pending = self.pending.lock().expect("pending lock");
+            self.peer_inbox
+                .lock()
+                .expect("peer inbox lock")
+                .extend(pending.drain(..));
+            Ok(())
+        }
+    }
+
+    fn pair() -> (BufferedEnd, BufferedEnd) {
+        let a_inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let a_pending = Arc::new(Mutex::new(Vec::new()));
+        let b_inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let b_pending = Arc::new(Mutex::new(Vec::new()));
+        (
+            BufferedEnd {
+                inbox: Arc::clone(&a_inbox),
+                pending: a_pending,
+                peer_inbox: Arc::clone(&b_inbox),
+            },
+            BufferedEnd {
+                inbox: b_inbox,
+                pending: b_pending,
+                peer_inbox: a_inbox,
+            },
+        )
+    }
+
+    let data = b"buffered body".to_vec();
+    let (mut sender, mut receiver) = pair();
+    let (uploaded, downloaded) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| upload(&mut sender, "file.bin", &data, Some(42)));
+        let result = download(&mut receiver);
+        (worker.join().expect("upload thread"), result)
+    });
+    uploaded?;
+    let file = downloaded?;
+    assert_eq!(file.basename, b"file.bin");
+    assert_eq!(file.data, data);
+    assert_eq!(file.mtime, Some(42));
+
+    let entries = vec![ScpDirectoryEntry {
+        path: b"nested/one".to_vec(),
+        data: vec![7, 8, 9],
+    }];
+    let (mut sender, mut receiver) = pair();
+    let (uploaded, downloaded) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| upload_directory(&mut sender, b"tree", &entries));
+        let result = download_directory(&mut receiver);
+        (worker.join().expect("directory thread"), result)
+    });
+    uploaded?;
+    assert_eq!(downloaded?.entries, entries);
+    Ok(())
 }
 
 #[test]

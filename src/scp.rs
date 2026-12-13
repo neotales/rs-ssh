@@ -34,6 +34,16 @@ pub const MAX_SCP_DIRECTORY_DEPTH: usize = 8;
 /// Maximum file and directory records, including the root, in one transfer.
 pub const MAX_SCP_DIRECTORY_ENTRIES: usize = 64;
 
+/// The maximum aggregate file-body size materialized by one directory download.
+///
+/// [`MAX_SCP_FILE_SIZE`] bounds a single file and [`MAX_SCP_DIRECTORY_ENTRIES`]
+/// bounds the record count, so without this cap a peer could make a receiver
+/// hold their product in memory. The cumulative size from the `C` headers is
+/// checked before each body is allocated. This is the default limit used by
+/// [`download_directory`]; [`download_directory_with_limit`] accepts an
+/// explicit one.
+pub const MAX_SCP_DIRECTORY_BYTES: usize = MAX_SCP_FILE_SIZE;
+
 /// The default mode used when an upload does not specify one.
 pub const DEFAULT_SCP_MODE: u32 = 0o644;
 
@@ -349,7 +359,9 @@ struct FileHeader {
 /// Builds the command text for an SCP upload without executing it.
 ///
 /// The path is enclosed in single quotes.  A literal single quote in the path
-/// is represented by the shell sequence `'\''`.
+/// is represented by the shell sequence `'\''`.  This is the
+/// [`RemoteShell::Posix`] policy; use [`upload_command_with_shell`] to select
+/// another interpreter.
 ///
 /// # Errors
 ///
@@ -385,10 +397,22 @@ pub enum RemoteShell {
     Posix,
     /// PowerShell literal-string escaping. Backslashes remain path bytes.
     /// The caller must know that the remote command interpreter is PowerShell.
+    ///
+    /// PowerShell's lexer treats `U+2018` through `U+201B` as single-quote
+    /// delimiters, so a path containing any of them is rejected with
+    /// [`ScpError::InvalidPath`] rather than escaped: rejection is unambiguous
+    /// across PowerShell versions, while doubling those characters is not.
+    /// The `--` option terminator is emitted quoted as `'--'` because
+    /// PowerShell's parameter binder strips an unquoted one before forwarding
+    /// arguments to `scp.exe`.
     PowerShell,
 }
 
 /// Builds an upload exec command using the caller's remote shell policy.
+///
+/// The `--` option terminator is quoted as `'--'` for
+/// [`RemoteShell::PowerShell`], and a path containing `U+2018` through
+/// `U+201B` is rejected under that policy.
 ///
 /// # Errors
 /// Rejects empty paths, invalid UTF-8, NUL, CR, and LF. No command is executed.
@@ -588,12 +612,33 @@ pub fn upload_directory<S: Read + Write>(
 /// Enforces the same depth, record, path, and collision limits as
 /// [`upload_directory`]. Empty directories count toward the limits but are not
 /// retained in the file-only result. Metadata is validated but not retained.
-/// The stream must already be connected to a recursive SCP source. On failure
-/// no partial tree is returned; no host filesystem is accessed.
+/// The aggregate file-body size is capped at [`MAX_SCP_DIRECTORY_BYTES`],
+/// checked from each `C` header before that body is allocated. The stream must
+/// already be connected to a recursive SCP source. On failure no partial tree
+/// is returned; no host filesystem is accessed.
 ///
 /// # Errors
-/// Rejects unsafe paths, nested depth beyond the bound, malformed records, or I/O failures.
+/// Rejects unsafe paths, nested depth beyond the bound, malformed records, an
+/// aggregate size over the cap, or I/O failures.
 pub fn download_directory<S: Read + Write>(stream: &mut S) -> Result<ScpDirectory, ScpError> {
+    download_directory_with_limit(stream, MAX_SCP_DIRECTORY_BYTES)
+}
+
+/// Downloads one directory with an explicit aggregate file-body byte limit.
+///
+/// Behaves exactly like [`download_directory`], but the cumulative size of the
+/// accepted files must not exceed `max_total_bytes`. The running total uses
+/// checked arithmetic and is compared before the next body is allocated, so a
+/// peer cannot force a materialization beyond the caller's budget.
+///
+/// # Errors
+/// Returns the same errors as [`download_directory`], plus
+/// [`ScpError::FileTooLarge`] when the aggregate size would exceed
+/// `max_total_bytes`.
+pub fn download_directory_with_limit<S: Read + Write>(
+    stream: &mut S,
+    max_total_bytes: usize,
+) -> Result<ScpDirectory, ScpError> {
     write_ack(stream)?;
     let line = read_header_line(stream)?;
     let name = parse_directory_line(&line)?;
@@ -602,6 +647,7 @@ pub fn download_directory<S: Read + Write>(stream: &mut S) -> Result<ScpDirector
     let mut directories = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut count = 1;
+    let mut total_bytes = 0_usize;
     loop {
         let line = read_header_line(stream)?;
         if line == b"E\n" {
@@ -630,6 +676,12 @@ pub fn download_directory<S: Read + Write>(stream: &mut S) -> Result<ScpDirector
         let path = tree_path(&directories, &header.basename);
         if !seen.insert(path.clone()) {
             return Err(ScpError::InvalidPath);
+        }
+        total_bytes = total_bytes
+            .checked_add(header.size)
+            .ok_or(ScpError::FileTooLarge)?;
+        if total_bytes > max_total_bytes {
+            return Err(ScpError::FileTooLarge);
         }
         write_ack(stream)?;
         let data = read_file_body(stream, header.size)?;
@@ -679,11 +731,9 @@ fn count_record(count: &mut usize) -> Result<(), ScpError> {
 }
 
 fn validate_tree_component(name: &[u8]) -> Result<(), ScpError> {
-    validate_basename(name)?;
-    if matches!(name, b"." | b"..") || name.contains(&b':') {
-        return Err(ScpError::InvalidPath);
-    }
-    Ok(())
+    // Tree components use the same basename rules: validate_basename already
+    // rejects `.`, `..`, `:`, and separators.
+    validate_basename(name)
 }
 
 fn insert_tree_file<'a>(
@@ -717,6 +767,7 @@ fn send_tree<S: Read + Write>(
     tree: &BTreeMap<Vec<u8>, TreeNode<'_>>,
 ) -> Result<(), ScpError> {
     stream.write_all(&directory_line(name)?)?;
+    stream.flush()?;
     read_ack(stream)?;
     for (name, node) in tree {
         match node {
@@ -728,6 +779,7 @@ fn send_tree<S: Read + Write>(
         }
     }
     stream.write_all(b"E\n")?;
+    stream.flush()?;
     read_ack(stream)
 }
 
@@ -861,10 +913,26 @@ pub type Scp<T> = ScpClient<T>;
 fn build_command(flag: &str, path: &[u8], shell: RemoteShell) -> Result<String, ScpError> {
     validate_path(path)?;
     let path = std::str::from_utf8(path).map_err(|_| ScpError::InvalidPath)?;
-    let mut command = String::with_capacity(path.len().saturating_add(16));
+    // PowerShell treats U+2018..=U+201B as single-quote delimiters as well, so a
+    // path containing one could close the literal and start a new statement.
+    // Rejecting them fail-closed is unambiguous across PowerShell versions;
+    // doubling them relies on lexer details that differ between versions.
+    if shell == RemoteShell::PowerShell
+        && path
+            .chars()
+            .any(|character| matches!(character, '\u{2018}'..='\u{201B}'))
+    {
+        return Err(ScpError::InvalidPath);
+    }
+    let mut command = String::with_capacity(path.len().saturating_add(18));
     command.push_str("scp ");
     command.push_str(flag);
-    command.push_str(" -- '");
+    // PowerShell's parameter binder removes a bare `--` before it reaches a
+    // native command, so the terminator is quoted to stay a literal argument.
+    command.push_str(match shell {
+        RemoteShell::Posix => " -- '",
+        RemoteShell::PowerShell => " '--' '",
+    });
     for character in path.chars() {
         if character == '\'' {
             command.push_str(match shell {
@@ -897,9 +965,17 @@ fn upload_basename(path: &[u8]) -> Result<&[u8], ScpError> {
     Ok(basename)
 }
 
+/// Validates one file basename from an upload path or a peer `C` header.
+///
+/// Single-file transfers have no tree context to resolve a relative name
+/// against, so `.`, `..`, and a Windows drive or alternate-data-stream `:`
+/// are rejected here in addition to the byte rules.  A `C` header carrying one
+/// of them is a traversal attempt (CVE-2019-6111 class), not a filename.
 fn validate_basename(basename: &[u8]) -> Result<(), ScpError> {
     if basename.is_empty()
         || basename.len() > MAX_SCP_BASENAME_SIZE
+        || matches!(basename, b"." | b"..")
+        || basename.contains(&b':')
         || basename
             .iter()
             .any(|byte| matches!(*byte, 0 | b'/' | b'\\' | b'\r' | b'\n'))
@@ -930,6 +1006,8 @@ where
     read_ack(stream)?;
     if let Some(line) = time_line {
         stream.write_all(&line)?;
+        // The sink answers the T header only after receiving it.
+        stream.flush()?;
         read_ack(stream)?;
     }
     send_file_record(stream, &file_line, data)
@@ -943,9 +1021,13 @@ fn send_file_record<S: Read + Write>(
     data: &[u8],
 ) -> Result<(), ScpError> {
     stream.write_all(file_line)?;
+    // The sink will only answer after it has seen the whole header, so a
+    // buffered writer must be emptied before the acknowledgement read.
+    stream.flush()?;
     read_ack(stream)?;
     stream.write_all(data)?;
     stream.write_all(&[SCP_ACK])?;
+    stream.flush()?;
     read_ack(stream)?;
     Ok(())
 }
@@ -1042,11 +1124,17 @@ where
     }
 }
 
+/// Writes one SCP acknowledgement byte and flushes the stream.
+///
+/// Every acknowledgement is written at a protocol turn boundary: the peer's
+/// next move depends on seeing it, so a buffered writer must be emptied here
+/// rather than left to an eventual `Drop`.
 fn write_ack<S>(stream: &mut S) -> Result<(), ScpError>
 where
     S: Write,
 {
     stream.write_all(&[SCP_ACK])?;
+    stream.flush()?;
     Ok(())
 }
 
