@@ -9,7 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dev-dependencies]
-neotales-ssh = { path = ".." }
+neotales-ssh = { path = "..", features = ["compression"] }
 testcontainers = "0.29.2"
 tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
 base64 = "0.23"
