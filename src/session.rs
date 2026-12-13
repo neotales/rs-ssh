@@ -65,6 +65,13 @@ pub const SESSION_REQUEST_EXIT_SIGNAL: &str = "exit-signal";
 /// The RFC 4254 terminal-mode opcode that terminates a PTY mode list.
 pub const TTY_OP_END: u8 = 0;
 
+/// The first RFC 4254 §8 terminal-mode opcode reserved for future extension.
+///
+/// Opcodes `160..=255` are not defined. A decoder MUST stop at one of them and
+/// ignore the rest of the mode string instead of treating the bytes as a
+/// five-byte mode entry.
+pub const TTY_OP_RESERVED_START: u8 = 160;
+
 /// The maximum number of non-terminal terminal modes in one PTY request.
 pub const MAX_PTY_MODES: usize = 256;
 
@@ -90,6 +97,8 @@ pub enum SessionError {
     EofRequired,
     /// The exit status was already sent for this session.
     ExitStatusAlreadySent,
+    /// A termination status or signal was already sent for this session.
+    TerminationAlreadySent,
     /// The explicit session policy callback panicked; its payload was discarded.
     CallbackPanicked,
 }
@@ -117,6 +126,9 @@ impl fmt::Display for SessionError {
             Self::ExitStatusAlreadySent => {
                 formatter.write_str("SSH session exit status was already sent")
             }
+            Self::TerminationAlreadySent => {
+                formatter.write_str("SSH session termination was already sent")
+            }
             Self::CallbackPanicked => {
                 formatter.write_str("SSH server session policy callback panicked")
             }
@@ -135,6 +147,7 @@ impl std::error::Error for SessionError {
             | Self::ExitStatusRequired
             | Self::EofRequired
             | Self::ExitStatusAlreadySent
+            | Self::TerminationAlreadySent
             | Self::CallbackPanicked => None,
         }
     }
@@ -260,7 +273,7 @@ impl SessionPolicy for Box<dyn SessionPolicy> {
 /// treating its opaque mode string as a shell command or terminal setting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PtyModesError {
-    /// The mode list ended without a `TTY_OP_END` opcode.
+    /// The mode list ended without a `TTY_OP_END` or reserved opcode.
     MissingTerminator,
     /// A nonzero opcode was not followed by a complete big-endian `uint32`.
     TruncatedValue,
@@ -406,13 +419,16 @@ impl PtyModes {
 
     /// Decodes one complete terminal-mode string.
     ///
-    /// Each nonzero opcode is followed by a big-endian `uint32`.  Opcode zero
-    /// ends the list and must be the final byte.
+    /// Each opcode below [`TTY_OP_RESERVED_START`] is followed by a big-endian
+    /// `uint32`. Opcode zero ends the list and must be the final byte. Per
+    /// RFC 4254 §8, an opcode in `160..=255` is reserved: decoding stops there
+    /// and the remainder of the string is ignored.
     ///
     /// # Errors
     ///
     /// Returns a typed [`PtyModesError`] for a missing terminator, truncated
-    /// value, trailing bytes, or a list longer than [`MAX_PTY_MODES`].
+    /// value, trailing bytes after opcode zero, or a list longer than
+    /// [`MAX_PTY_MODES`].
     pub fn decode(input: &[u8]) -> Result<Self, PtyModesError> {
         let mut reader = Reader::new(input);
         let mut modes = Vec::new();
@@ -424,6 +440,13 @@ impl PtyModes {
                 if !reader.is_empty() {
                     return Err(PtyModesError::TrailingBytes);
                 }
+                return Ok(Self { modes });
+            }
+            // RFC 4254 §8: "Opcodes 160 to 255 are not yet defined, and cause
+            // parsing to stop (the remainder of the mode string MUST be
+            // ignored)." The reserved bytes are not a five-byte entry, so they
+            // are not validated as one.
+            if opcode >= TTY_OP_RESERVED_START {
                 return Ok(Self { modes });
             }
             if modes.len() == MAX_PTY_MODES {
@@ -994,6 +1017,8 @@ pub enum EnvironmentPlanError {
     TooManyAssignments,
     /// The caller-supplied environment exceeded [`MAX_ENVIRONMENT_INPUTS`].
     TooManyInputs,
+    /// One assignment does not fit in the encoded 32 KiB `env` request.
+    AssignmentTooLarge,
 }
 
 impl fmt::Display for EnvironmentPlanError {
@@ -1003,6 +1028,9 @@ impl fmt::Display for EnvironmentPlanError {
             Self::InvalidAssignment => "SSH SetEnv assignment is invalid",
             Self::TooManyAssignments => "SSH environment plan exceeds the assignment limit",
             Self::TooManyInputs => "SSH environment plan input exceeds the scan limit",
+            Self::AssignmentTooLarge => {
+                "SSH environment assignment exceeds the 32 KiB env request limit"
+            }
         })
     }
 }
@@ -1093,6 +1121,7 @@ impl EnvironmentPlan {
 
         for assignment in set_env {
             let (name, value) = split_set_env(assignment.as_ref())?;
+            validate_environment_assignment_wire_size(name.as_bytes(), value.as_bytes())?;
             if let Some(existing) = selected
                 .iter_mut()
                 .find(|existing| existing.name() == name.as_bytes())
@@ -1135,11 +1164,30 @@ fn push_assignment(
     if selected.len() == MAX_ENVIRONMENT_NAMES {
         return Err(EnvironmentPlanError::TooManyAssignments);
     }
+    validate_environment_assignment_wire_size(name, value)?;
     selected.push(EnvironmentAssignment {
         name: name.to_vec(),
         value: value.to_vec(),
     });
     Ok(())
+}
+
+/// Rejects an assignment that `EnvironmentRequest::encode` cannot represent.
+///
+/// The plan stores name/value pairs, but the client sends each one as an
+/// `EnvironmentRequest`, whose encoded request-specific data is capped at
+/// [`MAX_CHANNEL_PACKET_SIZE`] bytes (32 KiB). Without this check a plan built
+/// successfully would only fail later, when the first oversized assignment is
+/// sent.
+fn validate_environment_assignment_wire_size(
+    name: &[u8],
+    value: &[u8],
+) -> Result<(), EnvironmentPlanError> {
+    if EnvironmentRequest::new(name, value).encode().is_err() {
+        Err(EnvironmentPlanError::AssignmentTooLarge)
+    } else {
+        Ok(())
+    }
 }
 
 fn split_send_pattern(token: &str) -> Result<(&[u8], bool), EnvironmentPlanError> {
@@ -1190,16 +1238,22 @@ fn wildcard_match(pattern: &[u8], value: &[u8]) -> bool {
     let mut star_value_index = 0;
 
     while value_index < value.len() {
-        if pattern_index < pattern.len()
+        // `*` must be considered before literal equality: otherwise a pattern
+        // byte `*` would compare equal to a literal `*` in the value and lose
+        // the wildcard, so `*` would fail to match a name such as `*FOO`.
+        if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star_index = Some(pattern_index);
+            star_value_index = value_index;
+            pattern_index += 1;
+        } else if pattern_index < pattern.len()
             && (pattern[pattern_index] == b'?' || pattern[pattern_index] == value[value_index])
         {
             pattern_index += 1;
             value_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
-            star_index = Some(pattern_index);
-            star_value_index = value_index;
-            pattern_index += 1;
         } else if let Some(star) = star_index {
+            // Backtrack only to the most recent star and advance it by one
+            // byte, which keeps the match linear in `pattern.len() *
+            // value.len()` and cannot recurse into exponential backtracking.
             pattern_index = star + 1;
             star_value_index += 1;
             value_index = star_value_index;
@@ -1465,6 +1519,20 @@ impl ExitSignal {
 
 /// A descriptive alias for [`ExitSignal`].
 pub type ExitSignalRequest = ExitSignal;
+
+/// The termination status a server session has already sent.
+///
+/// RFC 4254 §6.10 defines two ways to report how a session ended: an
+/// `exit-status` request or an `exit-signal` request. Either satisfies the
+/// requirement that a session send a termination before `SSH_MSG_CHANNEL_EOF`
+/// and `SSH_MSG_CHANNEL_CLOSE`; a second, conflicting termination is rejected.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionTermination {
+    /// `SSH_MSG_CHANNEL_REQUEST` `exit-status` with this value.
+    ExitStatus(u32),
+    /// `SSH_MSG_CHANNEL_REQUEST` `exit-signal` with this payload.
+    ExitSignal(ExitSignal),
+}
 
 impl TryFrom<&[u8]> for ExitSignal {
     type Error = SessionError;
@@ -2272,31 +2340,51 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The server-side request lifecycle for one accepted session channel.
+///
+/// The setup phases are deliberately explicit:
+///
+/// * `Pending` is the pre-start state. Only setup requests (`env`, `pty-req`,
+///   `x11-req`, and `auth-agent-req@openssh.com`) are legal; the first
+///   `exec`, `shell`, or `subsystem` request decides the session.
+/// * `Accepted` means the session has started. Setup requests are refused, and
+///   the application may send data, one termination (`exit-status` or
+///   `exit-signal`), EOF, and CLOSE.
+/// * `Rejected` means the start request was refused. No setup request is
+///   accepted afterwards; the application may close the channel without a
+///   termination.
+///
+/// An inbound `SSH_MSG_CHANNEL_CLOSE` removes the entry entirely; a request
+/// that arrives once the state is gone is invalid.
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum ServerRequestState {
     Pending,
-    Accepted { exit_status: u32, status_sent: bool },
+    Accepted {
+        exit_status: u32,
+        termination: Option<SessionTermination>,
+    },
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ServerSessionState {
     request: ServerRequestState,
 }
 
 impl ServerSessionState {
-    const fn accepted(self) -> bool {
-        matches!(self.request, ServerRequestState::Accepted { .. })
+    fn accepted(&self) -> bool {
+        matches!(&self.request, ServerRequestState::Accepted { .. })
     }
 
-    const fn status_sent(self) -> bool {
-        matches!(
-            self.request,
-            ServerRequestState::Accepted {
-                status_sent: true,
-                ..
-            }
-        )
+    fn pending(&self) -> bool {
+        matches!(&self.request, ServerRequestState::Pending)
+    }
+
+    fn termination(&self) -> Option<&SessionTermination> {
+        match &self.request {
+            ServerRequestState::Accepted { termination, .. } => termination.as_ref(),
+            ServerRequestState::Pending | ServerRequestState::Rejected => None,
+        }
     }
 }
 
@@ -2679,11 +2767,11 @@ where
     /// transport error.
     pub fn send_data(&mut self, session: ChannelId, data: &[u8]) -> Result<usize, SessionError> {
         self.require_accepted(session)?;
-        if self
+        if let Some(termination) = self
             .session_state(session)
-            .is_some_and(ServerSessionState::status_sent)
+            .and_then(|state| state.termination().cloned())
         {
-            return Err(SessionError::ExitStatusAlreadySent);
+            return Err(termination_error(&termination));
         }
         self.channels.write_data(session, data).map_err(Into::into)
     }
@@ -2701,11 +2789,11 @@ where
         data: &[u8],
     ) -> Result<usize, SessionError> {
         self.require_accepted(session)?;
-        if self
+        if let Some(termination) = self
             .session_state(session)
-            .is_some_and(ServerSessionState::status_sent)
+            .and_then(|state| state.termination().cloned())
         {
-            return Err(SessionError::ExitStatusAlreadySent);
+            return Err(termination_error(&termination));
         }
         self.channels
             .write_extended_data(session, data_type_code, data)
@@ -2721,13 +2809,16 @@ where
         let state = self.require_accepted(session)?;
         let ServerRequestState::Accepted {
             exit_status,
-            status_sent,
+            termination,
         } = state
         else {
             return Err(SessionError::InvalidRequest);
         };
-        if status_sent {
-            return Err(SessionError::ExitStatusAlreadySent);
+        if let Some(existing) = termination {
+            return Err(match existing {
+                SessionTermination::ExitStatus(_) => SessionError::ExitStatusAlreadySent,
+                SessionTermination::ExitSignal(_) => SessionError::TerminationAlreadySent,
+            });
         }
         self.channels.send_request(
             session,
@@ -2735,29 +2826,23 @@ where
             false,
             &exit_status.to_be_bytes(),
         )?;
-        self.set_session_state(
-            session,
-            ServerSessionState {
-                request: ServerRequestState::Accepted {
-                    exit_status,
-                    status_sent: true,
-                },
-            },
-        );
+        self.record_termination(session, SessionTermination::ExitStatus(exit_status));
         Ok(exit_status)
     }
 
     /// Sends an RFC 4254 `exit-signal` request for an accepted session.
     ///
-    /// This method only serializes and writes the request.  It does not create
-    /// a process, convert the signal name into a host signal, send an
-    /// `exit-status`, or mark the status as sent.  The existing EOF rule
-    /// therefore still requires [`Self::send_exit_status`] first.
+    /// This method only serializes and writes the request. It does not create
+    /// a process or convert the signal name into a host signal. Either this
+    /// request or [`Self::send_exit_status`] satisfies the termination
+    /// requirement for [`Self::send_eof`] and [`Self::send_close`]; sending
+    /// both is rejected so the peer never receives conflicting termination
+    /// reports.
     ///
     /// # Errors
     ///
-    /// Returns a request-state, invalid-signal, channel-state, or transport
-    /// error.
+    /// Returns a request-state, already-terminated, invalid-signal,
+    /// channel-state, or transport error.
     pub fn send_exit_signal(
         &mut self,
         session: ChannelId,
@@ -2766,7 +2851,7 @@ where
         error_message: &[u8],
         language: &[u8],
     ) -> Result<(), SessionError> {
-        self.require_accepted(session)?;
+        self.require_termination_available(session)?;
         let signal = ExitSignal::new(signal_name, core_dumped, error_message, language)?;
         let data = signal.encode()?;
         self.channels.send_request(
@@ -2775,6 +2860,7 @@ where
             false,
             &data,
         )?;
+        self.record_termination(session, SessionTermination::ExitSignal(signal));
         Ok(())
     }
 
@@ -2782,13 +2868,14 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a request-state, channel-state, or transport error.
+    /// Returns a request-state, already-terminated, channel-state, or transport
+    /// error.
     pub fn send_exit_signal_request(
         &mut self,
         session: ChannelId,
         signal: &ExitSignal,
     ) -> Result<(), SessionError> {
-        self.require_accepted(session)?;
+        self.require_termination_available(session)?;
         let data = signal.encode()?;
         self.channels.send_request(
             session,
@@ -2796,21 +2883,23 @@ where
             false,
             &data,
         )?;
+        self.record_termination(session, SessionTermination::ExitSignal(signal.clone()));
         Ok(())
     }
 
-    /// Sends EOF after the callback-selected exit status.
+    /// Sends EOF after an `exit-status` or `exit-signal` termination.
     ///
-    /// Rejected requests may be closed without an exit status.
+    /// Rejected requests may be closed without a termination.
     ///
     /// # Errors
     ///
-    /// Returns a request-state, missing-status, channel-state, or transport error.
+    /// Returns a request-state, missing-termination, channel-state, or
+    /// transport error.
     pub fn send_eof(&mut self, session: ChannelId) -> Result<(), SessionError> {
         let state = self
             .session_state(session)
             .ok_or(SessionError::RequestRequired)?;
-        if state.accepted() && !state.status_sent() {
+        if state.accepted() && state.termination().is_none() {
             return Err(SessionError::ExitStatusRequired);
         }
         self.channels.send_eof(session)?;
@@ -2821,14 +2910,14 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a request-state, missing-status, missing-EOF, channel-state, or
-    /// transport error.
+    /// Returns a request-state, missing-termination, missing-EOF,
+    /// channel-state, or transport error.
     pub fn send_close(&mut self, session: ChannelId) -> Result<(), SessionError> {
         let state = self
             .session_state(session)
             .ok_or(SessionError::RequestRequired)?;
         if state.accepted() {
-            if !state.status_sent() {
+            if state.termination().is_none() {
                 return Err(SessionError::ExitStatusRequired);
             }
             if !self
@@ -2943,9 +3032,7 @@ where
             if !data.is_empty() {
                 return Err(SessionError::InvalidRequest);
             }
-            let eligible = self
-                .session_state(session)
-                .is_some_and(|state| !state.accepted())
+            let eligible = self.setup_state(session)?.pending()
                 && self
                     .optional
                     .get(&session)
@@ -3001,6 +3088,16 @@ where
             });
         }
         if request_type == SESSION_REQUEST_PTY.as_bytes() {
+            let setup = self.setup_state(session)?;
+            if !setup.pending() {
+                if want_reply {
+                    self.channels.send_request_failure(session)?;
+                }
+                return Ok(SessionEvent::PtyRejected {
+                    session,
+                    want_reply,
+                });
+            }
             let request = PtyRequest::parse(data, maximum)?;
             if !self.tty_allowed() {
                 if want_reply {
@@ -3026,14 +3123,7 @@ where
         }
         if request_type == SESSION_REQUEST_ENV.as_bytes() {
             let request = EnvironmentRequest::decode_with_limit(data, maximum)?;
-            let current = self
-                .session_state(session)
-                .ok_or(SessionError::InvalidRequest)?;
-            if current
-                != (ServerSessionState {
-                    request: ServerRequestState::Pending,
-                })
-            {
+            if !self.setup_state(session)?.pending() {
                 if want_reply {
                     self.channels.send_request_failure(session)?;
                 }
@@ -3069,14 +3159,7 @@ where
             return Err(SessionError::InvalidRequest);
         }
 
-        let current = self
-            .session_state(session)
-            .ok_or(SessionError::InvalidRequest)?;
-        if current
-            != (ServerSessionState {
-                request: ServerRequestState::Pending,
-            })
-        {
+        if !self.setup_state(session)?.pending() {
             if want_reply {
                 self.channels.send_request_failure(session)?;
             }
@@ -3145,7 +3228,7 @@ where
                 ServerSessionState {
                     request: ServerRequestState::Accepted {
                         exit_status: decision.exit_status(),
-                        status_sent: false,
+                        termination: None,
                     },
                 },
             );
@@ -3238,12 +3321,54 @@ where
         }
     }
 
+    /// Returns the session state, or `InvalidRequest` when the session is gone.
+    ///
+    /// This is the shared precondition for every pre-start request, so `env`,
+    /// `pty-req`, `x11-req`, and `auth-agent-req@openssh.com` all observe the
+    /// same lifecycle. Callers then require [`ServerSessionState::pending`] to
+    /// accept the request.
+    fn setup_state(&self, session: ChannelId) -> Result<ServerSessionState, SessionError> {
+        self.session_state(session)
+            .ok_or(SessionError::InvalidRequest)
+    }
+
+    /// Requires an accepted session that has not sent a termination yet.
+    fn require_termination_available(&self, session: ChannelId) -> Result<(), SessionError> {
+        self.require_accepted(session)?;
+        if self
+            .session_state(session)
+            .and_then(|state| state.termination().cloned())
+            .is_some()
+        {
+            return Err(SessionError::TerminationAlreadySent);
+        }
+        Ok(())
+    }
+
+    /// Records the termination that satisfies the EOF/CLOSE requirement.
+    fn record_termination(&mut self, session: ChannelId, termination: SessionTermination) {
+        if let Some(state) = self.sessions.get_mut(&session)
+            && let ServerRequestState::Accepted {
+                termination: slot, ..
+            } = &mut state.request
+        {
+            *slot = Some(termination);
+        }
+    }
+
     fn session_state(&self, session: ChannelId) -> Option<ServerSessionState> {
-        self.sessions.get(&session).copied()
+        self.sessions.get(&session).cloned()
     }
 
     fn set_session_state(&mut self, session: ChannelId, state: ServerSessionState) {
         self.sessions.insert(session, state);
+    }
+}
+
+fn termination_error(termination: &SessionTermination) -> SessionError {
+    match termination {
+        SessionTermination::ExitStatus(_) => SessionError::ExitStatusAlreadySent,
+        SessionTermination::ExitSignal(_) => SessionError::TerminationAlreadySent,
     }
 }
 

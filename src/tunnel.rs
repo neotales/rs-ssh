@@ -2,10 +2,13 @@
 //!
 //! The caller owns the synchronous SSH dispatcher. Repeatedly call
 //! [`TcpTunnel::poll_tcp`] and route dispatched events to
-//! [`TcpTunnel::handle_event`]. Only call `dispatch_one` when a complete SSH
-//! payload is ready; blocking there while TCP needs service deadlocks a copy.
-//! This module never reads the SSH stream, starts threads, or retries a bind.
-//! SSH writes retain the transport's synchronous blocking semantics.
+//! [`TcpTunnel::handle_event`]. Call [`ChannelConnection::dispatch_step`] (not
+//! the reading loop of `dispatch_one`) when a single SSH payload is ready:
+//! a step consumes at most one payload and reports an ignorable `IGNORE` or
+//! `DEBUG` packet as `ChannelDispatch::NoEvent`, so it can never fall into a
+//! second blocking read while TCP needs service. This module never reads the
+//! SSH stream itself, starts threads, or retries a bind. SSH writes retain the
+//! transport's synchronous blocking semantics.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -581,10 +584,13 @@ impl TcpTunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neotales_ssh::Writer;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
+
+    use crate::channel::{ChannelDispatch, SSH_MSG_DEBUG, SSH_MSG_IGNORE, SSH_MSG_UNIMPLEMENTED};
 
     #[derive(Clone)]
     struct MemoryTransport {
@@ -629,14 +635,31 @@ mod tests {
             copy.poll_tcp(connection)?;
         }
         while !connection.transport().incoming.borrow().is_empty() {
-            let event = connection.dispatch_one()?;
-            let mut handled = 0;
-            for copy in &mut *copies {
-                handled += usize::from(copy.handle_event(connection, &event)?);
+            match connection.dispatch_step()? {
+                ChannelDispatch::NoEvent => {}
+                ChannelDispatch::Event(event) => {
+                    let mut handled = 0;
+                    for copy in &mut *copies {
+                        handled += usize::from(copy.handle_event(connection, &event)?);
+                    }
+                    assert_eq!(handled, 1, "event must belong to exactly one copy");
+                }
             }
-            assert_eq!(handled, 1, "event must belong to exactly one copy");
         }
         Ok(())
+    }
+
+    /// Dispatches exactly one payload and fails if it carried no channel event.
+    ///
+    /// Using the single-packet primitive here is deliberate: the tests below
+    /// prove that one readable SSH payload never triggers a second read.
+    fn next_event(
+        connection: &mut ChannelConnection<MemoryTransport>,
+    ) -> Result<ChannelEvent, Box<dyn std::error::Error>> {
+        match connection.dispatch_step()? {
+            ChannelDispatch::Event(event) => Ok(event),
+            ChannelDispatch::NoEvent => Err("unexpected eventless SSH packet".into()),
+        }
     }
 
     fn read_ready(stream: &mut TcpStream, received: &mut Vec<u8>) -> io::Result<()> {
@@ -679,7 +702,7 @@ mod tests {
         let mut copies = [accepted];
         origin.write_all(b"l")?;
         copies[0].poll_tcp(&mut client)?;
-        let ChannelEvent::OpenRequest(request) = server.dispatch_one()? else {
+        let ChannelEvent::OpenRequest(request) = next_event(&mut server)? else {
             return Err("no direct open".into());
         };
         assert_eq!(request.channel_type(), b"direct-tcpip");
@@ -703,13 +726,14 @@ mod tests {
             assert!(Instant::now() < deadline, "local tunnel stalled");
             pump(&mut client, &mut copies)?;
             while !server.transport().incoming.borrow().is_empty() {
-                match server.dispatch_one()? {
-                    ChannelEvent::Data { channel, data } => {
+                match server.dispatch_step()? {
+                    ChannelDispatch::NoEvent
+                    | ChannelDispatch::Event(ChannelEvent::WindowAdjusted { .. }) => {}
+                    ChannelDispatch::Event(ChannelEvent::Data { channel, data }) => {
                         assert_eq!(channel, remote);
                         received_remote.extend(data);
                     }
-                    ChannelEvent::WindowAdjusted { .. } => {}
-                    event => panic!("unexpected event {event:?}"),
+                    ChannelDispatch::Event(event) => panic!("unexpected event {event:?}"),
                 }
             }
             read_ready(&mut origin, &mut received_origin)?;
@@ -722,7 +746,7 @@ mod tests {
         assert!(copies[0].is_finished());
         pump(&mut client, &mut copies)?;
         assert!(
-            matches!(server.dispatch_one()?, ChannelEvent::Close { channel } if channel == remote)
+            matches!(next_event(&mut server)?, ChannelEvent::Close { channel } if channel == remote)
         );
         origin.set_nonblocking(false)?;
         origin.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -749,7 +773,7 @@ mod tests {
                 origin.set_nonblocking(true)?;
                 origins.push(origin);
                 server_copies.push(listener.poll_accept(&mut server)?.ok_or("no accept")?);
-                let ChannelEvent::OpenRequest(request) = client.dispatch_one()? else {
+                let ChannelEvent::OpenRequest(request) = next_event(&mut client)? else {
                     return Err("no forwarded open".into());
                 };
                 assert_eq!(request.channel_type(), b"forwarded-tcpip");
@@ -833,14 +857,14 @@ mod tests {
         assert!(copies[0].is_finished());
         assert_eq!(origin.read(&mut [0])?, 0);
         pump(&mut client, &mut copies)?;
-        let ChannelEvent::OpenRequest(request) = server.dispatch_one()? else {
+        let ChannelEvent::OpenRequest(request) = next_event(&mut server)? else {
             return Err("no direct open".into());
         };
         let remote = server.allocate_channel_id()?;
         server.confirm_open(request.sender_channel(), remote)?;
         pump(&mut client, &mut copies)?;
         assert!(
-            matches!(server.dispatch_one()?, ChannelEvent::Close { channel } if channel == remote)
+            matches!(next_event(&mut server)?, ChannelEvent::Close { channel } if channel == remote)
         );
         server.send_close(remote)?;
         pump(&mut client, &mut copies)?;
@@ -913,12 +937,12 @@ mod tests {
         assert!(listener.handle_request(&mut connection, &event(b"0.0.0.0")?)?);
         assert_eq!(listener.local_addr()?, address);
         assert!(matches!(
-            connection.dispatch_one()?,
+            next_event(&mut connection)?,
             ChannelEvent::GlobalRequestFailed { .. }
         ));
         assert!(listener.handle_request(&mut connection, &event(b"127.0.0.1")?)?);
         assert!(matches!(
-            connection.dispatch_one()?,
+            next_event(&mut connection)?,
             ChannelEvent::GlobalRequestSucceeded { .. }
         ));
         assert!(listener.local_addr().is_err());
@@ -949,10 +973,10 @@ mod tests {
             .transport_mut()
             .write_channel_payload(&request)
             .map_err(|()| "request write failed")?;
-        let event = server.dispatch_one()?;
+        let event = next_event(&mut server)?;
         assert!(listener.handle_request(&mut server, &event)?);
         assert!(
-            matches!(client.dispatch_one()?, ChannelEvent::GlobalRequestSucceeded { data }
+            matches!(next_event(&mut client)?, ChannelEvent::GlobalRequestSucceeded { data }
             if data == listener.binding().port().to_be_bytes())
         );
         let binding = listener.binding().clone();
@@ -962,7 +986,7 @@ mod tests {
         // The originator sends nothing until the destination has spoken. A
         // blocking TCP-read-first pump deadlocks here.
         let mut server_copy = listener.poll_accept(&mut server)?.ok_or("no accept")?;
-        let ChannelEvent::OpenRequest(request) = client.dispatch_one()? else {
+        let ChannelEvent::OpenRequest(request) = next_event(&mut client)? else {
             return Err("no forwarded open".into());
         };
         let mut client_copy =
@@ -980,12 +1004,14 @@ mod tests {
             server_copy.poll_tcp(&mut server)?;
             client_copy.poll_tcp(&mut client)?;
             while !server.transport().incoming.borrow().is_empty() {
-                let event = server.dispatch_one()?;
-                assert!(server_copy.handle_event(&mut server, &event)?);
+                if let ChannelDispatch::Event(event) = server.dispatch_step()? {
+                    assert!(server_copy.handle_event(&mut server, &event)?);
+                }
             }
             while !client.transport().incoming.borrow().is_empty() {
-                let event = client.dispatch_one()?;
-                assert!(client_copy.handle_event(&mut client, &event)?);
+                if let ChannelDispatch::Event(event) = client.dispatch_step()? {
+                    assert!(client_copy.handle_event(&mut client, &event)?);
+                }
             }
             let mut byte = [0];
             match origin.read(&mut byte) {
@@ -1014,6 +1040,102 @@ mod tests {
         assert_eq!(received_local, b"c");
         assert_eq!(server.channel_count(), 0);
         assert_eq!(client.channel_count(), 0);
+        Ok(())
+    }
+
+    /// Regression for the tunnel scheduling contract: an `SSH_MSG_IGNORE`,
+    /// `SSH_MSG_DEBUG`, or `SSH_MSG_UNIMPLEMENTED` payload consumes exactly one
+    /// transport read and yields `NoEvent`. It must not make the dispatcher
+    /// silently read again, and tunnel progress must resume on the next step.
+    #[test]
+    fn ignorable_packets_consume_one_payload_and_never_stall_a_tunnel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::test_serial::port_and_spawn();
+        let incoming = Rc::new(RefCell::new(VecDeque::new()));
+        let outgoing = Rc::new(RefCell::new(VecDeque::new()));
+        let mut server = ChannelConnection::new(MemoryTransport {
+            incoming: incoming.clone(),
+            outgoing: outgoing.clone(),
+        });
+        let mut client = ChannelConnection::new(MemoryTransport {
+            incoming: outgoing,
+            outgoing: incoming,
+        });
+        let mut listener = ReverseListener::bind("127.0.0.1", 0)?;
+        let binding = listener.binding().clone();
+        let destination = TcpListener::bind(("127.0.0.1", 0))?;
+        let _origin = TcpStream::connect(listener.local_addr()?)?;
+        let mut server_copy = listener.poll_accept(&mut server)?.ok_or("no accept")?;
+        let ChannelEvent::OpenRequest(request) = next_event(&mut client)? else {
+            return Err("no forwarded open".into());
+        };
+        let mut client_copy =
+            TcpTunnel::connect(&mut client, &request, &binding, destination.local_addr()?)?;
+        let (mut local, _) = destination.accept()?;
+        local.set_nonblocking(true)?;
+        let ChannelEvent::Opened(opened) = next_event(&mut server)? else {
+            return Err("server did not receive the open confirmation".into());
+        };
+        assert_eq!(opened, server_copy.channel);
+
+        // Queue three ignorable packets followed by real channel data. The
+        // data is already buffered, so a dispatcher that reads past the
+        // ignorables would return it from one call and hide the bug.
+        let ignore = {
+            let mut writer = Writer::new();
+            writer.write_byte(SSH_MSG_IGNORE);
+            writer.write_string(b"keepalive")?;
+            writer.into_bytes()
+        };
+        let debug = {
+            let mut writer = Writer::new();
+            writer.write_byte(SSH_MSG_DEBUG);
+            writer.write_boolean(false);
+            writer.write_string(b"peer diagnostic")?;
+            writer.write_string(b"")?;
+            writer.into_bytes()
+        };
+        let unimplemented = {
+            let mut writer = Writer::new();
+            writer.write_byte(SSH_MSG_UNIMPLEMENTED);
+            writer.write_uint32(7);
+            writer.into_bytes()
+        };
+        for payload in [&ignore, &debug, &unimplemented] {
+            server
+                .transport_mut()
+                .write_channel_payload(payload)
+                .map_err(|()| "ignorable write failed")?;
+        }
+        server.write_data(server_copy.channel, b"payload")?;
+        assert_eq!(client.transport().incoming.borrow().len(), 4);
+
+        for remaining in (1..=3).rev() {
+            assert_eq!(client.dispatch_step()?, ChannelDispatch::NoEvent);
+            assert_eq!(
+                client.transport().incoming.borrow().len(),
+                remaining,
+                "one step must consume exactly one payload"
+            );
+        }
+
+        let ChannelDispatch::Event(event) = client.dispatch_step()? else {
+            return Err("data after ignorable packets was lost".into());
+        };
+        assert!(matches!(&event, ChannelEvent::Data { data, .. } if data == b"payload"));
+        assert!(client_copy.handle_event(&mut client, &event)?);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received = Vec::new();
+        while received.is_empty() {
+            assert!(Instant::now() < deadline, "tunnel stalled after ignorables");
+            read_ready(&mut local, &mut received)?;
+            std::thread::yield_now();
+        }
+        assert_eq!(received, b"payload");
+
+        client_copy.cancel(&mut client)?;
+        let _ = server_copy.cancel(&mut server);
         Ok(())
     }
 }

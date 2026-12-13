@@ -1420,33 +1420,238 @@ fn exit_status_and_exit_signal_are_distinct_events() -> Result<(), Box<dyn std::
         SessionEvent::Request { accepted: true, .. }
     ));
 
-    server.send_exit_signal(server_session, b"TERM", true, b"terminated by test", b"en")?;
-    assert!(matches!(
-        server.send_eof(server_session),
-        Err(SessionError::ExitStatusRequired)
-    ));
+    // `exit-status` satisfies the termination requirement, and a later
+    // `exit-signal` is a conflicting duplicate.
     assert_eq!(server.send_exit_status(server_session)?, 7);
-    server.send_eof(server_session)?;
-
     assert!(matches!(
-        client.dispatch_one()?,
-        SessionEvent::ExitSignal {
-            session: received_session,
-            signal_name,
-            core_dumped: true,
-            error_message,
-            language,
-        } if received_session == session
-            && signal_name == b"TERM"
-            && error_message == b"terminated by test"
-            && language == b"en"
+        server.send_exit_signal(server_session, b"TERM", true, b"terminated by test", b"en"),
+        Err(SessionError::TerminationAlreadySent)
     ));
+    server.send_eof(server_session)?;
     assert!(matches!(
         client.dispatch_one()?,
         SessionEvent::ExitStatus {
             session: received_session,
             status: 7,
         } if received_session == session
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::Eof { session: received_session } if received_session == session
+    ));
+    Ok(())
+}
+
+/// A signal-only termination is complete: `exit-signal` satisfies the same
+/// requirement as `exit-status`, so EOF and CLOSE succeed, and a later
+/// `exit-status` is rejected rather than sent as a conflicting report.
+#[test]
+fn signal_only_termination_satisfies_eof_and_close() -> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(71));
+    let (client, server) = authenticated_pair(&config, 72)?;
+    let mut client = ClientSessions::new(client);
+    let mut server = ServerSessions::with_policy(server, |_request| SessionDecision::accept(0));
+
+    let session = client.open_session()?;
+    let SessionEvent::Opened {
+        session: server_session,
+    } = server.dispatch_one()?
+    else {
+        return Err("server did not confirm signal-only session".into());
+    };
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::Opened { .. }
+    ));
+    client.request_exec(session, b"signal-only", true)?;
+    assert!(matches!(
+        server.dispatch_one()?,
+        SessionEvent::Request { accepted: true, .. }
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::RequestSucceeded { .. }
+    ));
+
+    server.send_exit_signal(server_session, b"KILL", false, b"signal-only", b"en")?;
+    assert_eq!(
+        server.send_exit_status(server_session),
+        Err(SessionError::TerminationAlreadySent)
+    );
+    assert_eq!(
+        server.send_data(server_session, b"too-late"),
+        Err(SessionError::TerminationAlreadySent)
+    );
+    server.send_eof(server_session)?;
+    server.send_close(server_session)?;
+
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::ExitSignal {
+            session: received_session,
+            signal_name,
+            ..
+        } if received_session == session && signal_name == b"KILL"
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::Eof { session: received_session } if received_session == session
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::Close { session: received_session } if received_session == session
+    ));
+    Ok(())
+}
+
+/// All pre-start setup requests share one lifecycle: while the session is
+/// pending they are evaluated; after an exec/shell/subsystem decision they are
+/// refused, and agent forwarding is not granted.
+#[test]
+fn server_setup_requests_are_refused_once_the_session_has_started()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(73));
+    let (client, server) = authenticated_pair(&config, 74)?;
+    let mut policy = ServerPolicy::new();
+    policy.permit_tty(true);
+    policy.accept_env("LANG")?;
+    let mut client = ClientSessions::new(client);
+    let mut server =
+        ServerSessions::with_policies(server, |_request| SessionDecision::accept(0), policy);
+    server.set_agent_forwarding_policy(|_| true);
+
+    let session = client.open_session()?;
+    let SessionEvent::Opened { .. } = server.dispatch_one()? else {
+        return Err("server did not confirm lifecycle session".into());
+    };
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::Opened { .. }
+    ));
+
+    // Pending: pty, env, and agent forwarding are all permitted.
+    let pty = PtyRequest::new(b"xterm", 80, 24, 0, 0, &[0]);
+    client.request_pty(session, &pty, true)?;
+    assert!(matches!(
+        server.dispatch_one()?,
+        SessionEvent::PtyRequested { .. }
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::RequestSucceeded { .. }
+    ));
+    client.request_env(session, b"LANG", b"en_US", true)?;
+    assert!(matches!(
+        server.dispatch_one()?,
+        SessionEvent::EnvironmentRequested { accepted: true, .. }
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::RequestSucceeded { .. }
+    ));
+    client.request_agent_forwarding(session, true)?;
+    assert!(matches!(
+        server.dispatch_one()?,
+        SessionEvent::AgentForwardingRequested { accepted: true, .. }
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::RequestSucceeded { .. }
+    ));
+
+    // The start request moves the session out of the setup phase.
+    client.request_exec(session, b"start", true)?;
+    assert!(matches!(
+        server.dispatch_one()?,
+        SessionEvent::Request { accepted: true, .. }
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::RequestSucceeded { .. }
+    ));
+
+    // All pre-start requests are now refused consistently.
+    client.request_pty(session, &pty, true)?;
+    assert!(matches!(
+        server.dispatch_one()?,
+        SessionEvent::PtyRejected {
+            want_reply: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::RequestFailed { .. }
+    ));
+    client.request_env(session, b"LANG", b"en_US", true)?;
+    assert!(matches!(
+        server.dispatch_one()?,
+        SessionEvent::UnsupportedRequest { .. }
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::RequestFailed { .. }
+    ));
+    client.request_agent_forwarding(session, true)?;
+    assert!(matches!(
+        server.dispatch_one()?,
+        SessionEvent::AgentForwardingRequested {
+            accepted: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::RequestFailed { .. }
+    ));
+    Ok(())
+}
+
+/// A rejected start request also ends the setup phase; a later pty request is
+/// refused rather than silently accepted before a session that never started.
+#[test]
+fn setup_requests_are_refused_after_a_rejected_start_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(75));
+    let (client, server) = authenticated_pair(&config, 76)?;
+    let mut policy = ServerPolicy::new();
+    policy.permit_tty(true);
+    let mut client = ClientSessions::new(client);
+    let mut server =
+        ServerSessions::with_policies(server, |_request| SessionDecision::reject(), policy);
+    let session = client.open_session()?;
+    let SessionEvent::Opened { .. } = server.dispatch_one()? else {
+        return Err("server did not confirm rejected-start session".into());
+    };
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::Opened { .. }
+    ));
+    client.request_exec(session, b"denied", true)?;
+    assert!(matches!(
+        server.dispatch_one()?,
+        SessionEvent::Request {
+            accepted: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::RequestFailed { .. }
+    ));
+
+    let pty = PtyRequest::new(b"xterm", 80, 24, 0, 0, &[0]);
+    client.request_pty(session, &pty, true)?;
+    assert!(matches!(
+        server.dispatch_one()?,
+        SessionEvent::PtyRejected {
+            want_reply: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        client.dispatch_one()?,
+        SessionEvent::RequestFailed { .. }
     ));
     Ok(())
 }
@@ -1558,6 +1763,34 @@ fn two_opcode_pty_modes_round_trip_without_losing_unknown_opcodes()
     );
     let too_many = (0..=256).map(|_| (1_u8, 0_u32)).collect::<Vec<_>>();
     assert_eq!(PtyModes::new(too_many), Err(PtyModesError::TooManyModes));
+    Ok(())
+}
+
+/// RFC 4254 §8 reserves opcodes `160..=255`, and a decoder that meets one stops
+/// and ignores the remainder of the mode string. It must not treat the bytes as
+/// a five-byte entry, and it must not report a truncated value because fewer
+/// than four bytes follow.
+#[test]
+fn reserved_pty_opcodes_stop_parsing_and_ignore_the_remainder()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Opcode 159 is still an ordinary mode and consumes a uint32.
+    assert_eq!(
+        PtyModes::decode(&[159, 0, 0, 0, 1, 0])?.as_pairs(),
+        vec![(159, 1)]
+    );
+    // Opcode 0 ends the list as before; only trailing bytes after it are an
+    // error.
+    assert_eq!(PtyModes::decode(&[0, 1]), Err(PtyModesError::TrailingBytes));
+    // A reserved opcode stops parsing immediately, even with fewer than four
+    // trailing bytes and even if a value-like byte string follows.
+    for opcode in [160_u8, 200, 255] {
+        assert_eq!(PtyModes::decode(&[opcode])?.as_pairs(), Vec::new());
+        assert_eq!(PtyModes::decode(&[opcode, 1, 2, 3])?.as_pairs(), Vec::new());
+        assert_eq!(
+            PtyModes::decode(&[159, 0, 0, 0, 7, opcode, 1, 2, 3])?.as_pairs(),
+            vec![(159, 7)]
+        );
+    }
     Ok(())
 }
 

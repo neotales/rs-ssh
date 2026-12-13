@@ -47,10 +47,11 @@ use std::rc::Rc;
 use neotales_ssh::MAX_PACKET_CONTENT;
 use neotales_ssh::Writer;
 use neotales_ssh::channel::{
-    ChannelConnection, ChannelError, ChannelEvent, ChannelId, ChannelTransport,
-    MAX_CHANNEL_DATA_SIZE, SSH_MSG_CHANNEL_DATA, SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
-    SSH_MSG_CHANNEL_WINDOW_ADJUST, SSH_MSG_DEBUG, SSH_MSG_GLOBAL_REQUEST, SSH_MSG_IGNORE,
-    SSH_MSG_REQUEST_FAILURE, SSH_MSG_REQUEST_SUCCESS, SSH_MSG_UNIMPLEMENTED,
+    ChannelConnection, ChannelDispatch, ChannelError, ChannelEvent, ChannelId, ChannelTransport,
+    MAX_CHANNEL_DATA_SIZE, MAX_CONSECUTIVE_NON_EVENT_PACKETS, SSH_MSG_CHANNEL_DATA,
+    SSH_MSG_CHANNEL_OPEN_CONFIRMATION, SSH_MSG_CHANNEL_WINDOW_ADJUST, SSH_MSG_DEBUG,
+    SSH_MSG_GLOBAL_REQUEST, SSH_MSG_IGNORE, SSH_MSG_REQUEST_FAILURE, SSH_MSG_REQUEST_SUCCESS,
+    SSH_MSG_UNIMPLEMENTED,
 };
 
 /// `SSH_MSG_USERAUTH_REQUEST`. Neither a channel message nor a connection-level
@@ -537,5 +538,113 @@ fn an_oversized_global_request_data_field_is_rejected() -> Result<(), Box<dyn st
         pair.client.dispatch_one(),
         Err(ChannelError::Wire(_))
     ));
+    Ok(())
+}
+
+/// `dispatch_step` consumes exactly one payload even when that payload carries
+/// no channel event. A caller multiplexing SSH with another I/O source can
+/// therefore keep its single-packet scheduling contract.
+#[test]
+fn a_dispatch_step_consumes_one_ignorable_payload_and_reports_no_event()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut pair = Pair::new();
+    pair.to_client(&ignore_message(b"first"));
+    pair.to_client(&debug_message(false, b"second", b""));
+    pair.to_client(&unimplemented_message(9));
+    pair.to_client(&channel_data(0, b"event"));
+    // Channel 0 does not exist, but the eventless packets are consumed before
+    // that data is parsed, which is what this test measures.
+    assert_eq!(pair.client.dispatch_step()?, ChannelDispatch::NoEvent);
+    assert_eq!(pair.client_end.inner.inbound.borrow().len(), 3);
+    assert_eq!(pair.client.dispatch_step()?, ChannelDispatch::NoEvent);
+    assert_eq!(pair.client_end.inner.inbound.borrow().len(), 2);
+    assert_eq!(pair.client.dispatch_step()?, ChannelDispatch::NoEvent);
+    assert_eq!(pair.client_end.inner.inbound.borrow().len(), 1);
+    assert!(matches!(
+        pair.client.dispatch_step(),
+        Err(ChannelError::UnknownChannel)
+    ));
+    Ok(())
+}
+
+/// `dispatch_one` reads past eventless packets but fails closed instead of
+/// looping forever when a peer floods them.
+#[test]
+fn dispatch_one_is_bounded_on_consecutive_eventless_packets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut allowed = Pair::new();
+    for _ in 0..MAX_CONSECUTIVE_NON_EVENT_PACKETS {
+        allowed.to_client(&ignore_message(b"x"));
+    }
+    allowed.to_client(&global_request(b"hostkeys-00@openssh.com", false));
+    assert!(matches!(
+        allowed.client.dispatch_one()?,
+        ChannelEvent::GlobalRequest { .. }
+    ));
+
+    let mut flooded = Pair::new();
+    for _ in 0..=MAX_CONSECUTIVE_NON_EVENT_PACKETS {
+        flooded.to_client(&debug_message(false, b"x", b""));
+    }
+    assert_eq!(
+        flooded.client.dispatch_one(),
+        Err(ChannelError::TooManyControlPackets {
+            maximum: MAX_CONSECUTIVE_NON_EVENT_PACKETS,
+        })
+    );
+    Ok(())
+}
+
+/// A locally opened channel is not active until its open is confirmed. Data,
+/// EOF, requests, replies, and window adjustments that arrive on the pending
+/// channel are rejected rather than accepted as if the remote identifier were
+/// already known.
+#[test]
+fn channel_state_messages_are_rejected_before_open_confirmation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut pair = Pair::new();
+    pair.client.open_channel(0, b"session", &[])?;
+    pair.to_client(&channel_data(0, b"too-early"));
+    assert_eq!(
+        pair.client.dispatch_one(),
+        Err(ChannelError::InvalidMessage)
+    );
+    assert!(pair.client.channel(0).is_some_and(|state| state.failed()));
+    // The channel can no longer be confirmed: a confirmation for a failed
+    // pending channel is itself a protocol error.
+    pair.to_client(&channel_confirmation(0, 7));
+    assert_eq!(
+        pair.client.dispatch_one(),
+        Err(ChannelError::InvalidMessage)
+    );
+    Ok(())
+}
+
+/// `send_close` and the inbound-close path agree that a protocol-failed channel
+/// cannot be closed per-channel. Both reject it; the connection is the unit to
+/// abandon.
+#[test]
+fn a_failed_channel_rejects_local_and_remote_close() -> Result<(), Box<dyn std::error::Error>> {
+    let mut pair = Pair::new();
+    open_and_confirm(&mut pair)?;
+    // A zero window adjustment fails the channel.
+    let mut zero = Writer::new();
+    zero.write_byte(SSH_MSG_CHANNEL_WINDOW_ADJUST);
+    zero.write_uint32(0);
+    zero.write_uint32(0);
+    pair.to_client(zero.as_bytes());
+    assert_eq!(
+        pair.client.dispatch_one(),
+        Err(ChannelError::InvalidWindowAdjustment)
+    );
+    assert_eq!(pair.client.send_close(0), Err(ChannelError::InvalidMessage));
+    let mut close = Writer::new();
+    close.write_byte(neotales_ssh::channel::SSH_MSG_CHANNEL_CLOSE);
+    close.write_uint32(0);
+    pair.to_client(close.as_bytes());
+    assert_eq!(
+        pair.client.dispatch_one(),
+        Err(ChannelError::InvalidMessage)
+    );
     Ok(())
 }

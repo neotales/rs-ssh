@@ -2,9 +2,13 @@
 //!
 //! [`ChannelConnection`] owns exactly one authenticated packet transport and
 //! serializes every channel write through that value. It does not buffer
-//! channel data: each call to [`ChannelConnection::dispatch_one`] reads one
-//! transport payload, validates it completely, accounts any received window
-//! credit, and returns one bounded event to the caller.
+//! channel data: each call to [`ChannelConnection::dispatch_step`] reads at most
+//! one transport payload, validates it completely, accounts any received window
+//! credit, and reports either one bounded event or that the payload carried no
+//! event. A caller that can service other work between payloads should use
+//! `dispatch_step`; [`ChannelConnection::dispatch_one`] is the convenience form
+//! that reads past eventless payloads, bounded by
+//! [`MAX_CONSECUTIVE_NON_EVENT_PACKETS`].
 //!
 //! # Connection-level messages
 //!
@@ -101,6 +105,15 @@ pub const MAX_CHANNEL_DATA_SIZE: usize = MAX_CHANNEL_MESSAGE_SIZE - 13;
 pub const MAX_CHANNELS_PER_CONNECTION: usize = 1_024;
 /// The maximum encoded length accepted for a channel type or request name.
 pub const MAX_CHANNEL_NAME_LENGTH: usize = 256;
+/// The maximum number of consecutive eventless payloads one dispatch call may
+/// consume before it fails closed.
+///
+/// RFC 4253 §11 lets a peer send `SSH_MSG_IGNORE`, `SSH_MSG_DEBUG`, and
+/// `SSH_MSG_UNIMPLEMENTED` at any time, and RFC 4254 §4 lets it send global
+/// requests. None of those produces a channel event, so a peer that sends them
+/// continuously would otherwise keep [`ChannelConnection::dispatch_one`]
+/// reading forever. The bound makes that a typed failure instead.
+pub const MAX_CONSECUTIVE_NON_EVENT_PACKETS: usize = 64;
 
 /// `SSH_OPEN_ADMINISTRATIVELY_PROHIBITED`.
 pub const SSH_OPEN_ADMINISTRATIVELY_PROHIBITED: u32 = 1;
@@ -206,6 +219,12 @@ pub enum ChannelError {
     /// channel %d")`. This error is that condition, reported without the
     /// disconnect so a caller can decide.
     ClosedChannel(ChannelId),
+    /// A peer sent more than [`MAX_CONSECUTIVE_NON_EVENT_PACKETS`] payloads
+    /// that carried no channel event in one dispatch call.
+    TooManyControlPackets {
+        /// The largest consecutive eventless payload count permitted.
+        maximum: usize,
+    },
 }
 
 impl fmt::Display for ChannelError {
@@ -254,6 +273,10 @@ impl fmt::Display for ChannelError {
                 formatter,
                 "SSH channel {channel} was addressed after both sides closed it"
             ),
+            Self::TooManyControlPackets { maximum } => write!(
+                formatter,
+                "SSH channel received more than {maximum} consecutive packets without an event"
+            ),
         }
     }
 }
@@ -276,7 +299,8 @@ impl std::error::Error for ChannelError {
             | Self::WindowExceeded { .. }
             | Self::PacketTooLarge { .. }
             | Self::MessageTooLarge
-            | Self::ClosedChannel(_) => None,
+            | Self::ClosedChannel(_)
+            | Self::TooManyControlPackets { .. } => None,
         }
     }
 }
@@ -477,6 +501,28 @@ pub enum ChannelEvent {
     },
 }
 
+/// The result of exactly one channel-dispatch step.
+///
+/// This is [`ChannelConnection::dispatch_step`]'s return value. A step reads and
+/// processes **at most one** SSH payload from the transport, so a caller that is
+/// multiplexing SSH with another I/O source can keep its scheduling contract:
+/// one readable SSH packet never turns into a second read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ChannelDispatch {
+    /// The payload was one channel event.
+    Event(ChannelEvent),
+    /// The payload was understood but carried no channel event.
+    ///
+    /// This is the result for `SSH_MSG_IGNORE`, `SSH_MSG_DEBUG`, and
+    /// `SSH_MSG_UNIMPLEMENTED`, which RFC 4253 §11 requires a receiver to
+    /// tolerate and ignore. The payload is validated and bounded before being
+    /// dropped. A global request is *not* eventless: it is surfaced as
+    /// [`ChannelEvent::GlobalRequest`] because RFC 4254 §4 makes honouring it
+    /// the caller's policy decision.
+    NoEvent,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ChannelDirection {
     OpenedLocally,
@@ -501,6 +547,13 @@ struct Channel {
 }
 
 impl Channel {
+    /// Checks that this side may still send channel data or `SSH_MSG_CHANNEL_EOF`.
+    ///
+    /// Local EOF and local CLOSE close the data direction only. They do not
+    /// forbid control messages such as `SSH_MSG_CHANNEL_REQUEST` and
+    /// `SSH_MSG_CHANNEL_WINDOW_ADJUST`; use [`Self::can_send_control`] for
+    /// those, which RFC 4254 §6.10 permits after `exit-status` has been sent
+    /// and §5.2 permits while data is still arriving.
     fn writable(&self) -> Result<(), ChannelError> {
         if self.failed {
             return Err(ChannelError::InvalidMessage);
@@ -514,8 +567,32 @@ impl Channel {
         Ok(())
     }
 
+    /// Checks that this side may still send a channel control message.
+    ///
+    /// This deliberately does *not* reject a local EOF: a local EOF only ends
+    /// outgoing data. RFC 4254 §6.10 still allows an `exit-status` or `exit-signal` request afterwards, and a receiver may still need to
+    /// send `SSH_MSG_CHANNEL_WINDOW_ADJUST` for data arriving in the other
+    /// direction. Sending *data* after local EOF is still rejected by
+    /// [`Self::writable`].
+    fn can_send_control(&self) -> Result<(), ChannelError> {
+        if self.failed || self.local_close_sent {
+            return Err(ChannelError::InvalidMessage);
+        }
+        Ok(())
+    }
+
+    /// Checks that this channel is confirmed and has not been failed or closed by the peer.
+    ///
+    /// A locally opened channel is not active until
+    /// `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` supplies its remote identifier.
+    /// Requiring `remote_id` here is what stops data, EOF, requests, replies,
+    /// and window adjustments from being accepted on an unconfirmed channel.
+    /// Pending channels are still confirmed or failed through the open
+    /// confirmation and open failure paths, and they can still be closed by an
+    /// inbound `SSH_MSG_CHANNEL_CLOSE`; none of those transitions uses this
+    /// predicate to authorise the change.
     fn active(&self) -> Result<(), ChannelError> {
-        if self.failed || self.remote_close_received {
+        if self.remote_id.is_none() || self.failed || self.remote_close_received {
             return Err(ChannelError::InvalidMessage);
         }
         Ok(())
@@ -2707,6 +2784,31 @@ where
         Ok(())
     }
 
+    /// Reads and routes **at most one** complete SSH payload.
+    ///
+    /// Channel payloads are parsed completely before any window or lifecycle
+    /// field is changed. The result is either one event or
+    /// [`ChannelDispatch::NoEvent`] when the payload was an ignorable RFC 4253
+    /// §11 message. This is the single-packet primitive a caller should use
+    /// when it is multiplexing SSH with another I/O source: one readable SSH
+    /// payload never causes a second read.
+    ///
+    /// Global requests and their replies are events, not eventless control
+    /// packets, because RFC 4254 §4 makes honouring a request a policy decision
+    /// above this layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport, wire, unknown-channel, state, flow-control, or
+    /// unexpected-message error. A channel-specific violation marks that
+    /// channel failed without delivering an event.
+    pub fn dispatch_step(&mut self) -> Result<ChannelDispatch, ChannelError> {
+        match self.dispatch_payload()? {
+            Some(event) => Ok(ChannelDispatch::Event(event)),
+            None => Ok(ChannelDispatch::NoEvent),
+        }
+    }
+
     /// Reads and routes exactly one complete SSH payload.
     ///
     /// Channel payloads are parsed completely before any window or lifecycle
@@ -2760,15 +2862,28 @@ where
     ///
     /// Returns a transport, wire, unknown-channel, state, flow-control, or
     /// unexpected-message error. A channel-specific violation marks that
-    /// channel failed without delivering an event.
+    /// channel failed without delivering an event. A peer that supplies more
+    /// than [`MAX_CONSECUTIVE_NON_EVENT_PACKETS`] consecutive eventless
+    /// payloads in one call fails closed with
+    /// [`ChannelError::TooManyControlPackets`].
     pub fn dispatch_one(&mut self) -> Result<ChannelEvent, ChannelError> {
         // A discarded connection-level message produces no event, so the loop
         // continues to the next payload rather than returning early. This is
         // what makes `SSH_MSG_IGNORE` transparent to every caller instead of a
-        // variant each of them has to handle.
+        // variant each of them has to handle. The loop is bounded so a peer
+        // that floods eventless packets cannot keep this call reading forever.
+        let mut non_event_packets = 0_usize;
         loop {
-            if let Some(event) = self.dispatch_payload()? {
-                return Ok(event);
+            match self.dispatch_step()? {
+                ChannelDispatch::Event(event) => return Ok(event),
+                ChannelDispatch::NoEvent => {
+                    non_event_packets += 1;
+                    if non_event_packets > MAX_CONSECUTIVE_NON_EVENT_PACKETS {
+                        return Err(ChannelError::TooManyControlPackets {
+                            maximum: MAX_CONSECUTIVE_NON_EVENT_PACKETS,
+                        });
+                    }
+                }
             }
         }
     }
@@ -2925,26 +3040,39 @@ where
     /// answered per RFC 4254 §4 and reading continues.
     ///
     /// `None` means the next call has to read from the transport again, which
-    /// is also what happens when only ignorable messages arrived.
+    /// is also what happens when only ignorable messages arrived. In practice
+    /// the bounded loop consumes eventless/global control packets and returns
+    /// `Some` once a channel event is read, or
+    /// [`ChannelError::TooManyControlPackets`] when the peer floods them.
     ///
     /// # Errors
     ///
     /// Returns a transport, wire, channel-state, flow-control, or
-    /// unexpected-message error.
+    /// unexpected-message error, or [`ChannelError::TooManyControlPackets`] when
+    /// more than [`MAX_CONSECUTIVE_NON_EVENT_PACKETS`] consecutive payloads
+    /// carry no channel event.
     pub fn dispatch_channel_event(&mut self) -> Result<Option<ChannelEvent>, ChannelError> {
+        let mut non_event_packets = 0_usize;
         loop {
-            match self.dispatch_payload()? {
-                Some(ChannelEvent::GlobalRequest { want_reply, .. }) => {
+            match self.dispatch_step()? {
+                ChannelDispatch::Event(ChannelEvent::GlobalRequest { want_reply, .. }) => {
                     self.refuse_global_request(want_reply)?;
                 }
-                // An ignorable RFC 4253 §11 message carries no event, so keep
-                // reading rather than reporting an empty dispatch.
-                Some(
+                // An ignorable RFC 4253 §11 message or a global-request reply
+                // carries no channel-scoped event, so keep reading rather than
+                // reporting an empty dispatch.
+                ChannelDispatch::Event(
                     ChannelEvent::GlobalRequestSucceeded { .. }
                     | ChannelEvent::GlobalRequestFailed { .. },
                 )
-                | None => {}
-                other => return Ok(other),
+                | ChannelDispatch::NoEvent => {}
+                ChannelDispatch::Event(event) => return Ok(Some(event)),
+            }
+            non_event_packets += 1;
+            if non_event_packets > MAX_CONSECUTIVE_NON_EVENT_PACKETS {
+                return Err(ChannelError::TooManyControlPackets {
+                    maximum: MAX_CONSECUTIVE_NON_EVENT_PACKETS,
+                });
             }
         }
     }
@@ -3174,8 +3302,11 @@ where
 
     /// Sends one channel CLOSE marker.
     ///
-    /// A channel marked failed by a protocol error can still be closed, but
-    /// cannot send any further data, request, EOF, or window adjustment.
+    /// A channel marked failed by a protocol error is treated exactly like one
+    /// whose inbound `SSH_MSG_CHANNEL_CLOSE` was already rejected: it never
+    /// reached a usable open state and cannot be closed through this API. An
+    /// inbound CLOSE for such a channel is likewise rejected by the dispatcher.
+    /// Tear the connection down instead of retrying per-channel operations.
     ///
     /// When the peer has already closed its side, this call completes the
     /// RFC 4254 §5.3 handshake and the channel is dropped from the connection
@@ -3185,7 +3316,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an unknown channel, repeated CLOSE, or transport error.
+    /// Returns an unknown or failed channel, repeated CLOSE, or transport error.
     pub fn send_close(&mut self, channel: ChannelId) -> Result<(), ChannelError> {
         let remote_channel = self.remote_channel(channel)?;
         {
@@ -3193,7 +3324,7 @@ where
                 .channels
                 .get(&channel)
                 .ok_or(ChannelError::UnknownChannel)?;
-            if state.local_close_sent {
+            if state.local_close_sent || state.failed {
                 return Err(ChannelError::InvalidMessage);
             }
         }
@@ -3328,7 +3459,7 @@ where
                 .channels
                 .get(&channel)
                 .ok_or(ChannelError::UnknownChannel)?;
-            state.writable()?;
+            state.can_send_control()?;
         }
         self.transport
             .write_channel_payload(payload)
