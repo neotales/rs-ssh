@@ -73,7 +73,7 @@ let _client = SshClient::builder()
     .expect("connect with the identity");
 ```
 
-**Run a command.** `exec` returns the buffered stdout and the exit status. Stderr is discarded.
+**Run a command.** `exec` returns an `ExecOutput` with bounded, separate `stdout` and `stderr`, plus the exit status or signal.
 
 ```rust,no_run
 use neotales_ssh::SshClient;
@@ -86,9 +86,9 @@ let mut client = SshClient::builder()
     .build()
     .expect("connect");
 
-let (stdout, status) = client.exec(b"uname -a").expect("exec");
-println!("{}", String::from_utf8_lossy(&stdout));
-assert_eq!(status, 0);
+let output = client.exec(b"uname -a").expect("exec");
+println!("{}", String::from_utf8_lossy(&output.stdout));
+assert_eq!(output.exit_status(), Some(0));
 ```
 
 **Use an interactive shell.** `shell` opens a session, sends the `shell` request, waits for the server to accept it, and returns a `SessionStream` to `read` and `write`. It is a shell channel, not a terminal: no PTY is requested.

@@ -1,39 +1,382 @@
-//! Thin common-case adapters. All underlying protocol APIs remain public.
+//! Convenience client built on the crate's protocol layers.
 //!
-//! These helpers never start a process or add peer trust.
+//! This module is the common-case surface: [`SshClientBuilder`] dials and
+//! authenticates, [`SshClient`] owns the authenticated connection, and
+//! [`SshClient::exec`], [`SshClient::shell`], [`SshClient::upload`],
+//! [`SshClient::download`] and [`SshClient::sftp`] run one operation at a time.
+//!
+//! These helpers never start a local process and never add peer trust. They do
+//! block on the peer: no background reader is started, so every operation must
+//! reach a protocol boundary before it returns.
+//!
+//! # Channel lifecycle
+//!
+//! A session channel has two independent half-closes on each side: `EOF` ends
+//! outgoing data and `CLOSE` tears the channel down. This module tracks
+//! `local_eof`, `local_closed`, `remote_eof` and `remote_closed` separately so
+//! that a peer which sends `CLOSE` without `EOF` cannot make cleanup wait for a
+//! second `CLOSE` that will never arrive. [`SessionStream::finish`] and
+//! [`SshSession::finish`] perform the full handshake explicitly; dropping the
+//! value without calling `finish` retries it once, best-effort, and discards the
+//! error. A cleanly closed channel is removed from the connection and the
+//! connection is immediately reusable for the next session.
+//!
+//! # Output bounds
+//!
+//! [`ExecOutput`] is bounded by [`ExecOptions`]. The default limit is
+//! [`DEFAULT_MAX_EXEC_OUTPUT_BYTES`] for `stdout` and `stderr` combined. Bytes
+//! that would exceed the limit fail closed with
+//! [`ClientError::OutputLimitExceeded`] and the channel is closed instead of
+//! granting more window credit. [`SshClient::exec_streaming`] never buffers the
+//! full output: each chunk is written to caller-owned sinks.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
-use std::rc::Rc;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::channel::{ChannelId, ChannelTransport};
-use crate::hostkey::Ed25519PublicKey;
-use crate::proxy::{self, JumpHost, ProxyClient, ProxyError, ProxyTarget};
+use crate::auth::{AuthError, ClientAuthMethod};
+use crate::channel::{ChannelError, ChannelId, ChannelTransport, MAX_CHANNEL_DATA_SIZE};
+use crate::client::{ClientConfig, ClientTransport, HandshakeError};
+use crate::hostkey::{Ed25519PublicKey, HostKeyError};
+use crate::known_hosts::KnownHostsError;
+use crate::openssh_key::OpenSshKeyError;
+use crate::proxy::ProxyError;
 use crate::scp::{self, ScpError, ScpFile};
-use crate::session::{SessionDecision, SessionError, SessionEvent, SessionRequest};
-use crate::{
-    ClientAuthMethod, ClientConfig, ClientSessions, ServerConfig, ServerSessions, ServerTransport,
-};
+use crate::session::{ExitSignal, SessionError, SessionEvent};
+use crate::sftp::SftpError;
+use crate::ssh_config::SshConfigError;
+use crate::transport::TransportError;
+use crate::{ClientSessions, KnownHosts};
+
+pub use crate::session::SessionTermination;
+
+/// The default combined `stdout` + `stderr` cap for a buffered [`ExecOutput`].
+pub const DEFAULT_MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The default cap for one identity file read by [`SshClientBuilder`].
+pub const DEFAULT_MAX_IDENTITY_FILE_BYTES: usize = 1024 * 1024;
+
+/// The default cap for one `known_hosts` file read by [`SshClientBuilder`].
+pub const DEFAULT_MAX_KNOWN_HOSTS_BYTES: usize = 4 * 1024 * 1024;
+
+/// The RFC 4254 extended-data type code that carries `stderr`.
+const STDERR_EXTENDED_DATA_CODE: u32 = 1;
+
+/// A typed convenience-client failure.
+///
+/// The enum is `#[non_exhaustive]`: new protocol categories are added as
+/// variants, not by widening an existing one. Every wrapper variant returns its
+/// inner error from [`std::error::Error::source`]. Values never contain a
+/// password, passphrase, private key, or raw channel payload.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum ClientError {
+    /// A caller-supplied value was empty, malformed, or out of range.
+    InvalidInput(&'static str),
+    /// The underlying byte stream failed, including a bounded file read.
+    Io(io::Error),
+    /// An SSH client configuration document could not be applied.
+    Config(SshConfigError),
+    /// A `known_hosts` document or lookup failed.
+    KnownHosts(KnownHostsError),
+    /// The SSH agent connector or an agent request failed.
+    Agent(crate::agent::AgentError),
+    /// An OpenSSH private-key document failed to decode.
+    OpenSshKey(OpenSshKeyError),
+    /// A private-key import or authentication exchange failed.
+    Auth(AuthError),
+    /// A host-key blob was malformed.
+    HostKey(HostKeyError),
+    /// The client handshake failed for a non-trust reason.
+    Handshake(HandshakeError),
+    /// The protected transport failed.
+    Transport(TransportError),
+    /// A session-channel operation failed.
+    Session(SessionError),
+    /// A shared channel-multiplexer operation failed.
+    Channel(ChannelError),
+    /// An SCP transfer failed.
+    Scp(ScpError),
+    /// An SFTP operation failed.
+    Sftp(SftpError),
+    /// A proxy-route operation failed.
+    Proxy(ProxyError),
+    /// Buffered command output exceeded the configured limit.
+    OutputLimitExceeded {
+        /// The maximum combined `stdout` + `stderr` byte count.
+        limit: usize,
+    },
+    /// The peer declined the session request.
+    RequestRejected,
+    /// The verified host key was not trusted by the configured policy.
+    HostKeyUntrusted,
+    /// A connect attempt exceeded its timeout.
+    Timeout,
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(message) => write!(formatter, "invalid SSH client input: {message}"),
+            Self::Io(error) => write!(formatter, "SSH client I/O error: {error}"),
+            Self::Config(error) => write!(formatter, "SSH client configuration error: {error}"),
+            Self::KnownHosts(error) => write!(formatter, "SSH client known-hosts error: {error}"),
+            Self::Agent(error) => write!(formatter, "SSH client agent error: {error}"),
+            Self::OpenSshKey(error) => write!(formatter, "SSH client key error: {error}"),
+            Self::Auth(error) => write!(formatter, "SSH client authentication error: {error}"),
+            Self::HostKey(error) => write!(formatter, "SSH client host-key error: {error}"),
+            Self::Handshake(error) => write!(formatter, "SSH client handshake error: {error}"),
+            Self::Transport(error) => write!(formatter, "SSH client transport error: {error}"),
+            Self::Session(error) => write!(formatter, "SSH client session error: {error}"),
+            Self::Channel(error) => write!(formatter, "SSH client channel error: {error}"),
+            Self::Scp(error) => write!(formatter, "SSH client SCP error: {error}"),
+            Self::Sftp(error) => write!(formatter, "SSH client SFTP error: {error}"),
+            Self::Proxy(error) => write!(formatter, "SSH client proxy error: {error}"),
+            Self::OutputLimitExceeded { limit } => {
+                write!(
+                    formatter,
+                    "SSH command output exceeds the {limit}-byte limit"
+                )
+            }
+            Self::RequestRejected => formatter.write_str("SSH server rejected the session request"),
+            Self::HostKeyUntrusted => formatter.write_str("SSH host key is not trusted"),
+            Self::Timeout => formatter.write_str("SSH connection attempt timed out"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Config(error) => Some(error),
+            Self::KnownHosts(error) => Some(error),
+            Self::Agent(error) => Some(error),
+            Self::OpenSshKey(error) => Some(error),
+            Self::Auth(error) => Some(error),
+            Self::HostKey(error) => Some(error),
+            Self::Handshake(error) => Some(error),
+            Self::Transport(error) => Some(error),
+            Self::Session(error) => Some(error),
+            Self::Channel(error) => Some(error),
+            Self::Scp(error) => Some(error),
+            Self::Sftp(error) => Some(error),
+            Self::Proxy(error) => Some(error),
+            Self::InvalidInput(_)
+            | Self::OutputLimitExceeded { .. }
+            | Self::RequestRejected
+            | Self::HostKeyUntrusted
+            | Self::Timeout => None,
+        }
+    }
+}
+
+impl From<io::Error> for ClientError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<SshConfigError> for ClientError {
+    fn from(error: SshConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
+impl From<KnownHostsError> for ClientError {
+    fn from(error: KnownHostsError) -> Self {
+        Self::KnownHosts(error)
+    }
+}
+
+impl From<crate::agent::AgentError> for ClientError {
+    fn from(error: crate::agent::AgentError) -> Self {
+        Self::Agent(error)
+    }
+}
+
+impl From<OpenSshKeyError> for ClientError {
+    fn from(error: OpenSshKeyError) -> Self {
+        Self::OpenSshKey(error)
+    }
+}
+
+impl From<AuthError> for ClientError {
+    fn from(error: AuthError) -> Self {
+        Self::Auth(error)
+    }
+}
+
+impl From<HostKeyError> for ClientError {
+    fn from(error: HostKeyError) -> Self {
+        Self::HostKey(error)
+    }
+}
+
+impl From<HandshakeError> for ClientError {
+    fn from(error: HandshakeError) -> Self {
+        match error {
+            HandshakeError::HostKey(HostKeyError::TrustRejected) => Self::HostKeyUntrusted,
+            other => Self::Handshake(other),
+        }
+    }
+}
+
+impl From<TransportError> for ClientError {
+    fn from(error: TransportError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl From<SessionError> for ClientError {
+    fn from(error: SessionError) -> Self {
+        Self::Session(error)
+    }
+}
+
+impl From<ChannelError> for ClientError {
+    fn from(error: ChannelError) -> Self {
+        Self::Channel(error)
+    }
+}
+
+impl From<ScpError> for ClientError {
+    fn from(error: ScpError) -> Self {
+        Self::Scp(error)
+    }
+}
+
+impl From<SftpError> for ClientError {
+    fn from(error: SftpError) -> Self {
+        Self::Sftp(error)
+    }
+}
+
+impl From<ProxyError> for ClientError {
+    fn from(error: ProxyError) -> Self {
+        Self::Proxy(error)
+    }
+}
+
+/// Options for one buffered `exec`.
+///
+/// The struct is `#[non_exhaustive]`, so build it from [`Self::new`] or
+/// [`Self::default`] and adjust it with [`Self::with_max_output_bytes`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExecOptions {
+    max_output_bytes: usize,
+}
+
+impl ExecOptions {
+    /// Creates options with [`DEFAULT_MAX_EXEC_OUTPUT_BYTES`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            max_output_bytes: DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+        }
+    }
+
+    /// Sets the combined `stdout` + `stderr` cap in bytes.
+    ///
+    /// A cap of zero fails on the first output byte; it never means "unlimited".
+    #[must_use]
+    pub const fn with_max_output_bytes(mut self, bytes: usize) -> Self {
+        self.max_output_bytes = bytes;
+        self
+    }
+
+    /// Returns the combined `stdout` + `stderr` cap in bytes.
+    #[must_use]
+    pub const fn max_output_bytes(&self) -> usize {
+        self.max_output_bytes
+    }
+}
+
+impl Default for ExecOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The buffered result of one command.
+///
+/// `stdout` and `stderr` are kept separately and both are bounded by the
+/// [`ExecOptions`] that produced this value. [`fmt::Debug`] reports only the
+/// two lengths and the termination so diagnostics never echo command output.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ExecOutput {
+    /// Standard output bytes, in receive order.
+    pub stdout: Vec<u8>,
+    /// Standard error bytes from RFC 4254 extended data type 1.
+    pub stderr: Vec<u8>,
+    /// The first `exit-status` or `exit-signal` the peer reported.
+    pub termination: Option<SessionTermination>,
+}
+
+impl fmt::Debug for ExecOutput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExecOutput")
+            .field("stdout_len", &self.stdout.len())
+            .field("stderr_len", &self.stderr.len())
+            .field("termination", &self.termination)
+            .finish()
+    }
+}
+
+impl ExecOutput {
+    /// Returns the numeric exit status, if the peer sent one.
+    #[must_use]
+    pub fn exit_status(&self) -> Option<u32> {
+        match &self.termination {
+            Some(SessionTermination::ExitStatus(status)) => Some(*status),
+            Some(SessionTermination::ExitSignal(_)) | None => None,
+        }
+    }
+
+    /// Returns the exit signal, if the peer sent one.
+    #[must_use]
+    pub fn exit_signal(&self) -> Option<&ExitSignal> {
+        match &self.termination {
+            Some(SessionTermination::ExitSignal(signal)) => Some(signal),
+            Some(SessionTermination::ExitStatus(_)) | None => None,
+        }
+    }
+
+    /// Returns whether the peer reported `exit-status` zero.
+    #[must_use]
+    pub fn success(&self) -> bool {
+        matches!(self.termination, Some(SessionTermination::ExitStatus(0)))
+    }
+}
 
 /// An authenticated connection for sequential common-case operations.
+///
 /// No background reader is started; operations may block on the peer.
 pub struct SshClient<T: ChannelTransport = crate::ClientTransport<TcpStream>> {
     sessions: ClientSessions<T>,
 }
 
-impl<T: ChannelTransport> std::fmt::Debug for SshClient<T> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T: ChannelTransport> fmt::Debug for SshClient<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("SshClient").finish_non_exhaustive()
     }
 }
 
-/// Error returned by the convenience client.
-pub type ClientError = Box<dyn std::error::Error>;
-
-/// Configuration for a convenience client. Clones share explicitly supplied
-/// authentication methods, but independently own their configuration.
-#[derive(Clone, Debug, Default)]
+/// Configuration for a convenience client.
+///
+/// Clones share explicitly supplied authentication methods through [`Arc`] but
+/// independently own their configuration. `SshClientBuilder` is deliberately
+/// not declared `Send` or `Sync`: [`ClientAuthMethod`] can carry boxed GSSAPI
+/// and keyboard-interactive callbacks whose traits have no `Send` bound, so no
+/// wrapper can promise cross-thread movement it does not have. Moving a built
+/// [`SshClient`] to another thread is fine when its transport and methods are
+/// themselves `Send`; the transport is what carries the protocol state.
 pub struct SshClientBuilder {
     host: Option<String>,
     username: Option<String>,
@@ -42,16 +385,88 @@ pub struct SshClientBuilder {
     pin: Option<Vec<u8>>,
     known_hosts: Option<String>,
     known_hosts_path: Option<std::path::PathBuf>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    max_identity_file_bytes: usize,
+    max_known_hosts_bytes: usize,
 }
 
-#[derive(Clone, Debug)]
+impl Clone for SshClientBuilder {
+    fn clone(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            username: self.username.clone(),
+            port: self.port,
+            methods: self.methods.clone(),
+            pin: self.pin.clone(),
+            known_hosts: self.known_hosts.clone(),
+            known_hosts_path: self.known_hosts_path.clone(),
+            connect_timeout: self.connect_timeout,
+            read_timeout: self.read_timeout,
+            write_timeout: self.write_timeout,
+            max_identity_file_bytes: self.max_identity_file_bytes,
+            max_known_hosts_bytes: self.max_known_hosts_bytes,
+        }
+    }
+}
+
+impl Default for SshClientBuilder {
+    fn default() -> Self {
+        Self {
+            host: None,
+            username: None,
+            port: None,
+            methods: Vec::new(),
+            pin: None,
+            known_hosts: None,
+            known_hosts_path: None,
+            connect_timeout: None,
+            read_timeout: None,
+            write_timeout: None,
+            max_identity_file_bytes: DEFAULT_MAX_IDENTITY_FILE_BYTES,
+            max_known_hosts_bytes: DEFAULT_MAX_KNOWN_HOSTS_BYTES,
+        }
+    }
+}
+
+impl fmt::Debug for SshClientBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SshClientBuilder")
+            .field("host", &self.host)
+            .field("username", &self.username)
+            .field("port", &self.port)
+            .field("method_count", &self.methods.len())
+            .field("pin", &self.pin.is_some())
+            .field("known_hosts", &self.known_hosts.is_some())
+            .field("known_hosts_path", &self.known_hosts_path.is_some())
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("max_identity_file_bytes", &self.max_identity_file_bytes)
+            .field("max_known_hosts_bytes", &self.max_known_hosts_bytes)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 enum AuthChoice {
-    Method(Rc<ClientAuthMethod>),
+    Method(Arc<ClientAuthMethod>),
     Agent,
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+impl fmt::Debug for AuthChoice {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Method(method) => formatter.debug_tuple("Method").field(method).finish(),
+            Self::Agent => formatter.write_str("Agent"),
+        }
+    }
+}
+
+fn invalid(message: &'static str) -> ClientError {
+    ClientError::InvalidInput(message)
 }
 
 fn parse_destination(value: &str) -> Result<(Option<&str>, &str, u16), ClientError> {
@@ -60,7 +475,7 @@ fn parse_destination(value: &str) -> Result<(Option<&str>, &str, u16), ClientErr
         None => (None, value),
     };
     if user == Some("") || address.is_empty() || address.contains('@') {
-        return Err(invalid("username and host required").into());
+        return Err(invalid("username and host required"));
     }
     let (host, port) = if let Some(rest) = address.strip_prefix('[') {
         let (host, tail) = rest
@@ -86,7 +501,7 @@ fn parse_destination(value: &str) -> Result<(Option<&str>, &str, u16), ClientErr
         (address, 22)
     };
     if host.is_empty() || port == 0 || host.contains(['[', ']']) {
-        return Err(invalid("invalid host or port").into());
+        return Err(invalid("invalid host or port"));
     }
     Ok((user, host, port))
 }
@@ -101,7 +516,119 @@ fn default_username() -> Result<String, ClientError> {
         .iter()
         .filter_map(|name| std::env::var(name).ok())
         .find(|value| !value.is_empty())
-        .ok_or_else(|| invalid("current process username unavailable; specify user@host").into())
+        .ok_or_else(|| invalid("current process username unavailable; specify user@host"))
+}
+
+/// Reads at most `limit` bytes from one file, refusing anything longer.
+fn read_bounded_file(
+    path: &Path,
+    limit: usize,
+    message: &'static str,
+) -> Result<Vec<u8>, ClientError> {
+    let file = std::fs::File::open(path)?;
+    let maximum = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    let mut reader = file.take(maximum);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(invalid(message));
+    }
+    Ok(bytes)
+}
+
+/// A resolved builder: everything needed to complete one connection.
+struct ConnectionPlan {
+    host: String,
+    port: u16,
+    username: String,
+    trust: Trust,
+    methods: Vec<Arc<ClientAuthMethod>>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+}
+
+enum Trust {
+    Pin(Ed25519PublicKey),
+    KnownHosts {
+        hosts: KnownHosts,
+        host: String,
+        port: u16,
+    },
+}
+
+impl Trust {
+    fn handshake<S: Read + Write>(
+        &self,
+        config: &ClientConfig,
+        stream: S,
+    ) -> Result<ClientTransport<S>, ClientError> {
+        match self {
+            Self::Pin(pin) => config
+                .connect(stream, |key| if key == pin { Ok(()) } else { Err(()) })
+                .map_err(ClientError::from),
+            Self::KnownHosts { hosts, host, port } => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| invalid("system clock is before the Unix epoch"))?
+                    .as_secs();
+                config
+                    .connect_with_known_hosts(stream, hosts, host, *port, now)
+                    .map_err(ClientError::from)
+            }
+        }
+    }
+}
+
+impl ConnectionPlan {
+    fn dial(&self) -> Result<TcpStream, ClientError> {
+        let stream = match self.connect_timeout {
+            Some(timeout) => {
+                let mut connected = None;
+                let mut last_error = None;
+                for address in (self.host.as_str(), self.port).to_socket_addrs()? {
+                    match TcpStream::connect_timeout(&address, timeout) {
+                        Ok(stream) => {
+                            connected = Some(stream);
+                            break;
+                        }
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                let Some(stream) = connected else {
+                    let error =
+                        last_error.ok_or_else(|| invalid("host resolved to no addresses"))?;
+                    return Err(if error.kind() == io::ErrorKind::TimedOut {
+                        ClientError::Timeout
+                    } else {
+                        ClientError::Io(error)
+                    });
+                };
+                stream
+            }
+            None => TcpStream::connect((self.host.as_str(), self.port))?,
+        };
+        if let Some(timeout) = self.read_timeout {
+            stream.set_read_timeout(Some(timeout))?;
+        }
+        if let Some(timeout) = self.write_timeout {
+            stream.set_write_timeout(Some(timeout))?;
+        }
+        Ok(stream)
+    }
+
+    fn authenticate<S: Read + Write>(
+        &self,
+        transport: &mut ClientTransport<S>,
+    ) -> Result<(), ClientError> {
+        let mut authenticator = crate::auth::ClientAuthenticator::new(
+            transport,
+            self.username.as_str(),
+            self.methods.len().saturating_mul(2),
+        )?;
+        authenticator.authenticate_refs(self.methods.iter().map(AsRef::as_ref))?;
+        Ok(())
+    }
 }
 
 impl SshClientBuilder {
@@ -124,17 +651,24 @@ impl SshClientBuilder {
         self
     }
     /// Appends an explicit authentication method.
+    ///
+    /// The method is shared between clones; the value is not copied.
+    #[allow(clippy::arc_with_non_send_sync)]
     #[must_use]
     pub fn method(mut self, method: ClientAuthMethod) -> Self {
-        self.methods.push(AuthChoice::Method(Rc::new(method)));
+        self.methods.push(AuthChoice::Method(Arc::new(method)));
         self
     }
 
     /// Appends authentication methods in iteration order.
+    #[allow(clippy::arc_with_non_send_sync)]
     #[must_use]
     pub fn methods(mut self, methods: impl IntoIterator<Item = ClientAuthMethod>) -> Self {
-        self.methods
-            .extend(methods.into_iter().map(|m| AuthChoice::Method(Rc::new(m))));
+        self.methods.extend(
+            methods
+                .into_iter()
+                .map(|method| AuthChoice::Method(Arc::new(method))),
+        );
         self
     }
 
@@ -146,31 +680,37 @@ impl SshClientBuilder {
 
     /// Reads one unencrypted OpenSSH or PKCS#8 DER identity.
     ///
+    /// The file is read through a bounded reader: anything larger than
+    /// [`DEFAULT_MAX_IDENTITY_FILE_BYTES`] (or the configured limit) is
+    /// rejected before it is parsed. See [`Self::max_identity_file_bytes`].
+    ///
     /// # Errors
-    /// Returns an I/O or invalid-key error.
-    pub fn identity_file(self, path: impl AsRef<std::path::Path>) -> Result<Self, ClientError> {
+    /// Returns [`ClientError::InvalidInput`] for an oversized file and an I/O
+    /// or authentication error for everything else.
+    pub fn identity_file(self, path: impl AsRef<Path>) -> Result<Self, ClientError> {
         self.import_identity(path.as_ref(), &mut [])
     }
 
     /// Reads one encrypted OpenSSH identity, wiping the passphrase copy.
     ///
     /// # Errors
-    /// Returns an I/O or invalid-key error, including for a wrong passphrase.
+    /// Returns the same errors as [`Self::identity_file`], including for a wrong
+    /// passphrase.
     pub fn identity_file_with_passphrase(
         self,
-        path: impl AsRef<std::path::Path>,
+        path: impl AsRef<Path>,
         passphrase: impl AsRef<[u8]>,
     ) -> Result<Self, ClientError> {
         let mut passphrase = zeroize::Zeroizing::new(passphrase.as_ref().to_vec());
         self.import_identity(path.as_ref(), &mut passphrase)
     }
 
-    fn import_identity(
-        self,
-        path: &std::path::Path,
-        passphrase: &mut [u8],
-    ) -> Result<Self, ClientError> {
-        let bytes = zeroize::Zeroizing::new(std::fs::read(path)?);
+    fn import_identity(self, path: &Path, passphrase: &mut [u8]) -> Result<Self, ClientError> {
+        let bytes = zeroize::Zeroizing::new(read_bounded_file(
+            path,
+            self.max_identity_file_bytes,
+            "identity file exceeds the configured size limit",
+        )?);
         let decoded = if bytes.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
             let text = std::str::from_utf8(&bytes).map_err(|_| invalid("invalid OpenSSH key"))?;
             let body = text
@@ -191,7 +731,7 @@ impl SshClientBuilder {
         };
         let key = decoded
             .as_deref()
-            .map_or(bytes.as_slice(), |v| v.as_slice());
+            .map_or(bytes.as_slice(), |value| value.as_slice());
         let signer = if key.starts_with(b"openssh-key-v1\0") || decoded.is_some() {
             crate::private_key::import_openssh(key, passphrase)?
         } else {
@@ -200,16 +740,41 @@ impl SshClientBuilder {
         Ok(self.method(ClientAuthMethod::public_key(signer)))
     }
 
+    /// Sets the identity-file size cap.
+    ///
+    /// The default is [`DEFAULT_MAX_IDENTITY_FILE_BYTES`]. The cap applies when
+    /// an identity is read, not when the builder is built.
+    #[must_use]
+    pub const fn max_identity_file_bytes(mut self, bytes: usize) -> Self {
+        self.max_identity_file_bytes = bytes;
+        self
+    }
+
+    /// Sets the `known_hosts` file size cap.
+    ///
+    /// The default is [`DEFAULT_MAX_KNOWN_HOSTS_BYTES`]. The cap applies when
+    /// the file is read during [`Self::build`].
+    #[must_use]
+    pub const fn max_known_hosts_bytes(mut self, bytes: usize) -> Self {
+        self.max_known_hosts_bytes = bytes;
+        self
+    }
+
     /// Enables or disables default-agent authentication without removing other methods.
     /// If the agent is unavailable, explicitly supplied methods remain usable.
     #[must_use]
     pub fn agent(mut self, enabled: bool) -> Self {
         if enabled {
-            if !self.methods.iter().any(|m| matches!(m, AuthChoice::Agent)) {
+            if !self
+                .methods
+                .iter()
+                .any(|method| matches!(method, AuthChoice::Agent))
+            {
                 self.methods.push(AuthChoice::Agent);
             }
         } else {
-            self.methods.retain(|m| !matches!(m, AuthChoice::Agent));
+            self.methods
+                .retain(|method| !matches!(method, AuthChoice::Agent));
         }
         self
     }
@@ -234,81 +799,163 @@ impl SshClientBuilder {
         self
     }
 
-    /// Connects and authenticates. No unknown host key is accepted.
+    /// Bounds the TCP connect attempt per resolved address.
     ///
-    /// # Errors
-    /// Returns validation, agent, trust, network, handshake or authentication errors.
-    pub fn build(self) -> Result<SshClient, ClientError> {
-        let host = self
-            .host
-            .as_deref()
-            .filter(|s| !s.is_empty())
+    /// `.0` applies to each [`TcpStream::connect_timeout`] call. It does **not**
+    /// bound name resolution: the standard library resolves the host name with a
+    /// synchronous OS call before any address is tried, and this builder does
+    /// not add a resolver timeout. A zero duration is rejected at build time.
+    #[must_use]
+    pub const fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the TCP read timeout through [`TcpStream::set_read_timeout`].
+    ///
+    /// A zero duration is rejected at build time.
+    #[must_use]
+    pub const fn read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the TCP write timeout through [`TcpStream::set_write_timeout`].
+    ///
+    /// A zero duration is rejected at build time.
+    #[must_use]
+    pub const fn write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets both the read and the write timeout.
+    ///
+    /// A zero duration is rejected at build time.
+    #[must_use]
+    pub const fn io_timeout(self, timeout: Duration) -> Self {
+        self.read_timeout(timeout).write_timeout(timeout)
+    }
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn resolve(self) -> Result<ConnectionPlan, ClientError> {
+        let Self {
+            host,
+            username,
+            port,
+            methods,
+            pin,
+            known_hosts,
+            known_hosts_path,
+            connect_timeout,
+            read_timeout,
+            write_timeout,
+            max_identity_file_bytes: _,
+            max_known_hosts_bytes,
+        } = self;
+        let host = host
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| invalid("host required"))?;
-        let username = self
-            .username
-            .as_deref()
-            .filter(|s| !s.is_empty())
+        let username = username
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| invalid("username required"))?;
-        let port = self.port.unwrap_or(22);
+        let port = port.unwrap_or(22);
         if port == 0 {
-            return Err(invalid("invalid port").into());
+            return Err(invalid("invalid port"));
         }
-        if self.methods.is_empty() {
-            return Err(invalid("authentication methods required").into());
+        if methods.is_empty() {
+            return Err(invalid("authentication methods required"));
         }
-        let mut resolved = Vec::new();
-        let has_explicit = self
-            .methods
+        for timeout in [connect_timeout, read_timeout, write_timeout]
+            .into_iter()
+            .flatten()
+        {
+            if timeout.is_zero() {
+                return Err(invalid("timeouts must be nonzero"));
+            }
+        }
+        let has_explicit = methods
             .iter()
-            .any(|m| matches!(m, AuthChoice::Method(_)));
-        for choice in &self.methods {
+            .any(|choice| matches!(choice, AuthChoice::Method(_)));
+        let mut resolved = Vec::new();
+        for choice in methods {
             match choice {
-                AuthChoice::Method(method) => resolved.push(Rc::clone(method)),
+                AuthChoice::Method(method) => resolved.push(method),
                 AuthChoice::Agent => match default_agent_methods() {
-                    Ok(methods) => resolved.extend(methods.into_iter().map(Rc::new)),
+                    Ok(agent_methods) => {
+                        resolved.extend(agent_methods.into_iter().map(Arc::new));
+                    }
                     Err(_) if has_explicit => {}
                     Err(error) => return Err(error),
                 },
             }
         }
-        let pin = self
-            .pin
-            .as_deref()
-            .map(Ed25519PublicKey::from_blob)
-            .transpose()?;
-        let known_hosts = if pin.is_some() {
-            None
+        let trust = if let Some(blob) = pin {
+            Trust::Pin(Ed25519PublicKey::from_blob(&blob)?)
         } else {
-            let text = if let Some(text) = self.known_hosts {
+            let text = if let Some(text) = known_hosts {
                 text
-            } else if let Some(path) = self.known_hosts_path {
-                std::fs::read_to_string(path).map_err(|_| {
-                    io::Error::other("known_hosts unavailable; builder pin required")
-                })?
+            } else if let Some(path) = known_hosts_path {
+                let bytes = read_bounded_file(
+                    &path,
+                    max_known_hosts_bytes,
+                    "known_hosts file exceeds the configured size limit",
+                )?;
+                String::from_utf8(bytes)
+                    .map_err(|_| invalid("known_hosts file is not valid UTF-8"))?
             } else {
-                return Err(invalid("known_hosts or builder pin required").into());
+                return Err(invalid("known_hosts or builder pin required"));
             };
-            Some(crate::KnownHosts::parse(&text)?)
+            Trust::KnownHosts {
+                hosts: KnownHosts::parse(&text)?,
+                host: host.clone(),
+                port,
+            }
         };
-        let stream = TcpStream::connect((host, port))?;
-        let config = ClientConfig::new();
-        let mut transport = if let Some(pin) = pin {
-            config.connect(stream, |key| if *key == pin { Ok(()) } else { Err(()) })?
-        } else {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs();
-            config.connect_with_known_hosts(stream, known_hosts.as_ref().ok_or_else(|| invalid("builder pin required"))?, host, port, now)
-                .map_err(|error| io::Error::other(format!("host verification failed or handshake failed ({error}); builder pin required if host is not trusted")))?
-        };
-        // Public-key authentication consumes one attempt for the query and one
-        // for the signed request, including for the last agent identity.
-        let mut authenticator = crate::auth::ClientAuthenticator::new(
-            &mut transport,
+        Ok(ConnectionPlan {
+            host,
+            port,
             username,
-            resolved.len().saturating_mul(2),
-        )?;
-        authenticator.authenticate_refs(resolved.iter().map(Rc::as_ref))?;
+            trust,
+            methods: resolved,
+            connect_timeout,
+            read_timeout,
+            write_timeout,
+        })
+    }
+
+    /// Connects and authenticates. No unknown host key is accepted.
+    ///
+    /// # Errors
+    /// Returns validation, agent, trust, network, handshake or authentication
+    /// errors. An oversized `known_hosts` file is rejected before a socket is
+    /// opened.
+    pub fn build(self) -> Result<SshClient, ClientError> {
+        let plan = self.resolve()?;
+        let mut transport = plan.trust.handshake(&ClientConfig::new(), plan.dial()?)?;
+        plan.authenticate(&mut transport)?;
+        Ok(SshClient {
+            sessions: ClientSessions::new(transport),
+        })
+    }
+
+    /// Performs the handshake and authentication over a caller-supplied stream.
+    ///
+    /// This is the entry point for a pre-dialed TCP socket, a Unix socket, a
+    /// `ProxyCommand` stream, or an in-memory duplex. The caller keeps
+    /// responsibility for creating and timing out that stream; the builder
+    /// only applies the host-key policy and the authentication methods.
+    ///
+    /// # Errors
+    /// Returns the same validation, agent, trust, handshake and authentication
+    /// errors as [`Self::build`], without any network dial.
+    pub fn connect_stream<S: Read + Write>(
+        self,
+        stream: S,
+    ) -> Result<SshClient<ClientTransport<S>>, ClientError> {
+        let plan = self.resolve()?;
+        let mut transport = plan.trust.handshake(&ClientConfig::new(), stream)?;
+        plan.authenticate(&mut transport)?;
         Ok(SshClient {
             sessions: ClientSessions::new(transport),
         })
@@ -318,17 +965,17 @@ impl SshClientBuilder {
 #[cfg(unix)]
 fn default_agent_methods() -> Result<Vec<ClientAuthMethod>, ClientError> {
     let path = std::env::var_os("SSH_AUTH_SOCK")
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| io::Error::other("SSH agent unavailable: SSH_AUTH_SOCK is not set"))?;
     let client = crate::agent::connect_unix(path)
-        .map_err(|e| io::Error::other(format!("SSH agent unavailable: {e}")))?;
+        .map_err(|error| io::Error::other(format!("SSH agent unavailable: {error}")))?;
     agent_methods(client, std::os::unix::net::UnixStream::try_clone)
 }
 
 #[cfg(windows)]
 fn default_agent_methods() -> Result<Vec<ClientAuthMethod>, ClientError> {
     let client = crate::agent::connect_pipe(r"\\.\pipe\openssh-ssh-agent")
-        .map_err(|e| io::Error::other(format!("SSH agent unavailable: {e}")))?;
+        .map_err(|error| io::Error::other(format!("SSH agent unavailable: {error}")))?;
     agent_methods(client, std::fs::File::try_clone)
 }
 
@@ -344,7 +991,7 @@ fn agent_methods<T: Read + Write + Send + 'static>(
 ) -> Result<Vec<ClientAuthMethod>, ClientError> {
     let identities = client
         .identities()
-        .map_err(|e| io::Error::other(format!("SSH agent unavailable: {e}")))?;
+        .map_err(|error| io::Error::other(format!("SSH agent unavailable: {error}")))?;
     let stream = client.into_inner();
     let mut methods = Vec::new();
     for identity in identities {
@@ -372,7 +1019,7 @@ impl SshClient<crate::ClientTransport<TcpStream>> {
             None => default_username()?,
         };
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .ok_or_else(|| io::Error::other("known_hosts unavailable; builder pin required"))?;
+            .ok_or_else(|| invalid("known_hosts unavailable; builder pin required"))?;
         Self::builder()
             .username(username)
             .host(host)
@@ -406,11 +1053,7 @@ impl SshClient<crate::ClientTransport<TcpStream>> {
         pinned_ed25519_blob: &[u8],
     ) -> Result<Self, ClientError> {
         if methods.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "authentication methods required",
-            )
-            .into());
+            return Err(invalid("authentication methods required"));
         }
         let pin = Ed25519PublicKey::from_blob(pinned_ed25519_blob)?;
         let stream = TcpStream::connect((host, port.unwrap_or(22)))?;
@@ -435,47 +1078,96 @@ impl SshClient<crate::ClientTransport<TcpStream>> {
 impl<T: ChannelTransport> SshClient<T> {
     /// Opens a session channel borrowing this connection.
     ///
+    /// The returned [`SshSession`] owns the channel until it is finished or
+    /// dropped, so a failed request cannot leak the open channel.
+    ///
     /// # Errors
-    /// Returns session or transport errors.
-    pub fn session(&mut self) -> Result<SshSession<'_, T>, SessionError> {
-        let session = open_session(&mut self.sessions)?;
+    /// Returns a validation, channel or transport error, including
+    /// [`ClientError::RequestRejected`] when the peer refuses the open.
+    pub fn session(&mut self) -> Result<SshSession<'_, T>, ClientError> {
         Ok(SshSession {
-            sessions: &mut self.sessions,
-            session,
-            closed: false,
+            guard: open_guard(&mut self.sessions)?,
         })
     }
 
-    /// Executes command bytes, discarding stderr, and returns buffered stdout and status.
+    /// Executes command bytes and returns bounded, separate `stdout` and `stderr`.
+    ///
+    /// Uses [`ExecOptions::default`].
     ///
     /// # Errors
-    /// Returns session, request or transport errors.
-    pub fn exec(&mut self, command: &[u8]) -> Result<(Vec<u8>, u32), SessionError> {
-        self.session()?.exec(command)
+    /// Returns session, request, transport or [`ClientError::OutputLimitExceeded`] errors.
+    pub fn exec(&mut self, command: &[u8]) -> Result<ExecOutput, ClientError> {
+        self.exec_with_options(command, ExecOptions::default())
+    }
+
+    /// Executes command bytes under an explicit output bound.
+    ///
+    /// # Errors
+    /// Returns session, request, transport or [`ClientError::OutputLimitExceeded`] errors.
+    pub fn exec_with_options(
+        &mut self,
+        command: &[u8],
+        options: ExecOptions,
+    ) -> Result<ExecOutput, ClientError> {
+        self.session()?.exec_with_options(command, options)
+    }
+
+    /// Executes command bytes, streaming output into caller-owned sinks.
+    ///
+    /// No output is retained in memory beyond one incoming channel packet, so
+    /// this path is suitable for unbounded command output. `stdout` receives
+    /// ordinary channel data and `stderr` receives RFC 4254 extended data of
+    /// type 1; the termination is the first `exit-status` or `exit-signal` the
+    /// peer sent, if any.
+    ///
+    /// # Errors
+    /// Returns session, request, sink I/O or transport errors.
+    pub fn exec_streaming<O: Write, E: Write>(
+        &mut self,
+        command: &[u8],
+        stdout: &mut O,
+        stderr: &mut E,
+    ) -> Result<Option<SessionTermination>, ClientError> {
+        self.session()?.exec_streaming(command, stdout, stderr)
     }
 
     /// Executes the exact script bytes without selecting an interpreter.
     ///
+    /// This shares the [`Self::exec`] collection engine; it is not a separate
+    /// shell invocation.
+    ///
     /// # Errors
     /// Returns the same errors as [`Self::exec`].
-    pub fn script(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, u32), SessionError> {
+    pub fn script(&mut self, bytes: &[u8]) -> Result<ExecOutput, ClientError> {
         self.exec(bytes)
+    }
+
+    /// Executes script bytes under an explicit output bound.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::exec_with_options`].
+    pub fn script_with_options(
+        &mut self,
+        bytes: &[u8],
+        options: ExecOptions,
+    ) -> Result<ExecOutput, ClientError> {
+        self.exec_with_options(bytes, options)
     }
 
     /// Opens a session, requests a shell, and returns its byte stream.
     ///
     /// The stream is an SSH shell channel, not a terminal: no PTY is requested,
     /// so `read` receives whatever the server writes and `write` sends channel
-    /// data. Dropping the stream closes the session.
+    /// data. Dropping the stream closes the session; call
+    /// [`SessionStream::finish`] to see a close error.
     ///
     /// # Errors
     /// Returns session, request or transport errors, including
-    /// [`SessionError::RequestRejected`] when the server declines the shell.
-    pub fn shell(&mut self) -> Result<SessionStream<'_, T>, SessionError> {
-        let session = open_session(&mut self.sessions)?;
-        self.sessions.request_shell(session, true)?;
-        accepted(&mut self.sessions, session)?;
-        Ok(SessionStream::new(&mut self.sessions, session))
+    /// [`ClientError::RequestRejected`] when the server declines the shell.
+    pub fn shell(&mut self) -> Result<SessionStream<'_, T>, ClientError> {
+        let mut session = self.session()?;
+        session.request_shell()?;
+        Ok(session.into_stream())
     }
 
     /// Uploads one in-memory file and reports payload bytes after success.
@@ -489,11 +1181,10 @@ impl<T: ChannelTransport> SshClient<T> {
         bytes: &[u8],
         progress: impl Fn(u64),
     ) -> Result<(), ClientError> {
-        let session = open_session(&mut self.sessions)?;
-        self.sessions.request_scp_upload(session, &path, true)?;
-        accepted(&mut self.sessions, session)?;
-        let mut stream = SessionStream::new(&mut self.sessions, session);
-        copy_up(&mut stream, path, bytes, progress)?;
+        let mut session = self.session()?;
+        session.request_scp_upload(path.as_ref())?;
+        let mut stream = session.into_stream();
+        scp_upload(&mut stream, path.as_ref(), bytes, &progress)?;
         stream.finish()?;
         Ok(())
     }
@@ -507,11 +1198,10 @@ impl<T: ChannelTransport> SshClient<T> {
         path: impl AsRef<[u8]>,
         progress: impl Fn(u64),
     ) -> Result<Vec<u8>, ClientError> {
-        let session = open_session(&mut self.sessions)?;
-        self.sessions.request_scp_download(session, path, true)?;
-        accepted(&mut self.sessions, session)?;
-        let mut stream = SessionStream::new(&mut self.sessions, session);
-        let data = copy_down(&mut stream, progress)?.data;
+        let mut session = self.session()?;
+        session.request_scp_download(path.as_ref())?;
+        let mut stream = session.into_stream();
+        let data = scp_download(&mut stream, &progress)?;
         stream.finish()?;
         Ok(data)
     }
@@ -521,170 +1211,249 @@ impl<T: ChannelTransport> SshClient<T> {
     /// # Errors
     /// Returns channel, subsystem or SFTP negotiation errors.
     pub fn sftp(&mut self) -> Result<crate::sftp::SftpClient<SessionStream<'_, T>>, ClientError> {
-        let session = sftp_session(&mut self.sessions)?;
-        accepted(&mut self.sessions, session)?;
-        Ok(crate::sftp::SftpClient::connect(SessionStream::new(
-            &mut self.sessions,
-            session,
-        ))?)
+        let mut session = self.session()?;
+        session.request_sftp()?;
+        Ok(crate::sftp::SftpClient::connect(session.into_stream())?)
     }
 }
 
 /// A single session channel borrowing an authenticated client.
-/// Dropping an unused session closes it and may block on the peer.
+///
+/// Dropping an unfinished session closes it, best-effort, and may block on the
+/// peer. Call [`Self::finish`] to surface a close error instead of discarding
+/// it.
 pub struct SshSession<'a, T: ChannelTransport = crate::ClientTransport<TcpStream>> {
-    sessions: &'a mut ClientSessions<T>,
-    session: ChannelId,
-    closed: bool,
+    guard: Guard<'a, T>,
 }
 
-impl<T: ChannelTransport> std::fmt::Debug for SshSession<'_, T> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T: ChannelTransport> fmt::Debug for SshSession<'_, T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("SshSession").finish_non_exhaustive()
     }
 }
 
-impl<T: ChannelTransport> SshSession<'_, T> {
-    /// Executes one command and closes the session, returning stdout and status.
+impl<'a, T: ChannelTransport> SshSession<'a, T> {
+    /// Executes one command and closes the session.
     ///
     /// # Errors
-    /// Returns session, request or transport errors.
-    pub fn exec(mut self, command: &[u8]) -> Result<(Vec<u8>, u32), SessionError> {
-        let session = self.session;
-        self.sessions.request_exec(session, command, true)?;
-        let mut output = Vec::new();
-        let status = loop {
-            match self.sessions.dispatch_one()? {
-                SessionEvent::Data { session: id, data } if id == session => {
-                    return_credit(self.sessions, session, data.len())?;
-                    output.extend(data);
-                }
-                SessionEvent::ExtendedData {
-                    session: id, data, ..
-                } if id == session => {
-                    return_credit(self.sessions, session, data.len())?;
-                }
-                SessionEvent::ExitStatus {
-                    session: id,
-                    status,
-                } if id == session => break status,
-                SessionEvent::RequestSucceeded { session: id }
-                | SessionEvent::WindowAdjusted { session: id, .. }
-                | SessionEvent::Eof { session: id }
-                    if id == session => {}
-                SessionEvent::RequestFailed { session: id } if id == session => {
-                    return Err(SessionError::RequestRejected);
-                }
-                _ => return Err(SessionError::UnexpectedMessage),
+    /// Returns the same errors as [`SshClient::exec`].
+    pub fn exec(self, command: &[u8]) -> Result<ExecOutput, ClientError> {
+        self.exec_with_options(command, ExecOptions::default())
+    }
+
+    /// Executes one command under an explicit output bound.
+    ///
+    /// # Errors
+    /// Returns session, request, transport or [`ClientError::OutputLimitExceeded`] errors.
+    pub fn exec_with_options(
+        mut self,
+        command: &[u8],
+        options: ExecOptions,
+    ) -> Result<ExecOutput, ClientError> {
+        let mut sink = BufferedSink::new(options.max_output_bytes());
+        let outcome = self.collect_exec(command, &mut sink);
+        let closed = self.guard.finish();
+        let termination = outcome?;
+        closed?;
+        Ok(ExecOutput {
+            stdout: sink.stdout,
+            stderr: sink.stderr,
+            termination,
+        })
+    }
+
+    /// Executes one command, streaming output into caller-owned sinks.
+    ///
+    /// # Errors
+    /// Returns session, request, sink I/O or transport errors.
+    pub fn exec_streaming<O: Write, E: Write>(
+        mut self,
+        command: &[u8],
+        stdout: &mut O,
+        stderr: &mut E,
+    ) -> Result<Option<SessionTermination>, ClientError> {
+        let mut sink = StreamingSink { stdout, stderr };
+        let outcome = self.collect_exec(command, &mut sink);
+        let closed = self.guard.finish();
+        let termination = outcome?;
+        closed?;
+        Ok(termination)
+    }
+
+    /// Executes the exact script bytes without selecting an interpreter.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::exec`].
+    pub fn script(self, bytes: &[u8]) -> Result<ExecOutput, ClientError> {
+        self.exec(bytes)
+    }
+
+    /// Executes script bytes under an explicit output bound.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::exec_with_options`].
+    pub fn script_with_options(
+        self,
+        bytes: &[u8],
+        options: ExecOptions,
+    ) -> Result<ExecOutput, ClientError> {
+        self.exec_with_options(bytes, options)
+    }
+
+    /// Sends local `EOF` and `CLOSE` and waits for the peer's `CLOSE`.
+    ///
+    /// The call is idempotent per half-close: an `EOF` or `CLOSE` already sent
+    /// is not sent again, and a `CLOSE` already received is not awaited. It
+    /// returns a transport or protocol error instead of discarding it, which is
+    /// what separates it from the best-effort [`Drop`] fallback.
+    ///
+    /// # Errors
+    /// Returns a channel, session or transport error from the close handshake.
+    pub fn finish(mut self) -> Result<(), ClientError> {
+        self.guard.finish()
+    }
+
+    fn into_stream(self) -> SessionStream<'a, T> {
+        SessionStream {
+            guard: self.guard,
+            incoming: VecDeque::new(),
+        }
+    }
+
+    fn request_shell(&mut self) -> Result<(), ClientError> {
+        let session = self.guard.state.session;
+        self.guard.sessions.request_shell(session, true)?;
+        await_request_reply(self.guard.sessions, &mut self.guard.state)
+    }
+
+    fn request_sftp(&mut self) -> Result<(), ClientError> {
+        let session = self.guard.state.session;
+        self.guard.sessions.request_sftp(session, true)?;
+        await_request_reply(self.guard.sessions, &mut self.guard.state)
+    }
+
+    fn request_scp_upload(&mut self, path: &[u8]) -> Result<(), ClientError> {
+        let session = self.guard.state.session;
+        self.guard
+            .sessions
+            .request_scp_upload(session, path, true)?;
+        await_request_reply(self.guard.sessions, &mut self.guard.state)
+    }
+
+    fn request_scp_download(&mut self, path: &[u8]) -> Result<(), ClientError> {
+        let session = self.guard.state.session;
+        self.guard
+            .sessions
+            .request_scp_download(session, path, true)?;
+        await_request_reply(self.guard.sessions, &mut self.guard.state)
+    }
+
+    fn collect_exec(
+        &mut self,
+        command: &[u8],
+        sink: &mut dyn ExecSink,
+    ) -> Result<Option<SessionTermination>, ClientError> {
+        let session = self.guard.state.session;
+        self.guard.sessions.request_exec(session, command, true)?;
+        await_request_reply(self.guard.sessions, &mut self.guard.state)?;
+        let mut termination = self.guard.state.early_termination.take();
+        while let Some(chunk) = self.guard.state.early.pop_front() {
+            deliver_chunk(sink, &chunk)?;
+            grant_credit(self.guard.sessions, &mut self.guard.state, chunk.data.len())?;
+        }
+        loop {
+            if self.guard.state.remote_closed
+                || (self.guard.state.remote_eof && termination.is_some())
+            {
+                break;
             }
-        };
-        self.closed = true;
-        close_session(self.sessions, session)?;
-        Ok((output, status))
-    }
-}
-
-impl<T: ChannelTransport> Drop for SshSession<'_, T> {
-    fn drop(&mut self) {
-        if !self.closed {
-            let _ = close_session(self.sessions, self.session);
+            match next_event(self.guard.sessions, &mut self.guard.state)? {
+                RoutedEvent::Data {
+                    data_type_code,
+                    data,
+                } => {
+                    if data_type_code == STDERR_EXTENDED_DATA_CODE {
+                        sink.write_stderr(&data)?;
+                    } else {
+                        sink.write_stdout(&data)?;
+                    }
+                    grant_credit(self.guard.sessions, &mut self.guard.state, data.len())?;
+                }
+                RoutedEvent::Termination(reported) => {
+                    if termination.is_none() {
+                        termination = Some(reported);
+                    }
+                }
+                RoutedEvent::RequestFailed => return Err(ClientError::RequestRejected),
+                RoutedEvent::RequestSucceeded
+                | RoutedEvent::Eof
+                | RoutedEvent::Close
+                | RoutedEvent::Other => {}
+            }
         }
-    }
-}
-
-fn accepted<T: ChannelTransport>(
-    sessions: &mut ClientSessions<T>,
-    session: ChannelId,
-) -> Result<(), SessionError> {
-    match sessions.dispatch_one()? {
-        SessionEvent::RequestSucceeded { session: received } if session == received => Ok(()),
-        SessionEvent::RequestFailed { session: received } if session == received => {
-            Err(SessionError::RequestRejected)
-        }
-        _ => Err(SessionError::UnexpectedMessage),
+        Ok(termination)
     }
 }
 
 /// A session-channel byte stream borrowed from a convenience client.
+///
+/// Dropping an unfinished stream closes it, best-effort, and may block on the
+/// peer. Call [`Self::finish`] to observe the close result.
 pub struct SessionStream<'a, T: ChannelTransport> {
-    sessions: &'a mut ClientSessions<T>,
-    session: ChannelId,
+    guard: Guard<'a, T>,
     incoming: VecDeque<u8>,
-    eof: bool,
-    finished: bool,
 }
 
-impl<T: ChannelTransport> std::fmt::Debug for SessionStream<'_, T> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T: ChannelTransport> fmt::Debug for SessionStream<'_, T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SessionStream")
             .finish_non_exhaustive()
     }
 }
 
-impl<'a, T: ChannelTransport> SessionStream<'a, T> {
-    fn new(sessions: &'a mut ClientSessions<T>, session: ChannelId) -> Self {
-        Self {
-            sessions,
-            session,
-            incoming: VecDeque::new(),
-            eof: false,
-            finished: false,
-        }
-    }
-
-    fn finish(&mut self) -> Result<(), SessionError> {
-        self.finished = true;
-        close_session(self.sessions, self.session)
+impl<T: ChannelTransport> SessionStream<'_, T> {
+    /// Sends local `EOF` and `CLOSE` and waits for the peer's `CLOSE`.
+    ///
+    /// Undelivered read data is discarded; callers that care about trailing
+    /// bytes read them before finishing. A `CLOSE` already received is not
+    /// awaited, so a peer that closes first cannot make this block.
+    ///
+    /// # Errors
+    /// Returns a channel, session or transport error from the close handshake.
+    pub fn finish(mut self) -> Result<(), ClientError> {
+        self.guard.finish()
     }
 
     fn dispatch(&mut self) -> io::Result<()> {
-        match self.sessions.dispatch_one().map_err(io::Error::other)? {
-            SessionEvent::Data { session, data } if session == self.session => {
-                self.incoming.extend(data);
+        let event = self
+            .guard
+            .sessions
+            .dispatch_one()
+            .map_err(io::Error::other)?;
+        let routed = self
+            .guard
+            .state
+            .apply(event)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other(SessionError::UnexpectedMessage))?;
+        match routed {
+            RoutedEvent::Data {
+                data_type_code,
+                data,
+            } if data_type_code == STDERR_EXTENDED_DATA_CODE => {
+                grant_credit(self.guard.sessions, &mut self.guard.state, data.len())
+                    .map_err(io::Error::other)?;
             }
-            SessionEvent::ExtendedData { session, data, .. } if session == self.session => {
-                return_credit(self.sessions, session, data.len()).map_err(io::Error::other)?;
-            }
-            SessionEvent::WindowAdjusted { session, .. } if session == self.session => {}
-            SessionEvent::Eof { session } | SessionEvent::Close { session }
-                if session == self.session =>
-            {
-                self.eof = true;
-            }
-            SessionEvent::ExitStatus { session, .. } if session == self.session => {}
-            _ => return Err(io::Error::other(SessionError::UnexpectedMessage)),
+            RoutedEvent::Data { data, .. } => self.incoming.extend(data),
+            RoutedEvent::Termination(_)
+            | RoutedEvent::RequestSucceeded
+            | RoutedEvent::RequestFailed
+            | RoutedEvent::Eof
+            | RoutedEvent::Close
+            | RoutedEvent::Other => {}
         }
         Ok(())
-    }
-}
-
-impl<T: ChannelTransport> Drop for SessionStream<'_, T> {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.finish();
-        }
-    }
-}
-
-fn close_session<T: ChannelTransport>(
-    sessions: &mut ClientSessions<T>,
-    session: ChannelId,
-) -> Result<(), SessionError> {
-    sessions.send_close(session)?;
-    loop {
-        match sessions.dispatch_one()? {
-            SessionEvent::Close { session: id } if id == session => return Ok(()),
-            SessionEvent::Data { session: id, data }
-            | SessionEvent::ExtendedData {
-                session: id, data, ..
-            } if id == session => return_credit(sessions, session, data.len())?,
-            SessionEvent::ExitStatus { session: id, .. }
-            | SessionEvent::Eof { session: id }
-            | SessionEvent::WindowAdjusted { session: id, .. }
-                if id == session => {}
-            _ => return Err(SessionError::UnexpectedMessage),
-        }
     }
 }
 
@@ -693,14 +1462,26 @@ impl<T: ChannelTransport> Read for SessionStream<'_, T> {
         if target.is_empty() {
             return Ok(0);
         }
-        while self.incoming.is_empty() {
-            if self.eof {
+        loop {
+            while let Some(chunk) = self.guard.state.early.pop_front() {
+                if chunk.data_type_code == STDERR_EXTENDED_DATA_CODE {
+                    grant_credit(self.guard.sessions, &mut self.guard.state, chunk.data.len())
+                        .map_err(io::Error::other)?;
+                } else {
+                    self.incoming.extend(chunk.data);
+                }
+            }
+            if !self.incoming.is_empty() {
+                break;
+            }
+            if self.guard.state.remote_eof {
                 return Ok(0);
             }
             self.dispatch()?;
         }
         let count = target.len().min(self.incoming.len());
-        return_credit(self.sessions, self.session, count).map_err(io::Error::other)?;
+        grant_credit(self.guard.sessions, &mut self.guard.state, count)
+            .map_err(io::Error::other)?;
         for byte in &mut target[..count] {
             *byte = self
                 .incoming
@@ -717,247 +1498,516 @@ impl<T: ChannelTransport> Write for SessionStream<'_, T> {
             return Ok(0);
         }
         loop {
+            if self.guard.state.local_closed || self.guard.state.remote_closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "session closed"));
+            }
             let state = self
+                .guard
                 .sessions
                 .connection()
-                .channel(self.session)
+                .channel(self.guard.state.session)
                 .ok_or_else(|| io::Error::other(SessionError::UnexpectedMessage))?;
             let count = bytes
                 .len()
                 .min(state.remote_window() as usize)
                 .min(state.remote_maximum_packet_size() as usize)
-                .min(crate::channel::MAX_CHANNEL_DATA_SIZE);
+                .min(MAX_CHANNEL_DATA_SIZE);
             if count > 0 {
                 return self
+                    .guard
                     .sessions
-                    .send_data(self.session, &bytes[..count])
+                    .send_data(self.guard.state.session, &bytes[..count])
                     .map_err(io::Error::other);
             }
-            if self.eof || state.remote_maximum_packet_size() == 0 {
+            if self.guard.state.remote_eof || state.remote_maximum_packet_size() == 0 {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "session closed"));
             }
             self.dispatch()?;
         }
     }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
-/// Opens a session and executes the exact command bytes, returning stdout and exit status.
+/// The per-channel half-close state shared by [`SshSession`] and
+/// [`SessionStream`].
 ///
-/// Use a dedicated, authenticated session endpoint: this pumps its single reader,
-/// discards stderr (returning its window credit), and has no output-size limit.
-/// Stops at exit-status; the caller still owns the endpoint and drains EOF/CLOSE.
-/// Configure transport deadlines externally. Repeating this executes again.
-///
-/// # Errors
-/// Returns session/transport errors, request rejection, or `UnexpectedMessage`
-/// if the peer closes or reports an exit signal without an exit status.
-pub fn run_command<T: ChannelTransport>(
-    sessions: &mut ClientSessions<T>,
-    command: &[u8],
-) -> Result<(Vec<u8>, u32), SessionError> {
-    let session = open_session(sessions)?;
-    sessions.request_exec(session, command, true)?;
-    let mut stdout = Vec::new();
-    loop {
-        match sessions.dispatch_one()? {
-            SessionEvent::Data {
-                session: received,
+/// `EOF` and `CLOSE` are tracked in both directions independently: RFC 4254
+/// §5.3 lets a peer send `CLOSE` without ever sending `EOF`, and a single
+/// collapsed "closed" boolean would then wait for a second `CLOSE`.
+#[allow(clippy::struct_excessive_bools)]
+struct SessionState {
+    session: ChannelId,
+    remote_eof: bool,
+    remote_closed: bool,
+    local_eof: bool,
+    local_closed: bool,
+    early: VecDeque<EarlyChunk>,
+    early_termination: Option<SessionTermination>,
+}
+
+impl SessionState {
+    fn new(session: ChannelId) -> Self {
+        Self {
+            session,
+            remote_eof: false,
+            remote_closed: false,
+            local_eof: false,
+            local_closed: false,
+            early: VecDeque::new(),
+            early_termination: None,
+        }
+    }
+
+    /// Applies one routed event, returning `None` when it belongs to another
+    /// channel.
+    fn apply(&mut self, event: SessionEvent) -> Result<Option<RoutedEvent>, ClientError> {
+        let routed = match event {
+            SessionEvent::Data { session, data } if session == self.session => RoutedEvent::Data {
+                data_type_code: 0,
                 data,
-            } if received == session => {
-                return_credit(sessions, session, data.len())?;
-                stdout.extend_from_slice(&data);
-            }
+            },
             SessionEvent::ExtendedData {
-                session: received,
+                session,
+                data_type_code,
                 data,
-                ..
-            } if received == session => {
-                return_credit(sessions, session, data.len())?;
+            } if session == self.session => RoutedEvent::Data {
+                data_type_code,
+                data,
+            },
+            SessionEvent::Eof { session } if session == self.session => {
+                self.remote_eof = true;
+                RoutedEvent::Eof
             }
-            SessionEvent::ExitStatus {
-                session: received,
-                status,
-            } if received == session => {
-                return Ok((stdout, status));
+            SessionEvent::Close { session } if session == self.session => {
+                self.remote_closed = true;
+                self.remote_eof = true;
+                RoutedEvent::Close
             }
-            SessionEvent::RequestFailed { session: received } if received == session => {
-                return Err(SessionError::RequestRejected);
+            SessionEvent::RequestSucceeded { session } if session == self.session => {
+                RoutedEvent::RequestSucceeded
             }
-            SessionEvent::Close { .. } | SessionEvent::ExitSignal { .. } => {
-                return Err(SessionError::UnexpectedMessage);
+            SessionEvent::RequestFailed { session } if session == self.session => {
+                RoutedEvent::RequestFailed
             }
-            SessionEvent::RequestSucceeded { session: received }
-            | SessionEvent::WindowAdjusted {
-                session: received, ..
+            SessionEvent::WindowAdjusted { session, .. } if session == self.session => {
+                RoutedEvent::Other
             }
-            | SessionEvent::Eof { session: received }
-                if received == session => {}
-            _ => return Err(SessionError::UnexpectedMessage),
+            SessionEvent::ExitStatus { session, status } if session == self.session => {
+                RoutedEvent::Termination(SessionTermination::ExitStatus(status))
+            }
+            SessionEvent::ExitSignal {
+                session,
+                signal_name,
+                core_dumped,
+                error_message,
+                language,
+            } if session == self.session => {
+                let signal = ExitSignal::new(&signal_name, core_dumped, &error_message, &language)
+                    .map_err(ClientError::from)?;
+                RoutedEvent::Termination(SessionTermination::ExitSignal(signal))
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(routed))
+    }
+}
+
+#[derive(Debug)]
+struct EarlyChunk {
+    data_type_code: u32,
+    data: Vec<u8>,
+}
+
+enum RoutedEvent {
+    Data { data_type_code: u32, data: Vec<u8> },
+    Eof,
+    Close,
+    RequestSucceeded,
+    RequestFailed,
+    Termination(SessionTermination),
+    Other,
+}
+
+/// Owns the channel and closes it on drop unless [`Guard::finish`] already ran.
+struct Guard<'a, T: ChannelTransport> {
+    sessions: &'a mut ClientSessions<T>,
+    state: SessionState,
+    finished: bool,
+}
+
+impl<T: ChannelTransport> Drop for Guard<'_, T> {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+impl<T: ChannelTransport> Guard<'_, T> {
+    fn finish(&mut self) -> Result<(), ClientError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        finish_session(self.sessions, &mut self.state)
+    }
+}
+
+/// Reads one event for this session, buffering nothing.
+fn next_event<T: ChannelTransport>(
+    sessions: &mut ClientSessions<T>,
+    state: &mut SessionState,
+) -> Result<RoutedEvent, ClientError> {
+    let event = sessions.dispatch_one()?;
+    state
+        .apply(event)?
+        .ok_or_else(|| SessionError::UnexpectedMessage.into())
+}
+
+/// Waits for the request reply, ignoring or buffering legitimate intervening
+/// traffic such as `WINDOW_ADJUST` and early output bytes.
+fn await_request_reply<T: ChannelTransport>(
+    sessions: &mut ClientSessions<T>,
+    state: &mut SessionState,
+) -> Result<(), ClientError> {
+    loop {
+        match next_event(sessions, state)? {
+            RoutedEvent::RequestSucceeded => return Ok(()),
+            RoutedEvent::RequestFailed | RoutedEvent::Close => {
+                return Err(ClientError::RequestRejected);
+            }
+            RoutedEvent::Data {
+                data_type_code,
+                data,
+            } => state.early.push_back(EarlyChunk {
+                data_type_code,
+                data,
+            }),
+            RoutedEvent::Termination(reported) => {
+                if state.early_termination.is_none() {
+                    state.early_termination = Some(reported);
+                }
+            }
+            RoutedEvent::Eof | RoutedEvent::Other => {}
         }
     }
 }
 
-fn return_credit<T: ChannelTransport>(
+fn channel_present<T: ChannelTransport>(sessions: &ClientSessions<T>, session: ChannelId) -> bool {
+    sessions.connection().channel(session).is_some()
+}
+
+/// Completes the `EOF`/`CLOSE` handshake for one channel.
+///
+/// `WINDOW_ADJUST` is only sent while the channel is still open: once the local
+/// `CLOSE` has gone out, granting credit is invalid and the bytes are simply
+/// discarded. A remote `CLOSE` already received is not awaited.
+fn finish_session<T: ChannelTransport>(
     sessions: &mut ClientSessions<T>,
-    session: ChannelId,
-    bytes: usize,
-) -> Result<(), SessionError> {
-    if bytes != 0 {
-        let credit = u32::try_from(bytes).map_err(|_| SessionError::InvalidRequest)?;
-        sessions.increase_local_window(session, credit)?;
+    state: &mut SessionState,
+) -> Result<(), ClientError> {
+    if !state.remote_closed
+        && !state.local_eof
+        && let Some(channel) = sessions.connection().channel(state.session)
+        && !channel.failed()
+        && !channel.local_close_sent()
+        && !channel.remote_close_received()
+    {
+        sessions.send_eof(state.session)?;
+        state.local_eof = true;
+    }
+    if !state.local_closed {
+        match sessions.send_close(state.session) {
+            Ok(())
+            | Err(SessionError::Channel(
+                ChannelError::UnknownChannel | ChannelError::ClosedChannel(_),
+            )) => state.local_closed = true,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    while !state.remote_closed {
+        if !channel_present(sessions, state.session) {
+            state.remote_closed = true;
+            break;
+        }
+        match next_event(sessions, state)? {
+            RoutedEvent::Data { .. }
+            | RoutedEvent::Eof
+            | RoutedEvent::Close
+            | RoutedEvent::Termination(_)
+            | RoutedEvent::RequestSucceeded
+            | RoutedEvent::RequestFailed
+            | RoutedEvent::Other => {}
+        }
     }
     Ok(())
 }
 
-fn open_session<T: ChannelTransport>(
+fn grant_credit<T: ChannelTransport>(
     sessions: &mut ClientSessions<T>,
-) -> Result<ChannelId, SessionError> {
+    state: &mut SessionState,
+    bytes: usize,
+) -> Result<(), ClientError> {
+    if bytes == 0 || state.local_closed || state.remote_closed {
+        return Ok(());
+    }
+    let credit = u32::try_from(bytes).map_err(|_| SessionError::InvalidRequest)?;
+    sessions.increase_local_window(state.session, credit)?;
+    Ok(())
+}
+
+fn open_guard<T: ChannelTransport>(
+    sessions: &mut ClientSessions<T>,
+) -> Result<Guard<'_, T>, ClientError> {
     let session = sessions.open_session()?;
     match sessions.dispatch_one()? {
-        SessionEvent::Opened { session: opened } if opened == session => Ok(session),
-        SessionEvent::OpenRejected { .. } => Err(SessionError::RequestRejected),
-        _ => Err(SessionError::UnexpectedMessage),
+        SessionEvent::Opened { session: opened } if opened == session => {}
+        SessionEvent::OpenRejected {
+            session: rejected, ..
+        } if rejected.is_none() || rejected == Some(session) => {
+            return Err(ClientError::RequestRejected);
+        }
+        _ => return Err(SessionError::UnexpectedMessage.into()),
+    }
+    Ok(Guard {
+        sessions,
+        state: SessionState::new(session),
+        finished: false,
+    })
+}
+
+/// A sink for command output chunks.
+trait ExecSink {
+    fn write_stdout(&mut self, data: &[u8]) -> Result<(), ClientError>;
+    fn write_stderr(&mut self, data: &[u8]) -> Result<(), ClientError>;
+}
+
+fn deliver_chunk(sink: &mut dyn ExecSink, chunk: &EarlyChunk) -> Result<(), ClientError> {
+    if chunk.data_type_code == STDERR_EXTENDED_DATA_CODE {
+        sink.write_stderr(&chunk.data)
+    } else {
+        sink.write_stdout(&chunk.data)
     }
 }
 
-/// Executes script bytes as the exec command, without selecting an interpreter.
-/// Has the same ownership, buffering and repeat semantics as [`run_command`].
-///
-/// # Errors
-/// Returns the same errors as [`run_command`].
-pub fn run_script<T: ChannelTransport>(
-    sessions: &mut ClientSessions<T>,
-    script: &[u8],
-) -> Result<(Vec<u8>, u32), SessionError> {
-    run_command(sessions, script)
+struct BufferedSink {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    limit: usize,
 }
 
-/// Uploads one in-memory file on an already established SCP byte stream.
-/// Calls `progress` once with the full payload length after successful transfer:
-/// the underlying [`scp::upload`] writes the body as one buffer. No wire/header
-/// bytes are counted. The caller opens/execs SCP and closes its channel.
-/// A failed transfer can leave a partial remote file; retrying can overwrite it.
-///
-/// # Errors
-/// Returns the same errors as [`scp::upload`].
-pub fn copy_up<S: Read + Write>(
+impl BufferedSink {
+    const fn new(limit: usize) -> Self {
+        Self {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            limit,
+        }
+    }
+
+    fn admit(&self, added: usize) -> Result<(), ClientError> {
+        let total = self
+            .stdout
+            .len()
+            .saturating_add(self.stderr.len())
+            .saturating_add(added);
+        if total > self.limit {
+            Err(ClientError::OutputLimitExceeded { limit: self.limit })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ExecSink for BufferedSink {
+    fn write_stdout(&mut self, data: &[u8]) -> Result<(), ClientError> {
+        self.admit(data.len())?;
+        self.stdout.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn write_stderr(&mut self, data: &[u8]) -> Result<(), ClientError> {
+        self.admit(data.len())?;
+        self.stderr.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+struct StreamingSink<'sink, O: Write, E: Write> {
+    stdout: &'sink mut O,
+    stderr: &'sink mut E,
+}
+
+impl<O: Write, E: Write> ExecSink for StreamingSink<'_, O, E> {
+    fn write_stdout(&mut self, data: &[u8]) -> Result<(), ClientError> {
+        self.stdout.write_all(data)?;
+        Ok(())
+    }
+
+    fn write_stderr(&mut self, data: &[u8]) -> Result<(), ClientError> {
+        self.stderr.write_all(data)?;
+        Ok(())
+    }
+}
+
+fn scp_upload<S: Read + Write>(
     stream: &mut S,
-    path: impl AsRef<[u8]>,
+    path: &[u8],
     data: &[u8],
-    progress: impl Fn(u64),
+    progress: &impl Fn(u64),
 ) -> Result<(), ScpError> {
     scp::upload(stream, path, data, None)?;
-    progress(data.len() as u64);
+    progress(u64::try_from(data.len()).unwrap_or(u64::MAX));
     Ok(())
 }
 
-/// Downloads one in-memory file from an established SCP byte stream.
-/// Calls `progress` once with the full payload length after successful transfer,
-/// since [`scp::download`] reads the complete body. Headers are not counted.
-/// The caller sends the SCP exec request and owns channel cleanup.
-///
-/// # Errors
-/// Returns the same errors as [`scp::download`].
-pub fn copy_down<S: Read + Write>(
+fn scp_download<S: Read + Write>(
     stream: &mut S,
-    progress: impl Fn(u64),
-) -> Result<ScpFile, ScpError> {
-    let file = scp::download(stream)?;
-    progress(file.data.len() as u64);
-    Ok(file)
-}
-
-/// Opens a session and sends `request_sftp` with a reply requested.
-/// Returns the channel ID, not an `SftpClient`: there is no session byte-stream
-/// adapter here. The caller drives `dispatch_one`, checks request success, and
-/// joins `Data`/`send_data` to its SFTP byte path, returning window credit and
-/// closing the channel. Do not hand the raw SSH transport to `SftpClient`.
-/// Use a dedicated endpoint while opening; unrelated events are rejected.
-///
-/// # Errors
-/// Returns session open, request encoding or transport errors.
-pub fn sftp_session<T: ChannelTransport>(
-    sessions: &mut ClientSessions<T>,
-) -> Result<ChannelId, SessionError> {
-    let session = open_session(sessions)?;
-    sessions.request_sftp(session, true)?;
-    Ok(session)
-}
-
-/// Completes the server handshake and installs a required session policy.
-/// Does not authenticate users or start a process. Before dispatching channels,
-/// authenticate through the transport accessible via `connection_mut()`.
-/// The caller owns the returned endpoint and drives all I/O and cleanup.
-///
-/// # Errors
-/// Returns the same handshake errors as [`ServerConfig::connect`].
-pub fn serve<S, F>(
-    config: &ServerConfig,
-    stream: S,
-    policy: F,
-) -> Result<ServerSessions<ServerTransport<S>>, crate::server::HandshakeError>
-where
-    S: Read + Write,
-    F: for<'request> Fn(SessionRequest<'request>) -> SessionDecision + 'static,
-{
-    Ok(ServerSessions::with_policy(config.connect(stream)?, policy))
-}
-
-/// Connects through exactly one extra hop using [`proxy::connect`].
-/// `hop` is one `ProxyJump` entry, not a list. The required trust callback is
-/// cloned for each hop. No `ProxyCommand` is accepted or executed. Destination
-/// routing fields come from `destination`; its proxy settings are ignored.
-/// The returned client owns both transports; dropping it releases both.
-///
-/// # Errors
-/// Returns route validation, dial, handshake, authentication or channel errors.
-pub fn jump<'stream, S, D, A, T, E>(
-    config: &ClientConfig,
-    destination: &ProxyTarget<'_>,
-    hop: &str,
-    destination_auth: &[ClientAuthMethod],
-    dial: D,
-    jump_auth: A,
-    trust_host_key: T,
-) -> Result<ProxyClient<'stream>, ProxyError>
-where
-    S: Read + Write + 'stream,
-    D: FnMut(&str, u16) -> io::Result<S>,
-    A: FnMut(&JumpHost) -> Option<Vec<ClientAuthMethod>>,
-    T: Fn(&Ed25519PublicKey) -> Result<(), E> + Clone,
-{
-    if proxy::parse_jump_list(hop)?.len() != 1 {
-        return Err(ProxyError::InvalidJumpHost);
-    }
-    let target = ProxyTarget::new(
-        destination.host(),
-        destination.port(),
-        destination.user(),
-        Some(hop),
-        None,
-    );
-    proxy::connect(
-        config,
-        &target,
-        destination_auth,
-        dial,
-        None,
-        jump_auth,
-        trust_host_key,
-    )
+    progress: &impl Fn(u64),
+) -> Result<Vec<u8>, ScpError> {
+    let file: ScpFile = scp::download(stream)?;
+    progress(u64::try_from(file.data.len()).unwrap_or(u64::MAX));
+    Ok(file.data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Writer;
-    use crate::channel::{INITIAL_CHANNEL_WINDOW, MAX_CHANNEL_PACKET_SIZE};
+    use crate::channel::{
+        INITIAL_CHANNEL_WINDOW, MAX_CHANNEL_PACKET_SIZE, SSH_MSG_CHANNEL_CLOSE,
+        SSH_MSG_CHANNEL_DATA, SSH_MSG_CHANNEL_EOF, SSH_MSG_CHANNEL_EXTENDED_DATA,
+        SSH_MSG_CHANNEL_FAILURE, SSH_MSG_CHANNEL_OPEN, SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
+        SSH_MSG_CHANNEL_REQUEST, SSH_MSG_CHANNEL_SUCCESS, SSH_MSG_CHANNEL_WINDOW_ADJUST,
+    };
     use std::cell::RefCell;
-    use std::collections::VecDeque;
-    use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn start(message: u8, channel: u32) -> Writer {
+        let mut writer = Writer::new();
+        writer.write_byte(message);
+        writer.write_uint32(channel);
+        writer
+    }
+
+    fn opened(channel: u32, remote: u32) -> Vec<u8> {
+        let mut writer = start(SSH_MSG_CHANNEL_OPEN_CONFIRMATION, channel);
+        writer.write_uint32(remote);
+        writer.write_uint32(INITIAL_CHANNEL_WINDOW);
+        writer.write_uint32(MAX_CHANNEL_PACKET_SIZE);
+        writer.into_bytes()
+    }
+
+    fn adjust(channel: u32, available: u32) -> Vec<u8> {
+        let mut writer = start(SSH_MSG_CHANNEL_WINDOW_ADJUST, channel);
+        writer.write_uint32(available);
+        writer.into_bytes()
+    }
+
+    fn success(channel: u32) -> Vec<u8> {
+        start(SSH_MSG_CHANNEL_SUCCESS, channel).into_bytes()
+    }
+
+    fn failure(channel: u32) -> Vec<u8> {
+        start(SSH_MSG_CHANNEL_FAILURE, channel).into_bytes()
+    }
+
+    fn eof(channel: u32) -> Vec<u8> {
+        start(SSH_MSG_CHANNEL_EOF, channel).into_bytes()
+    }
+
+    fn close(channel: u32) -> Vec<u8> {
+        start(SSH_MSG_CHANNEL_CLOSE, channel).into_bytes()
+    }
+
+    fn data(channel: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut writer = start(SSH_MSG_CHANNEL_DATA, channel);
+        writer.write_string(bytes).expect("channel data");
+        writer.into_bytes()
+    }
+
+    fn extended(channel: u32, data_type_code: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut writer = start(SSH_MSG_CHANNEL_EXTENDED_DATA, channel);
+        writer.write_uint32(data_type_code);
+        writer.write_string(bytes).expect("channel extended data");
+        writer.into_bytes()
+    }
+
+    fn request(channel: u32, name: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut writer = start(SSH_MSG_CHANNEL_REQUEST, channel);
+        writer.write_string(name).expect("request name");
+        writer.write_boolean(false);
+        let mut packet = writer.into_bytes();
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    fn exit_status(channel: u32, status: u32) -> Vec<u8> {
+        request(channel, b"exit-status", &status.to_be_bytes())
+    }
+
+    fn exit_signal(channel: u32, name: &[u8]) -> Vec<u8> {
+        let mut body = Writer::new();
+        body.write_string(name).expect("signal name");
+        body.write_boolean(false);
+        body.write_string(b"").expect("empty message");
+        body.write_string(b"").expect("empty language");
+        request(channel, b"exit-signal", body.as_bytes())
+    }
+
+    fn sftp_version() -> Vec<u8> {
+        // SFTP packet: uint32 length, byte SSH_FXP_VERSION, uint32 version 3.
+        data(0, &[0, 0, 0, 5, 2, 0, 0, 0, 3])
+    }
+
+    struct Peer {
+        incoming: VecDeque<Vec<u8>>,
+        outgoing: Vec<Vec<u8>>,
+    }
+
+    impl Peer {
+        fn new(packets: impl IntoIterator<Item = Vec<u8>>) -> Self {
+            Self {
+                incoming: packets.into_iter().collect(),
+                outgoing: Vec::new(),
+            }
+        }
+
+        fn sent_opcodes(&self) -> Vec<u8> {
+            self.outgoing
+                .iter()
+                .filter_map(|packet| packet.first().copied())
+                .collect()
+        }
+    }
+
+    impl ChannelTransport for Peer {
+        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
+            self.incoming.pop_front().ok_or(())
+        }
+
+        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+            self.outgoing.push(payload.to_vec());
+            Ok(())
+        }
+    }
+
+    fn client(packets: impl IntoIterator<Item = Vec<u8>>) -> SshClient<Peer> {
+        SshClient {
+            sessions: ClientSessions::new(Peer::new(packets)),
+        }
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "neotales-recipes-{}-{unique}-{name}",
+            std::process::id()
+        ))
+    }
 
     #[test]
     fn destination_parsing() -> Result<(), ClientError> {
@@ -1018,7 +2068,7 @@ mod tests {
         assert_eq!(original.methods.len(), 2);
         assert_eq!(changed.methods.len(), 3);
         assert!(
-            matches!(&original.methods[0], AuthChoice::Method(m) if matches!(m.as_ref(), ClientAuthMethod::Password(_)))
+            matches!(&original.methods[0], AuthChoice::Method(method) if matches!(method.as_ref(), ClientAuthMethod::Password(_)))
         );
         assert!(matches!(&original.methods[1], AuthChoice::Agent));
         assert!(!format!("{changed:?}").contains("secret"));
@@ -1026,9 +2076,7 @@ mod tests {
 
     #[test]
     fn identity_file_missing_fails() {
-        let path = std::env::temp_dir()
-            .join(format!("neotales-missing-{}", std::process::id()))
-            .join("identity");
+        let path = temp_path("missing").join("identity");
         let result = SshClient::builder().identity_file(path);
         assert!(result.is_err());
     }
@@ -1043,13 +2091,35 @@ mod tests {
             .methods(vec![ClientAuthMethod::password("b")]);
         assert!(matches!(builder.methods[0], AuthChoice::Agent));
         assert!(
-            matches!(&builder.methods[1], AuthChoice::Method(m) if matches!(m.as_ref(), ClientAuthMethod::Password(_)))
+            matches!(&builder.methods[1], AuthChoice::Method(method) if matches!(method.as_ref(), ClientAuthMethod::Password(_)))
         );
         assert!(
-            matches!(&builder.methods[2], AuthChoice::Method(m) if matches!(m.as_ref(), ClientAuthMethod::None))
+            matches!(&builder.methods[2], AuthChoice::Method(method) if matches!(method.as_ref(), ClientAuthMethod::None))
         );
         assert_eq!(builder.methods.len(), 4);
         assert_eq!(builder.agent(false).methods.len(), 3);
+    }
+
+    fn spawn_pinned_server(
+        host_signer: crate::hostkey::Ed25519Signer,
+        user_key: Vec<u8>,
+    ) -> Result<(u16, std::thread::JoinHandle<Result<(), String>>), ClientError> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let server = std::thread::spawn(move || -> Result<(), String> {
+            let run = || -> Result<(), ClientError> {
+                let (stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                let mut transport = crate::ServerConfig::new(host_signer)
+                    .accept(stream)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                let policy = crate::ServerAuthPolicy::new(4)?.with_authorized_key(&user_key)?;
+                crate::authenticate_server(&mut transport, &policy)?;
+                Ok(())
+            };
+            run().map_err(|error| error.to_string())
+        });
+        Ok((port, server))
     }
 
     #[test]
@@ -1059,19 +2129,7 @@ mod tests {
         let pin = host_signer.public_key().to_blob()?;
         let user_signer = crate::hostkey::Ed25519Signer::from_seed(&mut [8; 32]);
         let user_key = user_signer.public_key().to_blob()?;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        let server = std::thread::spawn(move || -> Result<(), String> {
-            let run = || -> Result<(), ClientError> {
-                let (stream, _) = listener.accept()?;
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-                let mut transport = ServerConfig::new(host_signer).accept(stream)?;
-                let policy = crate::ServerAuthPolicy::new(4)?.with_authorized_key(&user_key)?;
-                crate::authenticate_server(&mut transport, &policy)?;
-                Ok(())
-            };
-            run().map_err(|error| error.to_string())
-        });
+        let (port, server) = spawn_pinned_server(host_signer, user_key)?;
         let method =
             ClientAuthMethod::public_key(crate::auth::PublicKeySigner::Ed25519(user_signer));
         let client = SshClient::builder()
@@ -1080,6 +2138,8 @@ mod tests {
             .username("user")
             .methods(vec![method])
             .pin(pin)
+            .connect_timeout(Duration::from_secs(5))
+            .io_timeout(Duration::from_secs(5))
             .build();
         assert!(client.is_ok(), "{client:?}");
         assert_eq!(
@@ -1088,6 +2148,491 @@ mod tests {
                 .map_err(|_| io::Error::other("server panicked"))?,
             Ok(())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn connect_stream_authenticates_over_a_caller_stream() -> Result<(), ClientError> {
+        let _serial = crate::test_serial::port_and_spawn();
+        let host_signer = crate::hostkey::Ed25519Signer::from_seed(&mut [9; 32]);
+        let pin = host_signer.public_key().to_blob()?;
+        let user_signer = crate::hostkey::Ed25519Signer::from_seed(&mut [10; 32]);
+        let user_key = user_signer.public_key().to_blob()?;
+        let (port, server) = spawn_pinned_server(host_signer, user_key)?;
+        let method =
+            ClientAuthMethod::public_key(crate::auth::PublicKeySigner::Ed25519(user_signer));
+        let stream = TcpStream::connect(("127.0.0.1", port))?;
+        let client = SshClient::builder()
+            .host("127.0.0.1")
+            .port(port)
+            .username("user")
+            .methods(vec![method])
+            .pin(pin)
+            .connect_stream(stream);
+        assert!(client.is_ok(), "{client:?}");
+        assert_eq!(
+            server
+                .join()
+                .map_err(|_| io::Error::other("server panicked"))?,
+            Ok(())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_timeouts_are_rejected_before_dialing() {
+        for builder in [
+            SshClient::builder()
+                .host("127.0.0.1")
+                .username("user")
+                .method(ClientAuthMethod::None)
+                .known_hosts("")
+                .connect_timeout(Duration::ZERO),
+            SshClient::builder()
+                .host("127.0.0.1")
+                .username("user")
+                .method(ClientAuthMethod::None)
+                .known_hosts("")
+                .read_timeout(Duration::ZERO),
+            SshClient::builder()
+                .host("127.0.0.1")
+                .username("user")
+                .method(ClientAuthMethod::None)
+                .known_hosts("")
+                .io_timeout(Duration::ZERO),
+        ] {
+            let error = builder.build().unwrap_err();
+            assert!(
+                matches!(error, ClientError::InvalidInput(message) if message.contains("timeout")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_identity_file_is_rejected() -> Result<(), ClientError> {
+        let path = temp_path("identity");
+        let oversized = vec![b'k'; DEFAULT_MAX_IDENTITY_FILE_BYTES + 1];
+        std::fs::write(&path, &oversized)?;
+        let result = SshClient::builder().identity_file(&path);
+        std::fs::remove_file(&path)?;
+        assert!(
+            matches!(result, Err(ClientError::InvalidInput(message)) if message.contains("identity")),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_known_hosts_file_is_rejected() -> Result<(), ClientError> {
+        let path = temp_path("known_hosts");
+        let oversized = vec![b'#'; DEFAULT_MAX_KNOWN_HOSTS_BYTES + 1];
+        std::fs::write(&path, &oversized)?;
+        let result = SshClient::builder()
+            .host("127.0.0.1")
+            .username("user")
+            .method(ClientAuthMethod::None)
+            .known_hosts_path(&path)
+            .build();
+        std::fs::remove_file(&path)?;
+        assert!(
+            matches!(result, Err(ClientError::InvalidInput(message)) if message.contains("known_hosts")),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn builder_debug_redacts_credentials() {
+        let builder = SshClient::builder()
+            .host("example.org")
+            .username("deploy")
+            .password("super-secret-value");
+        let debug = format!("{builder:?}");
+        assert!(!debug.contains("super-secret-value"), "{debug}");
+        assert!(debug.contains("method_count"));
+    }
+
+    #[test]
+    fn client_error_is_send_sync_and_exposes_sources() {
+        fn assert_send_sync<T: Send + Sync + 'static>() {}
+        assert_send_sync::<ClientError>();
+        let session = ClientError::Session(SessionError::UnexpectedMessage);
+        assert!(std::error::Error::source(&session).is_some());
+        let io = ClientError::Io(io::Error::other("context"));
+        assert!(std::error::Error::source(&io).is_some());
+        let rendered = ClientError::RequestRejected.to_string();
+        assert_ne!(rendered, "");
+        assert!(std::error::Error::source(&ClientError::Timeout).is_none());
+    }
+
+    #[test]
+    fn exec_returns_stdout_stderr_and_status() -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = client([
+            opened(0, 42),
+            success(0),
+            data(0, b"out"),
+            extended(0, 1, b"err"),
+            exit_status(0, 7),
+            eof(0),
+            close(0),
+        ]);
+        let output = client.exec(b"cmd")?;
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
+        assert_eq!(output.exit_status(), Some(7));
+        assert!(output.exit_signal().is_none());
+        assert!(!output.success());
+        let peer = client.sessions.into_inner();
+        assert_eq!(
+            peer.sent_opcodes().last().copied(),
+            Some(SSH_MSG_CHANNEL_CLOSE)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exec_collects_output_that_arrives_after_exit_status()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = client([
+            opened(0, 42),
+            success(0),
+            data(0, b"early"),
+            exit_status(0, 3),
+            data(0, b"late-out"),
+            extended(0, 1, b"late-err"),
+            eof(0),
+            close(0),
+        ]);
+        let output = client.exec(b"cmd")?;
+        assert_eq!(output.stdout, b"earlylate-out");
+        assert_eq!(output.stderr, b"late-err");
+        assert_eq!(output.exit_status(), Some(3));
+        Ok(())
+    }
+
+    #[test]
+    fn exec_reports_an_exit_signal() -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = client([
+            opened(0, 42),
+            success(0),
+            data(0, b"partial"),
+            exit_signal(0, b"TERM"),
+            eof(0),
+            close(0),
+        ]);
+        let output = client.exec(b"cmd")?;
+        assert_eq!(output.stdout, b"partial");
+        assert_eq!(output.exit_status(), None);
+        assert_eq!(
+            output.exit_signal().map(ExitSignal::signal_name),
+            Some(&b"TERM"[..])
+        );
+        assert!(!output.success());
+        Ok(())
+    }
+
+    #[test]
+    fn exec_fails_closed_when_the_output_limit_is_exceeded() {
+        let mut client = client([
+            opened(0, 42),
+            success(0),
+            data(0, b"abcd"),
+            eof(0),
+            close(0),
+        ]);
+        let error = client
+            .exec_with_options(b"cmd", ExecOptions::new().with_max_output_bytes(2))
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::OutputLimitExceeded { limit: 2 }),
+            "{error:?}"
+        );
+        assert_eq!(client.sessions.connection().channel_count(), 0);
+    }
+
+    #[test]
+    fn exec_streaming_writes_both_sinks() -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = client([
+            opened(0, 42),
+            success(0),
+            data(0, b"out-1"),
+            extended(0, 1, b"err-1"),
+            data(0, b"out-2"),
+            exit_status(0, 0),
+            eof(0),
+            close(0),
+        ]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let termination = client.exec_streaming(b"cmd", &mut stdout, &mut stderr)?;
+        assert_eq!(stdout, b"out-1out-2");
+        assert_eq!(stderr, b"err-1");
+        assert_eq!(termination, Some(SessionTermination::ExitStatus(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn exec_output_debug_reports_lengths_not_payloads() {
+        let output = ExecOutput {
+            stdout: b"secret-stdout".to_vec(),
+            stderr: b"secret-stderr".to_vec(),
+            termination: Some(SessionTermination::ExitStatus(0)),
+        };
+        let debug = format!("{output:?}");
+        assert!(!debug.contains("secret-stdout"), "{debug}");
+        assert!(!debug.contains("secret-stderr"), "{debug}");
+        assert!(debug.contains("stdout_len"));
+        assert!(debug.contains("stderr_len"));
+        assert!(output.success());
+        assert!(output.exit_status().is_some());
+    }
+
+    #[test]
+    fn session_debug_is_redacted() -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = client([opened(0, 42), success(0), close(0)]);
+        let shell = client.shell()?;
+        let debug = format!("{shell:?}");
+        assert!(debug.contains("SessionStream"));
+        assert!(!debug.contains("secret"));
+        shell.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn shell_reads_writes_and_requests_a_shell() -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = client([opened(0, 42), success(0), data(0, b"$ "), close(0)]);
+        let mut shell = client.shell()?;
+        let mut buffer = [0u8; 8];
+        assert_eq!(shell.read(&mut buffer)?, 2);
+        assert_eq!(&buffer[..2], b"$ ");
+        shell.write_all(b"ls\n")?;
+        drop(shell);
+        let peer = client.sessions.into_inner();
+        let request = peer
+            .outgoing
+            .iter()
+            .find(|packet| packet.first() == Some(&SSH_MSG_CHANNEL_REQUEST))
+            .expect("shell request");
+        assert!(request.windows(b"shell".len()).any(|part| part == b"shell"));
+        Ok(())
+    }
+
+    #[test]
+    fn peer_first_close_without_eof_does_not_hang_and_connection_is_reusable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = client([
+            opened(0, 40),
+            success(0),
+            data(0, b"x"),
+            close(0),
+            opened(1, 41),
+            success(1),
+            data(1, b"y"),
+            close(1),
+        ]);
+        let mut shell = client.shell()?;
+        let mut buffer = [0u8; 4];
+        assert_eq!(shell.read(&mut buffer)?, 1);
+        assert_eq!(&buffer[..1], b"x");
+        // The second read consumes the peer CLOSE, which arrives without EOF.
+        assert_eq!(shell.read(&mut buffer)?, 0);
+        shell.finish()?;
+        assert_eq!(client.sessions.connection().channel_count(), 0);
+        // The same connection serves another session immediately.
+        let output = client.exec(b"next")?;
+        assert_eq!(output.stdout, b"y");
+        assert_eq!(client.sessions.connection().channel_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn peer_first_close_then_drop_does_not_hang() -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = client([opened(0, 40), success(0), data(0, b"x"), close(0)]);
+        let mut shell = client.shell()?;
+        let mut buffer = [0u8; 4];
+        assert_eq!(shell.read(&mut buffer)?, 1);
+        assert_eq!(shell.read(&mut buffer)?, 0);
+        drop(shell);
+        assert_eq!(client.sessions.connection().channel_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn intervening_window_adjust_before_success_is_accepted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // exec
+        let mut exec_client = client([
+            opened(0, 42),
+            adjust(0, 4096),
+            success(0),
+            data(0, b"ok"),
+            exit_status(0, 0),
+            eof(0),
+            close(0),
+        ]);
+        assert_eq!(exec_client.exec(b"cmd")?.stdout, b"ok");
+
+        // shell
+        let mut shell_client = client([opened(0, 42), adjust(0, 4096), success(0), close(0)]);
+        let shell = shell_client.shell()?;
+        shell.finish()?;
+
+        // upload
+        let mut upload_client = client([
+            opened(0, 42),
+            adjust(0, 4096),
+            success(0),
+            data(0, b"\0\0\0"),
+            close(0),
+        ]);
+        upload_client.upload("file", b"abc", |_| {})?;
+
+        // download
+        let mut download_client = client([
+            opened(0, 42),
+            adjust(0, 4096),
+            success(0),
+            data(0, b"C0644 3 file\nabc\0"),
+            close(0),
+        ]);
+        assert_eq!(download_client.download("file", |_| {})?, b"abc");
+
+        // sftp
+        let mut sftp_client = client([
+            opened(0, 42),
+            adjust(0, 4096),
+            success(0),
+            sftp_version(),
+            close(0),
+        ]);
+        let sftp = sftp_client.sftp()?;
+        drop(sftp);
+        Ok(())
+    }
+
+    #[test]
+    fn repeating_rejected_setup_never_leaks_channels() -> Result<(), Box<dyn std::error::Error>> {
+        struct RejectingPeer {
+            outgoing: Vec<Vec<u8>>,
+            served: usize,
+            channel: u32,
+        }
+
+        impl ChannelTransport for RejectingPeer {
+            fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
+                match self.served % 3 {
+                    0 => {
+                        let open = self
+                            .outgoing
+                            .iter()
+                            .rev()
+                            .find(|packet| packet.first() == Some(&SSH_MSG_CHANNEL_OPEN))
+                            .ok_or(())?;
+                        // OPEN payload: opcode, channel-type string, sender channel.
+                        let name_length =
+                            u32::from_be_bytes(open[1..5].try_into().map_err(|_| ())?) as usize;
+                        let sender = 5usize.saturating_add(name_length);
+                        let channel: [u8; 4] = open
+                            .get(sender..sender.saturating_add(4))
+                            .ok_or(())?
+                            .try_into()
+                            .map_err(|_| ())?;
+                        self.channel = u32::from_be_bytes(channel);
+                        self.served += 1;
+                        Ok(opened(self.channel, 42))
+                    }
+                    1 => {
+                        self.served += 1;
+                        Ok(failure(self.channel))
+                    }
+                    _ => {
+                        self.served += 1;
+                        Ok(close(self.channel))
+                    }
+                }
+            }
+
+            fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+                self.outgoing.push(payload.to_vec());
+                Ok(())
+            }
+        }
+
+        let attempts = crate::channel::MAX_CHANNELS_PER_CONNECTION + 10;
+        let mut client = SshClient {
+            sessions: ClientSessions::new(RejectingPeer {
+                outgoing: Vec::new(),
+                served: 0,
+                channel: 0,
+            }),
+        };
+        for _ in 0..attempts {
+            match client.shell() {
+                Err(ClientError::RequestRejected) => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => panic!("server accepted a rejected request"),
+            }
+            assert_eq!(client.sessions.connection().channel_count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finish_surfaces_transport_failure() -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = client([opened(0, 42), success(0)]);
+        let stream = client.shell()?;
+        let error = stream.finish().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ClientError::Session(SessionError::Channel(ChannelError::Transport))
+            ),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finish_does_not_grant_window_credit_after_local_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = client([opened(0, 42), success(0), data(0, b"late"), close(0)]);
+        let stream = client.shell()?;
+        stream.finish()?;
+        let peer = client.sessions.into_inner();
+        assert!(
+            peer.sent_opcodes()
+                .iter()
+                .all(|opcode| *opcode != SSH_MSG_CHANNEL_WINDOW_ADJUST),
+            "window credit was granted after the local CLOSE: {:?}",
+            peer.sent_opcodes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scp_round_trip_reports_payload_progress() -> Result<(), Box<dyn std::error::Error>> {
+        let counts = RefCell::new(Vec::new());
+        let mut upload = client([opened(0, 42), success(0), data(0, b"\0\0\0"), close(0)]);
+        upload.upload("file", b"abc", |count| counts.borrow_mut().push(count))?;
+        let peer = upload.sessions.into_inner();
+        let wire = peer.outgoing.concat();
+        assert!(
+            wire.windows(b"C0644 3 file\n".len())
+                .any(|part| part == b"C0644 3 file\n")
+        );
+        assert!(wire.windows(3).any(|part| part == b"abc"));
+        let mut download = client([
+            opened(0, 42),
+            success(0),
+            data(0, b"C0644 3 file\nabc\0"),
+            close(0),
+        ]);
+        assert_eq!(
+            download.download("file", |count| counts.borrow_mut().push(count))?,
+            b"abc"
+        );
+        assert_eq!(*counts.borrow(), [3, 3]);
         Ok(())
     }
 
@@ -1157,222 +2702,5 @@ mod tests {
     #[test]
     fn owned_client_rejects_empty_auth_before_dial() {
         assert!(SshClient::open_pinned("invalid.invalid", None, "user", &[], b"").is_err());
-    }
-
-    // Public-contract fixtures: scripted protocol peers avoid a network/server.
-    struct Peer {
-        incoming: VecDeque<Vec<u8>>,
-        outgoing: Vec<Vec<u8>>,
-    }
-
-    impl ChannelTransport for Peer {
-        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-            self.incoming.pop_front().ok_or(())
-        }
-
-        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
-            self.outgoing.push(payload.to_vec());
-            Ok(())
-        }
-    }
-
-    fn peer() -> Result<Peer, Box<dyn std::error::Error>> {
-        let mut opened = Writer::new();
-        opened.write_byte(91);
-        opened.write_uint32(0);
-        opened.write_uint32(42);
-        opened.write_uint32(INITIAL_CHANNEL_WINDOW);
-        opened.write_uint32(MAX_CHANNEL_PACKET_SIZE);
-        let mut data = Writer::new();
-        data.write_byte(94);
-        data.write_uint32(0);
-        data.write_string(b"hello\0")?;
-        let mut status = Writer::new();
-        status.write_byte(98);
-        status.write_uint32(0);
-        status.write_string(b"exit-status")?;
-        status.write_boolean(false);
-        status.write_uint32(23);
-        Ok(Peer {
-            incoming: [
-                opened.into_bytes(),
-                vec![99, 0, 0, 0, 0],
-                data.into_bytes(),
-                status.into_bytes(),
-            ]
-            .into(),
-            outgoing: Vec::new(),
-        })
-    }
-
-    #[test]
-    fn client_and_session_exec_close_the_channel() -> Result<(), Box<dyn std::error::Error>> {
-        for explicit_session in [false, true] {
-            let mut peer = peer()?;
-            peer.incoming.push_back(vec![97, 0, 0, 0, 0]);
-            let mut client = SshClient {
-                sessions: ClientSessions::new(peer),
-            };
-            let result = if explicit_session {
-                client.session()?.exec(b"hello")?
-            } else {
-                client.exec(b"hello")?
-            };
-            assert_eq!(result, (b"hello\0".to_vec(), 23));
-            let peer = client.sessions.into_inner();
-            assert_eq!(peer.outgoing.last(), Some(&vec![97, 0, 0, 0, 42]));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn shell_returns_a_readable_writable_channel() -> Result<(), Box<dyn std::error::Error>> {
-        let mut peer = peer()?;
-        peer.incoming.truncate(1);
-        peer.incoming.push_back(vec![99, 0, 0, 0, 0]);
-        let mut data = Writer::new();
-        data.write_byte(94);
-        data.write_uint32(0);
-        data.write_string(b"$ ")?;
-        peer.incoming.push_back(data.into_bytes());
-        peer.incoming.push_back(vec![97, 0, 0, 0, 0]);
-        let mut client = SshClient {
-            sessions: ClientSessions::new(peer),
-        };
-        let mut shell = client.shell()?;
-        let mut buffer = [0u8; 8];
-        assert_eq!(shell.read(&mut buffer)?, 2);
-        assert_eq!(&buffer[..2], b"$ ");
-        shell.write_all(b"ls\n")?;
-        drop(shell);
-        let peer = client.sessions.into_inner();
-        let request = peer
-            .outgoing
-            .iter()
-            .find(|packet| packet.first() == Some(&98))
-            .expect("shell request");
-        assert!(request.windows(b"shell".len()).any(|part| part == b"shell"));
-        Ok(())
-    }
-
-    // A full authenticated SSH peer is an unreasonable fixture for this adapter.
-    #[test]
-    fn owned_client_scp_round_trip_over_scripted_channels() -> Result<(), Box<dyn std::error::Error>>
-    {
-        fn scripted(data: &[u8]) -> Result<Peer, Box<dyn std::error::Error>> {
-            let mut peer = peer()?;
-            peer.incoming.truncate(2);
-            let mut packet = Writer::new();
-            packet.write_byte(94);
-            packet.write_uint32(0);
-            packet.write_string(data)?;
-            peer.incoming.push_back(packet.into_bytes());
-            peer.incoming.push_back(vec![97, 0, 0, 0, 0]);
-            Ok(peer)
-        }
-        let counts = RefCell::new(Vec::new());
-        let mut upload = SshClient {
-            sessions: ClientSessions::new(scripted(&[0, 0, 0])?),
-        };
-        upload.upload("file", b"abc", |n| counts.borrow_mut().push(n))?;
-        let peer = upload.sessions.into_inner();
-        let wire = peer.outgoing.concat();
-        assert!(
-            wire.windows(b"C0644 3 file\n".len())
-                .any(|part| part == b"C0644 3 file\n")
-        );
-        assert!(wire.windows(3).any(|part| part == b"abc"));
-        let mut download = SshClient {
-            sessions: ClientSessions::new(scripted(b"C0644 3 file\nabc\0")?),
-        };
-        assert_eq!(
-            download.download("file", |n| counts.borrow_mut().push(n))?,
-            b"abc"
-        );
-        assert_eq!(*counts.borrow(), [3, 3]);
-        Ok(())
-    }
-
-    #[test]
-    fn run_command_and_script_preserve_exec_bytes_and_return_status()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for script in [false, true] {
-            let mut sessions = ClientSessions::new(peer()?);
-            let command = b"printf 'a'\n# opaque\0\xff";
-            let result = if script {
-                run_script(&mut sessions, command)?
-            } else {
-                run_command(&mut sessions, command)?
-            };
-            assert_eq!(result, (b"hello\0".to_vec(), 23));
-            let peer = sessions.into_inner();
-            let mut expected = Writer::new();
-            expected.write_byte(98);
-            expected.write_uint32(42);
-            expected.write_string(b"exec")?;
-            expected.write_boolean(true);
-            expected.write_string(command)?;
-            assert_eq!(peer.outgoing[1], expected.into_bytes());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn run_command_reports_missing_status_and_rejection() -> Result<(), Box<dyn std::error::Error>>
-    {
-        for (reply, expected) in [
-            (100, SessionError::RequestRejected),
-            (97, SessionError::UnexpectedMessage),
-        ] {
-            let mut peer = peer()?;
-            peer.incoming.truncate(1);
-            peer.incoming.push_back(vec![reply, 0, 0, 0, 0]);
-            assert_eq!(
-                run_command(&mut ClientSessions::new(peer), b"x"),
-                Err(expected)
-            );
-        }
-        Ok(())
-    }
-
-    struct ScpPeer {
-        input: Cursor<Vec<u8>>,
-        output: Vec<u8>,
-    }
-
-    impl Read for ScpPeer {
-        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-            self.input.read(data)
-        }
-    }
-
-    impl Write for ScpPeer {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.output.extend_from_slice(data);
-            Ok(data.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn copy_progress_counts_only_the_single_file_body() -> Result<(), Box<dyn std::error::Error>> {
-        let mut stream = ScpPeer {
-            input: Cursor::new(vec![0, 0, 0]),
-            output: Vec::new(),
-        };
-        let counts = RefCell::new(Vec::new());
-        copy_up(&mut stream, "file", b"abc", |count| {
-            counts.borrow_mut().push(count);
-        })?;
-        assert_eq!(*counts.borrow(), [3]);
-        assert_eq!(stream.output, b"C0644 3 file\nabc\0");
-        stream.input = Cursor::new(b"C0644 3 file\nabc\0".to_vec());
-        let file = copy_down(&mut stream, |count| counts.borrow_mut().push(count))?;
-        assert_eq!(file.data, b"abc");
-        assert_eq!(*counts.borrow(), [3, 3]);
-        Ok(())
     }
 }

@@ -96,16 +96,11 @@ pub mod private_key;
 pub mod proxy;
 #[path = "recipes.rs"]
 mod recipes_impl;
-pub use recipes_impl::{ClientError, SessionStream, SshClient, SshClientBuilder, SshSession};
-
-/// Deprecated compatibility exports; use [`SshClient`] for common client operations.
-#[deprecated(note = "use SshClient for common client operations")]
-pub mod recipes {
-    pub use crate::recipes_impl::{
-        ClientError, SessionStream, SshClient as Client, copy_down, copy_up, jump, run_command,
-        run_script, serve, sftp_session,
-    };
-}
+pub use recipes_impl::{
+    ClientError, DEFAULT_MAX_EXEC_OUTPUT_BYTES, DEFAULT_MAX_IDENTITY_FILE_BYTES,
+    DEFAULT_MAX_KNOWN_HOSTS_BYTES, ExecOptions, ExecOutput, SessionStream, SessionTermination,
+    SshClient, SshClientBuilder, SshSession,
+};
 #[allow(clippy::missing_errors_doc)]
 pub mod rsa_hostkey;
 pub mod scp;
