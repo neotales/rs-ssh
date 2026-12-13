@@ -14,12 +14,14 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "e2e/Cargo.toml"
       - "deny.toml"
       - ".github/workflows/audit.yml"
   pull_request:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "e2e/Cargo.toml"
       - "deny.toml"
       - ".github/workflows/audit.yml"
   workflow_dispatch:

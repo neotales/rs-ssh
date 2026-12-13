@@ -69,15 +69,20 @@ jobs:
       # requiring Docker that those runners may not have. Ubuntu runners ship a
       # Docker daemon, so the container peer is required there. `openssh-server`
       # is installed because `native_openssh` must run a present `sshd`; it
-      # skips only when the binary is genuinely absent.
+      # skips only when the binary is genuinely absent. `docker info` and
+      # `command -v sshd` preflight the two requirements, so Linux fails with
+      # the missing prerequisite named rather than a confusing test error.
       - name: Real-peer end-to-end tests
         if: runner.os == 'Linux'
         env:
           NEOTALES_SSH_E2E: "1"
+          NEOTALES_SSH_E2E_REQUIRE_DOCKER: "1"
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-server
+          docker info >/dev/null
+          command -v sshd >/dev/null
           cargo test --workspace -p neotales-ssh-e2e --all-features
 
   msrv:

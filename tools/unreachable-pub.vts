@@ -8,8 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const HERE = path.dirname(SCRIPT_PATH);
-const DEFAULT_CRATE = path.dirname(HERE);
-const OWN_DIRECTORY = "/src/";
+const DEFAULT_MANIFEST_DIR = path.dirname(HERE);
 
 interface SpanRecord {
   is_primary?: unknown;
@@ -27,23 +26,115 @@ interface CargoJsonRecord {
   target?: { kind?: unknown; name?: unknown } | null;
 }
 
+interface CargoTarget {
+  kind?: unknown;
+  name?: unknown;
+}
+
+interface CargoPackage {
+  name?: unknown;
+  manifest_path?: unknown;
+  targets?: CargoTarget[];
+}
+
+interface CargoMetadata {
+  workspace_root?: unknown;
+  packages?: CargoPackage[];
+}
+
+interface CrateContext {
+  // Absolute package directory. `src/` under it is the published surface.
+  readonly crateDir: string;
+  // Absolute workspace root. Cargo reports diagnostic paths relative to it.
+  readonly workspaceRoot: string;
+  // Rust-level library target name, `neotales_ssh` here, not `ssh`.
+  readonly libName: string;
+}
+
 interface SourceItem {
   readonly file: string;
   readonly line: number;
 }
 
-function isOwnSource(fileName: string, crateDirName: string): boolean {
-  const normalized = path.normalize(fileName.replace(/\\/g, "/"));
-  if (!normalized.includes(OWN_DIRECTORY)) {
-    return false;
+interface UnreachablePubReport {
+  library: number;
+  library_by_file: Record<string, number>;
+  test_targets_by_file: Record<string, number>;
+  test_targets_only: number;
+}
+
+// Resolve the package, its manifest root and its library target from cargo
+// itself. The directory name is not the crate name: this repository lives in
+// `rs/ssh`, publishes `neotales-ssh`, and links as `neotales_ssh`.
+function resolveCrate(manifestDir: string): CrateContext {
+  const crateDir = path.resolve(manifestDir);
+  const manifestPath = path.join(crateDir, "Cargo.toml");
+  const output = execSync(
+    [
+      "cargo",
+      "metadata",
+      "--no-deps",
+      "--format-version",
+      "1",
+      "--manifest-path",
+      manifestPath,
+    ],
+    { stdout: "piped", stderr: "inherit" },
+  );
+  if (!output.success) {
+    console.error(`cargo metadata failed: exit ${output.code}`);
+    process.exit(1);
   }
-  const parts = normalized.split("/");
-  const idx = parts.indexOf(crateDirName);
-  return idx !== -1 && idx < parts.length - 1;
+  if (output.truncated) {
+    console.error("cargo metadata output was truncated");
+    process.exit(1);
+  }
+
+  let metadata: CargoMetadata;
+  try {
+    metadata = JSON.parse(output.text()) as CargoMetadata;
+  } catch {
+    console.error("cargo metadata did not return JSON");
+    process.exit(1);
+  }
+
+  const workspaceRoot =
+    typeof metadata.workspace_root === "string" && metadata.workspace_root.length > 0
+      ? path.resolve(metadata.workspace_root)
+      : crateDir;
+
+  const pkg = (metadata.packages ?? []).find(
+    (candidate) =>
+      typeof candidate.manifest_path === "string" &&
+      path.resolve(path.dirname(candidate.manifest_path)) === crateDir,
+  );
+  if (!pkg) {
+    console.error(`${manifestPath} is not a package root in cargo metadata`);
+    process.exit(1);
+  }
+
+  const libTarget = (pkg.targets ?? []).find(
+    (target) => Array.isArray(target.kind) && (target.kind as unknown[]).includes("lib"),
+  );
+  const libName = libTarget?.name;
+  if (typeof libName !== "string" || libName.length === 0) {
+    console.error(`${manifestPath} declares no library target in cargo metadata`);
+    process.exit(1);
+  }
+
+  return { crateDir, workspaceRoot, libName };
+}
+
+function isOwnSource(fileName: string, context: CrateContext): boolean {
+  const normalized = path.normalize(fileName.replace(/\\/g, "/"));
+  const absolute = path.isAbsolute(normalized)
+    ? normalized
+    : path.normalize(path.join(context.workspaceRoot, normalized));
+  return absolute.startsWith(`${path.join(context.crateDir, "src")}/`);
 }
 
 function runCargoClippy(
-  crateDir: string,
+  context: CrateContext,
   targetFlag: "--lib" | "--tests",
   label: string,
 ): string {
@@ -52,7 +143,7 @@ function runCargoClippy(
       "cargo",
       "clippy",
       "--manifest-path",
-      path.join(crateDir, "Cargo.toml"),
+      path.join(context.crateDir, "Cargo.toml"),
       targetFlag,
       "--all-features",
       "--message-format=json",
@@ -63,7 +154,10 @@ function runCargoClippy(
     },
   );
   const stdout = result.text();
-  if (!result.success && stdout.length === 0) {
+  // A non-zero exit is a failure whether or not diagnostics reached stdout: the
+  // crate did not check clean, and an empty filter over a broken build would
+  // otherwise report zero items.
+  if (!result.success) {
     const err = result.errorText();
     if (err.length > 0) {
       process.stderr.write(err);
@@ -90,9 +184,9 @@ function sortItems(items: Iterable<SourceItem>): SourceItem[] {
   });
 }
 
-function collect(crateDir: string, crateDirName: string): SourceItem[] {
+function collectLibrary(context: CrateContext): SourceItem[] {
   const lib = new Map<string, SourceItem>();
-  const stdout = runCargoClippy(crateDir, "--lib", "cargo clippy");
+  const stdout = runCargoClippy(context, "--lib", "cargo clippy");
 
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -114,7 +208,7 @@ function collect(crateDir: string, crateDirName: string): SourceItem[] {
         continue;
       }
       const name = typeof span.file_name === "string" ? span.file_name : "";
-      if (!isOwnSource(name, crateDirName)) {
+      if (!isOwnSource(name, context)) {
         continue;
       }
       if (typeof span.line_start !== "number") {
@@ -128,10 +222,9 @@ function collect(crateDir: string, crateDirName: string): SourceItem[] {
   return sortItems(lib.values());
 }
 
-function collectTests(crateDir: string, crateDirName: string): Map<string, SourceItem> {
+function collectTests(context: CrateContext): Map<string, SourceItem> {
   const found = new Map<string, SourceItem>();
-  const stdout = runCargoClippy(crateDir, "--tests", "cargo clippy --tests");
-  const expectedLibTarget = crateDirName.replace(/-/g, "_");
+  const stdout = runCargoClippy(context, "--tests", "cargo clippy --tests");
 
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -148,9 +241,11 @@ function collectTests(crateDir: string, crateDirName: string): Map<string, Sourc
     if (!message || message.code?.code !== "unreachable_pub") {
       continue;
     }
+    // `--tests` also compiles the library for each harness. Those diagnostics
+    // belong to the library count, not the test-target population.
     const rawName = record.target?.name;
     const targetName = Array.isArray(rawName) ? rawName[0] : rawName;
-    if (targetName === expectedLibTarget) {
+    if (targetName === context.libName) {
       continue;
     }
     for (const span of message.spans ?? []) {
@@ -158,7 +253,7 @@ function collectTests(crateDir: string, crateDirName: string): Map<string, Sourc
         continue;
       }
       const fileName = typeof span.file_name === "string" ? span.file_name : "";
-      if (!isOwnSource(fileName, crateDirName)) {
+      if (!isOwnSource(fileName, context)) {
         continue;
       }
       if (typeof span.line_start !== "number") {
@@ -194,20 +289,19 @@ function sortedRecord(entries: Array<[string, number]>): Record<string, number> 
 
 function main(): number {
   const manifestDirEnv = process.env.UNREACHABLE_PUB_MANIFEST_DIR;
-  const crateDir = path.resolve(
-    manifestDirEnv && manifestDirEnv.length > 0 ? manifestDirEnv : DEFAULT_CRATE,
+  const context = resolveCrate(
+    manifestDirEnv && manifestDirEnv.length > 0 ? manifestDirEnv : DEFAULT_MANIFEST_DIR,
   );
-  const crateDirName = path.basename(crateDir);
   const jsonOutput = process.env.UNREACHABLE_PUB_JSON === "1";
   const perFile = process.env.UNREACHABLE_PUB_PER_FILE === "1";
   const skipTestTargets = process.env.UNREACHABLE_PUB_SKIP_TEST_TARGETS === "1";
 
-  const library = collect(crateDir, crateDirName);
+  const library = collectLibrary(context);
   const libKeys = new Set(library.map(itemKey));
 
   const testOnlyItems: SourceItem[] = [];
   if (!skipTestTargets) {
-    const testMap = collectTests(crateDir, crateDirName);
+    const testMap = collectTests(context);
     for (const [key, item] of testMap.entries()) {
       if (!libKeys.has(key)) {
         testOnlyItems.push(item);
@@ -219,7 +313,7 @@ function main(): number {
   const testTargetsByFile = byFile(sortItems(testOnlyItems));
 
   if (jsonOutput) {
-    const report = {
+    const report: UnreachablePubReport = {
       library: library.length,
       library_by_file: sortedRecord(libraryByFile),
       test_targets_by_file: sortedRecord(testTargetsByFile),

@@ -1,22 +1,52 @@
-import { readTextFile } from "vael:fs";
+import { execSync } from "vael:exec";
 import process from "node:process";
-import { parseToml, type TomlTable } from "./toml.vts";
 
-function isPlainObject(value: unknown): value is TomlTable {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+// Prints the published version of `neotales-ssh` on stdout and nothing else, so
+// the release workflow can capture it with `$(vjs ...)`. The workspace also
+// holds the unpublished `neotales-ssh-e2e`, so select by name rather than
+// taking the first package cargo lists.
+const PACKAGE_NAME = "neotales-ssh";
+
+interface CargoPackage {
+  name?: string;
+  version?: string;
+}
+
+interface CargoMetadata {
+  packages?: CargoPackage[];
 }
 
 function main(): number {
-  const manifest = parseToml(readTextFile("Cargo.toml"));
-  const pkg = manifest.package;
-  if (!isPlainObject(pkg)) {
-    console.error("Cargo.toml has no [package] table");
+  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+    stdout: "piped",
+    stderr: "inherit",
+  });
+  if (!output.success) {
+    console.error(`::error::cargo metadata failed with exit ${output.code}`);
+    return 1;
+  }
+  if (output.truncated) {
+    console.error("::error::cargo metadata output was truncated");
+    return 1;
+  }
+
+  let packages: CargoPackage[];
+  try {
+    packages = (JSON.parse(output.text()) as CargoMetadata).packages ?? [];
+  } catch {
+    console.error("::error::cargo metadata did not return JSON");
+    return 1;
+  }
+
+  const pkg = packages.find((candidate) => candidate.name === PACKAGE_NAME);
+  if (!pkg) {
+    console.error(`::error::cargo metadata listed no package named ${PACKAGE_NAME}`);
     return 1;
   }
 
   const version = pkg.version;
-  if (typeof version !== "string") {
-    console.error("Cargo.toml version is not a string");
+  if (typeof version !== "string" || version.length === 0) {
+    console.error(`::error::${PACKAGE_NAME} has no version in cargo metadata`);
     return 1;
   }
 

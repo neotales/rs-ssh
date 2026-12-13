@@ -58,13 +58,50 @@ jobs:
       - name: Package without publishing
         run: cargo publish -p neotales-ssh --dry-run --locked
 
+  # The dependencies that were resolved for the tagged commit, not whatever the
+  # lockfile resolves to today. A tag that is clean now but picks up an advisory
+  # later is caught by the daily audit workflow, not here.
+  audit:
+    name: audit tagged dependencies
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-audit
+
+      - name: Install audit tools
+        run: |
+          cargo install cargo-deny --version 0.20.2 --locked
+          cargo install cargo-audit --version 0.22.2 --locked
+
+      # `cargo audit` reads no config file. An advisory ignore lives in
+      # deny.toml with its reason and delete condition, and has to be repeated
+      # here as `--ignore RUSTSEC-XXXX-YYYY` for a crate that has one. This
+      # crate has none, so the command takes no flag. Do not add one to make a
+      # red build green.
+      - name: Check the lockfile against the advisory database
+        run: cargo audit
+
+      - name: Check advisories, licences, bans, and sources
+        run: cargo deny --locked check
+
   version:
     name: tag matches the crate version
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # check-tag-version.vts shells out to `cargo metadata`, so the pinned
+      # toolchain has to be installed before the script runs.
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-version
 
       - uses: ./.github/actions/setup-vjs
 
@@ -75,8 +112,8 @@ jobs:
 
   publish:
     name: publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, version]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, version, audit]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # No GitHub environment, deliberately. The trusted publisher stored on

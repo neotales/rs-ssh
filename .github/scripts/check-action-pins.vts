@@ -1,4 +1,4 @@
-import { exists, readDir, readTextFile } from "vael:fs";
+import { isNotFoundError, readdirSync, readTextFileSync, statSync } from "vael:fs";
 import { posix as path } from "vael:path";
 import process from "node:process";
 
@@ -9,10 +9,7 @@ function collectYamlFiles(rootDir: string): string[] {
   const files: string[] = [];
 
   function walk(dir: string): void {
-    const entries = readDir(dir).sort((a, b) =>
-      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-    );
-    for (const entry of entries) {
+    for (const entry of readdirSync(dir)) {
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory) {
         walk(fullPath);
@@ -25,9 +22,17 @@ function collectYamlFiles(rootDir: string): string[] {
     }
   }
 
-  if (exists(rootDir)) {
-    walk(rootDir);
+  try {
+    if (!statSync(rootDir).isDirectory) {
+      return files;
+    }
+  } catch (error) {
+    if (isNotFoundError(error)) {
+      return files;
+    }
+    throw error;
   }
+  walk(rootDir);
   return files.sort();
 }
 
@@ -42,7 +47,7 @@ function main(): number {
   let pins = 0;
 
   for (const filePath of files) {
-    const lines = readTextFile(filePath).replace(/\r\n/g, "\n").split("\n");
+    const lines = readTextFileSync(filePath).split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const number = i + 1;
       const match = USE_RE.exec(lines[i]!);

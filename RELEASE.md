@@ -79,8 +79,11 @@ at `~/work/rs/README.STYLE.md` and is not part of a crate.
    lockfile is what the scheduled audit checks.
 2. Push the commit.
 3. Tag it `vX.Y.Z` and push the tag.
-4. The workflow runs the checks, then `cargo publish -p neotales-ssh --dry-run --locked`, then publishes
-   with a token minted for that run.
+4. The workflow runs the checks, then audits the tagged lockfile with
+   `cargo deny --locked check` and `cargo audit`, then
+   `cargo publish -p neotales-ssh --dry-run --locked`, then publishes with a
+   token minted for that run. The `version` and `audit` jobs run only on a tag
+   push; the tag is what selects the dependency set they check.
 
 A manual run, `workflow_dispatch`, runs the checks and the dry run only. It
 never publishes, whatever branch it is started from.
@@ -104,6 +107,7 @@ cannot publish this crate later.
 | Symptom | Cause |
 | --- | --- |
 | `version` job: tag does not match `vX.Y.Z` | `Cargo.toml` version and the tag disagree. Delete the tag, fix, re-tag. |
+| `audit` job: advisory, licence, ban or source failure | The tagged lockfile matches an advisory or breaks `deny.toml`. Bump the dependency and re-tag. An advisory ignore belongs in `deny.toml` with its reason and delete condition, repeated as `--ignore` for `cargo audit`; do not add one to make a red run green. |
 | Publish job: OIDC exchange fails | The crate does not exist yet, or the trusted publisher does not match: wrong repository, wrong workflow filename, or an environment name that is set on one side and not the other. |
 | Publish job: version already uploaded | The version was published before, usually by the manual first release. Bump the version. |
 | Publish job: `cargo publish` rejects the token | Trusted Publishing Only mode is on and the crate has no trusted publisher configured. |
