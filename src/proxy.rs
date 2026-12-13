@@ -7,7 +7,6 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 
 use neotales_ssh::ClientDirectTcpip;
@@ -24,6 +23,18 @@ pub const PROXY_ORIGINATOR_ADDRESS: &str = "127.0.0.1";
 pub const PROXY_ORIGINATOR_PORT: u16 = 0;
 /// The maximum encoded byte length accepted for one jump or destination host.
 pub const MAX_PROXY_HOST_LENGTH: usize = 255;
+/// The maximum byte length accepted for a `ProxyCommand`, before and after expansion.
+pub const MAX_EXPANDED_PROXY_COMMAND_BYTES: usize = 4_096;
+
+/// Shell metacharacters that must never appear in a substituted `ProxyCommand` host or user.
+///
+/// A literal command template may contain these characters; only values that are
+/// substituted into it are restricted, because a command is intentionally handed
+/// to a caller-supplied opener or shell.
+const SHELL_METACHARACTERS: &[char] = &[
+    ';', '|', '&', '$', '`', '\'', '"', '\\', '<', '>', '(', ')', '{', '}', '[', ']', '*', '?',
+    '!', '~', '#',
+];
 
 /// A caller callback that opens a transport for an expanded `ProxyCommand`.
 ///
@@ -64,6 +75,9 @@ pub enum ProxyError {
     ChannelOpenRejected,
     /// A direct-tcpip stream received an invalid or out-of-order event.
     ChannelProtocol,
+    /// A `ProxyCommand` template, a substituted host or user, or the expanded
+    /// command was empty, unsafe, or oversized.
+    InvalidProxyCommand,
 }
 
 impl fmt::Display for ProxyError {
@@ -84,6 +98,9 @@ impl fmt::Display for ProxyError {
             Self::AuthenticationFailed => "SSH proxy user authentication failed",
             Self::ChannelOpenRejected => "SSH proxy direct-tcpip open was rejected",
             Self::ChannelProtocol => "SSH proxy direct-tcpip channel protocol failed",
+            Self::InvalidProxyCommand => {
+                "SSH ProxyCommand template, substitution, or expansion is unsafe or oversized"
+            }
         })
     }
 }
@@ -209,48 +226,93 @@ impl<'target> ProxyTarget<'target> {
 ///
 /// Expansion is a single left-to-right pass. Unknown escapes such as `%q` are
 /// preserved literally, and replacement text is never expanded recursively.
-#[must_use]
-pub fn expand_proxy_command(command: &str, host: &str, port: u16, user: &str) -> String {
+///
+/// The supplied `host` and `user` are validated with the same rules as
+/// [`JumpHost::new`]: a leading `-`, ASCII control characters, whitespace, and
+/// shell metacharacters are rejected, and a user may not contain `:`. The
+/// expanded result is capped at [`MAX_EXPANDED_PROXY_COMMAND_BYTES`]; a command
+/// that amplifies beyond it fails instead of growing without bound.
+///
+/// # Errors
+///
+/// Returns [`ProxyError::InvalidProxyCommand`] for an empty or control-character
+/// template, an unsafe substituted host or user, or an oversized expansion. The
+/// returned error never contains the command, host, or user text.
+pub fn expand_proxy_command(
+    command: &str,
+    host: &str,
+    port: u16,
+    user: &str,
+) -> Result<String, ProxyError> {
+    validate_proxy_command_text(command)?;
+    validate_host(host, ProxyError::InvalidProxyCommand)?;
+    validate_user(Some(user), ProxyError::InvalidProxyCommand)?;
+
     let mut expanded = String::with_capacity(command.len());
-    let mut characters = command.chars().peekable();
+    let mut characters = command.chars();
     while let Some(character) = characters.next() {
         if character != '%' {
-            expanded.push(character);
+            push_expanded_char(&mut expanded, character)?;
             continue;
         }
         let Some(escaped) = characters.next() else {
-            expanded.push('%');
+            push_expanded(&mut expanded, "%")?;
             break;
         };
         match escaped {
-            'h' => expanded.push_str(host),
-            'p' => {
-                let _ = write!(expanded, "{port}");
-            }
-            'r' => expanded.push_str(user),
-            '%' => expanded.push('%'),
+            'h' => push_expanded(&mut expanded, host)?,
+            'p' => push_expanded(&mut expanded, &port.to_string())?,
+            'r' => push_expanded(&mut expanded, user)?,
+            '%' => push_expanded(&mut expanded, "%")?,
             other => {
-                expanded.push('%');
-                expanded.push(other);
+                push_expanded(&mut expanded, "%")?;
+                push_expanded_char(&mut expanded, other)?;
             }
         }
     }
-    expanded
+    Ok(expanded)
+}
+
+/// Appends one expansion piece while enforcing the expanded command byte cap.
+fn push_expanded(expanded: &mut String, piece: &str) -> Result<(), ProxyError> {
+    if expanded.len().saturating_add(piece.len()) > MAX_EXPANDED_PROXY_COMMAND_BYTES {
+        return Err(ProxyError::InvalidProxyCommand);
+    }
+    expanded.push_str(piece);
+    Ok(())
+}
+
+/// Appends one literal character while enforcing the expanded command byte cap.
+fn push_expanded_char(expanded: &mut String, character: char) -> Result<(), ProxyError> {
+    if expanded.len().saturating_add(character.len_utf8()) > MAX_EXPANDED_PROXY_COMMAND_BYTES {
+        return Err(ProxyError::InvalidProxyCommand);
+    }
+    expanded.push(character);
+    Ok(())
+}
+
+/// Rejects an empty, control-character, or oversized `ProxyCommand` template.
+fn validate_proxy_command_text(command: &str) -> Result<(), ProxyError> {
+    if command.trim().is_empty()
+        || command.len() > MAX_EXPANDED_PROXY_COMMAND_BYTES
+        || command
+            .chars()
+            .any(|character| character.is_ascii_control())
+    {
+        return Err(ProxyError::InvalidProxyCommand);
+    }
+    Ok(())
 }
 
 /// Explicitly starts a resolved proxy command without invoking a shell.
 /// The command string must be executable plus whitespace-separated arguments.
 ///
 /// # Errors
-/// Returns an I/O error if the command is empty, oversized, or cannot be spawned.
+/// Returns an I/O error if the command is empty, contains an ASCII control
+/// character, is oversized, or cannot be spawned.
 #[cfg(unix)]
 pub fn spawn_proxy_command(command: &str) -> io::Result<std::process::Child> {
-    if command.len() > 4096 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "proxy command exceeds limit",
-        ));
-    }
+    validate_spawn_command(command)?;
     let mut words = command.split_whitespace();
     let executable = words
         .next()
@@ -261,6 +323,23 @@ pub fn spawn_proxy_command(command: &str) -> io::Result<std::process::Child> {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     process.spawn()
+}
+
+/// Rejects an empty, control-character, or oversized command before spawning.
+#[cfg(unix)]
+fn validate_spawn_command(command: &str) -> io::Result<()> {
+    if command.trim().is_empty()
+        || command.len() > MAX_EXPANDED_PROXY_COMMAND_BYTES
+        || command
+            .chars()
+            .any(|character| character.is_ascii_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid proxy command",
+        ));
+    }
+    Ok(())
 }
 
 /// Explicitly starts a resolved command using the caller's POSIX-compatible shell.
@@ -279,12 +358,7 @@ pub fn spawn_proxy_command_shell(
     shell: impl AsRef<std::path::Path>,
     command: &str,
 ) -> io::Result<std::process::Child> {
-    if command.trim().is_empty() || command.len() > 4096 || command.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid proxy shell command",
-        ));
-    }
+    validate_spawn_command(command)?;
     std::process::Command::new(shell.as_ref())
         .arg("-c")
         .arg(command)
@@ -623,8 +697,10 @@ impl Write for DirectTcpipStream<'_> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let mut written = 0_usize;
-        while written < bytes.len() {
+        // `Write::write` reports one bounded admission, not the whole buffer.
+        // The remote window or maximum packet size can make that less than
+        // `bytes.len()`; `write_all` and callers own the retry loop.
+        loop {
             let state = self.state().map_err(io::Error::other)?;
             let remote_window = usize::try_from(state.remote_window())
                 .map_err(|_error| io::Error::other(ProxyError::ChannelProtocol))?;
@@ -633,17 +709,15 @@ impl Write for DirectTcpipStream<'_> {
             if remote_maximum == 0 {
                 return Err(io::Error::other(ProxyError::ChannelProtocol));
             }
-            let available = bytes.len() - written;
-            let count = available.min(remote_maximum).min(remote_window);
+            let count = bytes.len().min(remote_maximum).min(remote_window);
             if count == 0 {
+                // No credit is currently available. Handling one event may
+                // grant some (a window adjustment) or carry inbound data.
                 self.dispatch_write_event()?;
                 continue;
             }
-            let end = written
-                .checked_add(count)
-                .ok_or_else(|| io::Error::other(ProxyError::ChannelProtocol))?;
             let payload = bytes
-                .get(written..end)
+                .get(..count)
                 .ok_or_else(|| io::Error::other(ProxyError::ChannelProtocol))?;
             let sent = self
                 .channels
@@ -652,9 +726,8 @@ impl Write for DirectTcpipStream<'_> {
             if sent != count {
                 return Err(io::Error::other(ProxyError::ChannelProtocol));
             }
-            written = end;
+            return Ok(count);
         }
-        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -700,7 +773,7 @@ where
         let Some(opener) = open_proxy_command else {
             return Err(ProxyError::ProxyCommandUnsupported);
         };
-        let expanded = expand_proxy_command(command, target.host(), target.port(), target.user());
+        let expanded = expand_proxy_command(command, target.host(), target.port(), target.user())?;
         let stream = opener(&expanded).map_err(|_error| ProxyError::ProxyCommandOpenFailed)?;
         return connect_destination(
             client_config,
@@ -874,23 +947,39 @@ fn validate_user(user: Option<&str>, error: ProxyError) -> Result<(), ProxyError
     let Some(user) = user else {
         return Ok(());
     };
-    if user.is_empty() || user.contains('@') || contains_forbidden(user) {
+    if user.is_empty()
+        || user.contains('@')
+        || user.starts_with('-')
+        || contains_forbidden(user, false)
+    {
         return Err(error);
     }
     Ok(())
 }
 
 fn validate_host(host: &str, error: ProxyError) -> Result<(), ProxyError> {
-    if host.is_empty() || host.len() > MAX_PROXY_HOST_LENGTH || contains_forbidden(host) {
+    if host.is_empty()
+        || host.len() > MAX_PROXY_HOST_LENGTH
+        || host.starts_with('-')
+        || contains_forbidden(host, true)
+    {
         return Err(error);
     }
     Ok(())
 }
 
-fn contains_forbidden(value: &str) -> bool {
-    value
-        .chars()
-        .any(|character| character == '\0' || character.is_whitespace())
+/// Returns whether a substituted user or host contains a character that could
+/// break out of a command template or be read as a CLI option.
+///
+/// `allow_colon` is set only for hosts, where `:` is required by numeric IPv6
+/// literals and `host:port` items.
+fn contains_forbidden(value: &str, allow_colon: bool) -> bool {
+    value.chars().any(|character| {
+        character.is_ascii_control()
+            || character.is_whitespace()
+            || (!allow_colon && character == ':')
+            || SHELL_METACHARACTERS.contains(&character)
+    })
 }
 
 fn validate_destination(target: &ProxyTarget<'_>) -> Result<(), ProxyError> {
@@ -898,8 +987,76 @@ fn validate_destination(target: &ProxyTarget<'_>) -> Result<(), ProxyError> {
         return Err(ProxyError::InvalidDestination);
     }
     validate_host(target.host(), ProxyError::InvalidDestination)?;
-    if target.user().is_empty() || contains_forbidden(target.user()) {
-        return Err(ProxyError::InvalidDestination);
-    }
+    validate_user(Some(target.user()), ProxyError::InvalidDestination)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neotales_ssh::Writer;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    struct Peer {
+        incoming: Rc<RefCell<VecDeque<Vec<u8>>>>,
+        outgoing: Rc<RefCell<Vec<Vec<u8>>>>,
+    }
+
+    impl ChannelTransport for Peer {
+        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
+            self.incoming.borrow_mut().pop_front().ok_or(())
+        }
+
+        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+            self.outgoing.borrow_mut().push(payload.to_vec());
+            Ok(())
+        }
+    }
+
+    fn window_adjustment(channel: u32, bytes: u32) -> Vec<u8> {
+        let mut writer = Writer::new();
+        writer.write_byte(93);
+        writer.write_uint32(channel);
+        writer.write_uint32(bytes);
+        writer.into_bytes()
+    }
+
+    #[test]
+    fn direct_tcpip_write_reports_partial_chunk_progress() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let incoming = Rc::new(RefCell::new(VecDeque::new()));
+        let outgoing = Rc::new(RefCell::new(Vec::new()));
+        let mut confirmation = Writer::new();
+        confirmation.write_byte(91);
+        confirmation.write_uint32(0);
+        confirmation.write_uint32(42);
+        confirmation.write_uint32(4);
+        confirmation.write_uint32(4);
+        incoming.borrow_mut().push_back(confirmation.into_bytes());
+
+        let peer = Peer {
+            incoming: Rc::clone(&incoming),
+            outgoing: Rc::clone(&outgoing),
+        };
+        let mut stream = DirectTcpipStream::open(OwnedChannelTransport::new(peer), "host", 22)?;
+
+        // The remote window and maximum packet size are both 4 bytes, so one
+        // write admits exactly one chunk instead of looping over the buffer.
+        assert_eq!(stream.write(b"abcdefghij")?, 4);
+        incoming.borrow_mut().push_back(window_adjustment(0, 4));
+        assert_eq!(stream.write(b"ghij")?, 4);
+        incoming.borrow_mut().push_back(window_adjustment(0, 4));
+        assert_eq!(stream.write(b"ij")?, 2);
+
+        let sent: usize = outgoing
+            .borrow()
+            .iter()
+            .filter(|payload| payload.first() == Some(&94))
+            .map(|payload| payload.len().saturating_sub(9))
+            .sum();
+        assert_eq!(sent, 10);
+        Ok(())
+    }
 }

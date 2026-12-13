@@ -8,11 +8,12 @@
 #[path = "../src/ssh_config.rs"]
 mod ssh_config;
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ssh_config::{SshConfigError, parse};
+use ssh_config::{ProxyHop, ResolvedProxyRoute, SshConfig, SshConfigError, parse};
 
 #[test]
 fn resolved_algorithm_keywords_build_a_narrowed_implemented_only_proposal()
@@ -198,5 +199,199 @@ fn scalar_and_accumulative_keywords_keep_the_required_order() -> Result<(), Box<
     assert_eq!(resolved.certificate_files, ["cert-a", "cert-b"]);
     assert_eq!(resolved.send_env, ["LANG", "LC_*"]);
     assert_eq!(resolved.set_env, ["MODE=test"]);
+    Ok(())
+}
+
+#[test]
+fn proxy_token_expansion_rejects_shell_and_option_injection() -> Result<(), Box<dyn Error>> {
+    for host in [
+        "a';id;'",
+        "$(id)",
+        "`id`",
+        "-oProxyCommand=evil",
+        "a b",
+        "a\nb",
+        "a\0b",
+    ] {
+        let command = parse("Host *\n  ProxyCommand helper %h\n")?;
+        assert_eq!(
+            command.resolve(host, "user"),
+            Err(SshConfigError::InvalidToken),
+            "ProxyCommand %h accepted an unsafe host: {host:?}"
+        );
+
+        let jump = parse("Host *\n  ProxyJump %h\n")?;
+        assert_eq!(
+            jump.resolve(host, "user"),
+            Err(SshConfigError::InvalidToken),
+            "ProxyJump %h accepted an unsafe host: {host:?}"
+        );
+
+        let original = parse("Host *\n  ProxyCommand helper %n\n")?;
+        assert_eq!(
+            original.resolve(host, "user"),
+            Err(SshConfigError::InvalidToken),
+            "ProxyCommand %n accepted an unsafe original host: {host:?}"
+        );
+    }
+
+    let user = parse("Host *\n  User $(id)\n  ProxyCommand helper %r\n")?;
+    assert_eq!(
+        user.resolve("host", "default"),
+        Err(SshConfigError::InvalidToken)
+    );
+    let user_colon = parse("Host *\n  User a:b\n  ProxyJump %r@jump\n")?;
+    assert_eq!(
+        user_colon.resolve("host", "default"),
+        Err(SshConfigError::InvalidToken)
+    );
+    Ok(())
+}
+
+#[test]
+fn proxy_token_expansion_caps_amplified_output() -> Result<(), Box<dyn Error>> {
+    let config = parse("Host *\n  ProxyCommand helper %h\n")?;
+    let oversized_host = "a".repeat(ssh_config::MAX_EXPANDED_TOKEN_BYTES + 1);
+    assert_eq!(
+        config.resolve(&oversized_host, "user"),
+        Err(SshConfigError::InvalidToken)
+    );
+
+    let amplifying = format!("Host *\n  ProxyCommand {}\n", "helper %h ".repeat(1024));
+    let config = parse(&amplifying)?;
+    assert_eq!(
+        config.resolve(&"a".repeat(256), "user"),
+        Err(SshConfigError::InvalidToken)
+    );
+    Ok(())
+}
+
+#[test]
+fn include_restores_host_scope_and_ignores_inline_comments() -> Result<(), Box<dyn Error>> {
+    let requested = RefCell::new(Vec::<String>::new());
+    let recorder = &requested;
+    let mut loader = move |name: &str| {
+        recorder.borrow_mut().push(name.to_owned());
+        Ok("Host *\n  Port 2200\n".to_owned())
+    };
+    let config = SshConfig::parse_with_loader(
+        "Host app\n  Include inc.conf # a comment, not a filename\n  IdentityFile after-include\n",
+        &mut loader,
+    )?;
+
+    assert_eq!(*requested.borrow(), ["inc.conf"]);
+    let app = config.resolve("app", "default")?;
+    assert_eq!(app.identity_files, ["after-include"]);
+    assert_eq!(app.port, 2200);
+
+    let other = config.resolve("other", "default")?;
+    assert_eq!(
+        other.identity_files,
+        Vec::<String>::new(),
+        "a parent line after Include leaked into the included Host * stanza"
+    );
+    assert_eq!(
+        other.port, 22,
+        "an included Host * applied outside its enclosing Host block"
+    );
+    Ok(())
+}
+
+#[test]
+fn include_inside_stanza_only_applies_when_enclosing_stanza_matches() -> Result<(), Box<dyn Error>>
+{
+    let mut loader = |_name: &str| Ok("IdentityFile included\n".to_owned());
+    let config = SshConfig::parse_with_loader("Host app\n  Include inc.conf\n", &mut loader)?;
+
+    assert_eq!(
+        config.resolve("app", "default")?.identity_files,
+        ["included"]
+    );
+    assert_eq!(
+        config.resolve("other", "default")?.identity_files,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+#[test]
+fn oversized_configurations_and_expansions_fail_closed() {
+    let oversized_document = "#".repeat(ssh_config::MAX_CONFIG_FILE_BYTES + 1);
+    assert_eq!(
+        parse(&oversized_document),
+        Err(SshConfigError::InvalidInclude)
+    );
+
+    let mut oversized_include = |_name: &str| Ok("#".repeat(ssh_config::MAX_CONFIG_FILE_BYTES + 1));
+    assert_eq!(
+        SshConfig::parse_with_loader("Include big\n", &mut oversized_include),
+        Err(SshConfigError::InvalidInclude)
+    );
+
+    let mut aggregate = |_name: &str| Ok("#".repeat(600_000));
+    assert_eq!(
+        SshConfig::parse_with_loader("Include a\nInclude b\n", &mut aggregate),
+        Err(SshConfigError::InvalidInclude)
+    );
+
+    let too_many_directives = "Host *\n".repeat(ssh_config::MAX_CONFIG_DIRECTIVES + 1);
+    assert_eq!(
+        parse(&too_many_directives),
+        Err(SshConfigError::InvalidInclude)
+    );
+}
+
+#[test]
+fn directory_loader_rejects_an_oversized_file() -> Result<(), Box<dyn Error>> {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let base = std::env::temp_dir().join(format!("ssh-config-oversized-{unique}"));
+    fs::create_dir_all(&base)?;
+    fs::write(
+        base.join("big.conf"),
+        "#".repeat(ssh_config::MAX_CONFIG_FILE_BYTES + 1),
+    )?;
+
+    let mut loader = ssh_config::directory_include_loader(&base);
+    assert_eq!(
+        SshConfig::parse_with_loader("Include big.conf\n", &mut loader),
+        Err(SshConfigError::InvalidInclude)
+    );
+    drop(loader);
+    fs::remove_dir_all(base)?;
+    Ok(())
+}
+
+#[test]
+fn proxy_route_is_typed_and_command_wins_over_jump() -> Result<(), Box<dyn Error>> {
+    let direct = parse("Host app\n  User deploy\n")?.resolve("app", "default")?;
+    assert_eq!(direct.proxy_route(), ResolvedProxyRoute::Direct);
+
+    let jump = parse("Host app\n  ProxyJump alice@first:2200,[2001:db8::1]\n")?
+        .resolve("app", "default")?;
+    assert_eq!(
+        jump.proxy_route(),
+        ResolvedProxyRoute::Jump(vec![
+            ProxyHop {
+                user: Some("alice".to_owned()),
+                host: "first".to_owned(),
+                port: 2200,
+            },
+            ProxyHop {
+                user: None,
+                host: "2001:db8::1".to_owned(),
+                port: 22,
+            },
+        ])
+    );
+
+    let command = parse("Host app\n  ProxyJump first\n  ProxyCommand helper %h\n")?
+        .resolve("app", "default")?;
+    assert_eq!(
+        command.proxy_route(),
+        ResolvedProxyRoute::Command("helper app".to_owned())
+    );
+
+    let invalid = parse("Host app\n  ProxyJump -oProxyCommand=evil\n")?.resolve("app", "default");
+    assert_eq!(invalid, Err(SshConfigError::InvalidProxyRoute));
     Ok(())
 }

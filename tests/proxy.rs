@@ -161,14 +161,75 @@ fn jump_list_parser_accepts_documented_forms_and_rejects_unsafe_items()
 }
 
 #[test]
-fn proxy_command_expansion_is_single_pass_and_limited() {
+fn proxy_command_expansion_is_single_pass_and_rejects_injection() {
     assert_eq!(
-        proxy::expand_proxy_command("helper %r@%h:%p %% %q %h%", "2001:db8::5", 2222, "alice",),
-        "helper alice@2001:db8::5:2222 % %q 2001:db8::5%"
+        proxy::expand_proxy_command("helper %r@%h:%p %% %q %h%", "2001:db8::5", 2222, "alice",)
+            .as_deref(),
+        Ok("helper alice@2001:db8::5:2222 % %q 2001:db8::5%")
     );
     assert_eq!(
-        proxy::expand_proxy_command("literal", "host", 22, "user"),
-        "literal"
+        proxy::expand_proxy_command("literal", "host", 22, "user").as_deref(),
+        Ok("literal")
+    );
+
+    for (host, user) in [
+        ("a';id;'", "alice"),
+        ("$(id)", "alice"),
+        ("`id`", "alice"),
+        ("a;id;#", "alice"),
+        ("-oProxyCommand=evil", "alice"),
+        ("host", "-oProxyCommand=evil"),
+        ("host name", "alice"),
+        ("ho\nst", "alice"),
+        ("ho\0st", "alice"),
+        ("host", "ali\nce"),
+        ("host", "ali:ce"),
+    ] {
+        assert_eq!(
+            proxy::expand_proxy_command("helper %h %r", host, 22, user),
+            Err(ProxyError::InvalidProxyCommand),
+            "unsafe substitution was accepted: host={host:?} user={user:?}"
+        );
+    }
+
+    let amplifying = "%h".repeat(64);
+    let long_host = "a".repeat(proxy::MAX_PROXY_HOST_LENGTH);
+    assert_eq!(
+        proxy::expand_proxy_command(&amplifying, &long_host, 22, "user"),
+        Err(ProxyError::InvalidProxyCommand)
+    );
+    assert_eq!(
+        proxy::expand_proxy_command(
+            &"x".repeat(proxy::MAX_EXPANDED_PROXY_COMMAND_BYTES + 1),
+            "host",
+            22,
+            "user"
+        ),
+        Err(ProxyError::InvalidProxyCommand)
+    );
+    assert_eq!(
+        proxy::expand_proxy_command("command\nnext", "host", 22, "user"),
+        Err(ProxyError::InvalidProxyCommand)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn proxy_command_spawn_rejects_empty_control_and_oversized_commands() {
+    assert!(proxy::spawn_proxy_command(" ").is_err());
+    assert!(proxy::spawn_proxy_command("cat\nmore").is_err());
+    assert!(
+        proxy::spawn_proxy_command(&"x".repeat(proxy::MAX_EXPANDED_PROXY_COMMAND_BYTES + 1))
+            .is_err()
+    );
+    assert!(proxy::spawn_proxy_command_shell("/bin/sh", "").is_err());
+    assert!(proxy::spawn_proxy_command_shell("/bin/sh", "printf\nx").is_err());
+    assert!(
+        proxy::spawn_proxy_command_shell(
+            "/bin/sh",
+            &"x".repeat(proxy::MAX_EXPANDED_PROXY_COMMAND_BYTES + 1)
+        )
+        .is_err()
     );
 }
 
