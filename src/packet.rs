@@ -251,71 +251,6 @@ pub fn build_packet_with_source_default(
     build_packet_with_source(payload, DEFAULT_BLOCK_SIZE, padding_source)
 }
 
-/// Builds an unencrypted packet using [`DEFAULT_BLOCK_SIZE`].
-///
-/// This longer name is provided for callers that prefer an explicit
-/// default-block-size operation.
-///
-/// # Errors
-///
-/// Returns the same errors as [`build_packet`].
-pub fn build_packet_with_default_block_size<F>(
-    payload: &[u8],
-    padding_source: F,
-) -> Result<Vec<u8>, Error>
-where
-    F: FnMut(&mut [u8]),
-{
-    build_packet_default(payload, padding_source)
-}
-
-/// Alias for [`build_packet`] using the explicit-block-size signature.
-///
-/// # Errors
-///
-/// Returns the same errors as [`build_packet`].
-pub fn encode_packet<F>(
-    payload: &[u8],
-    block_size: usize,
-    padding_source: F,
-) -> Result<Vec<u8>, Error>
-where
-    F: FnMut(&mut [u8]),
-{
-    build_packet(payload, block_size, padding_source)
-}
-
-/// Encodes a packet with an explicit block size and a [`PaddingSource`].
-///
-/// # Errors
-///
-/// Returns the same errors as [`build_packet_with_source`].
-pub fn encode_packet_with_source(
-    payload: &[u8],
-    block_size: usize,
-    padding_source: impl PaddingSource,
-) -> Result<Vec<u8>, Error> {
-    build_packet_with_source(payload, block_size, padding_source)
-}
-
-/// Builds and decodes one exact packet, primarily useful for validating a
-/// newly constructed packet body.
-///
-/// # Errors
-///
-/// Returns any error returned by packet construction or decoding.
-pub fn round_trip_packet<F>(
-    payload: &[u8],
-    block_size: usize,
-    padding_source: F,
-) -> Result<Packet, Error>
-where
-    F: FnMut(&mut [u8]),
-{
-    let encoded = build_packet(payload, block_size, padding_source)?;
-    decode_packet(&encoded, block_size)
-}
-
 /// Decodes one exact unencrypted SSH packet from `input`.
 ///
 /// The input must contain the four-byte packet length and exactly one packet
@@ -398,15 +333,6 @@ pub fn decode_packet_default(input: &[u8]) -> Result<Packet, Error> {
 /// Returns the same errors as [`decode_packet_prefix`].
 pub fn decode_packet_prefix_default(input: &[u8]) -> Result<(Packet, usize), Error> {
     decode_packet_prefix(input, DEFAULT_BLOCK_SIZE)
-}
-
-/// Alias for [`decode_packet`].
-///
-/// # Errors
-///
-/// Returns the same errors as [`decode_packet`].
-pub fn parse_packet(input: &[u8], block_size: usize) -> Result<Packet, Error> {
-    decode_packet(input, block_size)
 }
 
 fn validate_block_size(block_size: usize) -> Result<(), Error> {

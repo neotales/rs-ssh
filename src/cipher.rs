@@ -70,6 +70,7 @@ type GcmTag = aes_gcm::Tag<aes::cipher::consts::U16>;
 /// Error values never contain key material, packet bytes, sequence numbers,
 /// algorithm names, or other attacker-controlled input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PacketProtectionError {
     /// The encryption and integrity names do not form a supported suite.
     UnsupportedSuite,
@@ -1647,12 +1648,16 @@ fn decompress_if_selected(
 }
 
 #[cfg(feature = "compression")]
+#[allow(unreachable_patterns)]
 fn map_compression_error(error: CompressionError) -> PacketProtectionError {
     match error {
         CompressionError::LimitExceeded => PacketProtectionError::LimitExceeded,
         CompressionError::InvalidStream | CompressionError::CompressionFailed => {
             PacketProtectionError::InvalidCompression
         }
+        // `CompressionError` is `#[non_exhaustive]`; this arm covers future
+        // variants when this file is compiled as an external consumer.
+        _ => PacketProtectionError::InvalidCompression,
     }
 }
 

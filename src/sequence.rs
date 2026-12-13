@@ -84,6 +84,7 @@ pub(crate) type PacketDirection = Direction;
 /// Errors contain no packet bytes, algorithm names, or other attacker-
 /// controlled values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SequenceError {
     /// A sequence commit would wrap the 32-bit packet counter.
     CounterExhausted,

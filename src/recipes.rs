@@ -1876,10 +1876,11 @@ mod tests {
     use super::*;
     use crate::Writer;
     use crate::channel::{
-        INITIAL_CHANNEL_WINDOW, MAX_CHANNEL_PACKET_SIZE, SSH_MSG_CHANNEL_CLOSE,
-        SSH_MSG_CHANNEL_DATA, SSH_MSG_CHANNEL_EOF, SSH_MSG_CHANNEL_EXTENDED_DATA,
-        SSH_MSG_CHANNEL_FAILURE, SSH_MSG_CHANNEL_OPEN, SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
-        SSH_MSG_CHANNEL_REQUEST, SSH_MSG_CHANNEL_SUCCESS, SSH_MSG_CHANNEL_WINDOW_ADJUST,
+        ChannelTransportError, INITIAL_CHANNEL_WINDOW, MAX_CHANNEL_PACKET_SIZE,
+        SSH_MSG_CHANNEL_CLOSE, SSH_MSG_CHANNEL_DATA, SSH_MSG_CHANNEL_EOF,
+        SSH_MSG_CHANNEL_EXTENDED_DATA, SSH_MSG_CHANNEL_FAILURE, SSH_MSG_CHANNEL_OPEN,
+        SSH_MSG_CHANNEL_OPEN_CONFIRMATION, SSH_MSG_CHANNEL_REQUEST, SSH_MSG_CHANNEL_SUCCESS,
+        SSH_MSG_CHANNEL_WINDOW_ADJUST,
     };
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1985,11 +1986,13 @@ mod tests {
     }
 
     impl ChannelTransport for Peer {
-        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-            self.incoming.pop_front().ok_or(())
+        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+            self.incoming
+                .pop_front()
+                .ok_or(ChannelTransportError::closed())
         }
 
-        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
             self.outgoing.push(payload.to_vec());
             Ok(())
         }
@@ -2520,7 +2523,8 @@ mod tests {
         }
 
         impl ChannelTransport for RejectingPeer {
-            fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
+            fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+                let closed = ChannelTransportError::closed;
                 match self.served % 3 {
                     0 => {
                         let open = self
@@ -2528,16 +2532,17 @@ mod tests {
                             .iter()
                             .rev()
                             .find(|packet| packet.first() == Some(&SSH_MSG_CHANNEL_OPEN))
-                            .ok_or(())?;
+                            .ok_or_else(closed)?;
                         // OPEN payload: opcode, channel-type string, sender channel.
                         let name_length =
-                            u32::from_be_bytes(open[1..5].try_into().map_err(|_| ())?) as usize;
+                            u32::from_be_bytes(open[1..5].try_into().map_err(|_| closed())?)
+                                as usize;
                         let sender = 5usize.saturating_add(name_length);
                         let channel: [u8; 4] = open
                             .get(sender..sender.saturating_add(4))
-                            .ok_or(())?
+                            .ok_or_else(closed)?
                             .try_into()
-                            .map_err(|_| ())?;
+                            .map_err(|_| closed())?;
                         self.channel = u32::from_be_bytes(channel);
                         self.served += 1;
                         Ok(opened(self.channel, 42))
@@ -2553,7 +2558,10 @@ mod tests {
                 }
             }
 
-            fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+            fn write_channel_payload(
+                &mut self,
+                payload: &[u8],
+            ) -> Result<(), ChannelTransportError> {
                 self.outgoing.push(payload.to_vec());
                 Ok(())
             }
@@ -2586,7 +2594,7 @@ mod tests {
         assert!(
             matches!(
                 error,
-                ClientError::Session(SessionError::Channel(ChannelError::Transport))
+                ClientError::Session(SessionError::Channel(ChannelError::Transport(_)))
             ),
             "{error:?}"
         );

@@ -39,6 +39,7 @@ const SHELL_METACHARACTERS: &[char] = &[
 /// Error values intentionally do not contain configuration text.  This keeps
 /// diagnostics bounded even when a caller parses an untrusted document.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SshConfigError {
     /// A non-empty line could not be separated into a keyword and value.
     MalformedLine,
@@ -459,6 +460,7 @@ pub struct ProxyHop {
 /// fields remain the expanded configuration text; this type is the validated,
 /// typed form that a transport can act on.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ResolvedProxyRoute {
     /// Dial the destination directly.
     Direct,
@@ -476,6 +478,7 @@ pub enum ResolvedProxyRoute {
 /// Paths remain literal text except for the explicitly supported percent
 /// tokens; in particular, a leading `~` is not expanded.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ResolvedConfig {
     /// The original host supplied to [`SshConfig::resolve`].
     pub original_host: String,

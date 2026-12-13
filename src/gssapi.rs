@@ -63,6 +63,7 @@ pub const MAX_GSSAPI_TOKEN_EXCHANGES: usize = MAX_GSSAPI_EXCHANGES;
 /// Error values never contain mechanism identifiers, token bytes, callback
 /// errors, or panic payloads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum GssapiError {
     /// The primitive SSH wire value was truncated or otherwise malformed.
     Wire(WireError),

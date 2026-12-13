@@ -63,6 +63,7 @@ const MAX_RSA_MODULUS_BITS: usize = 8192;
 /// scalar, comment, or decrypted data.  Both formatting implementations use
 /// only fixed diagnostic text.
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum OpenSshKeyError {
     /// The file did not begin with the exact OpenSSH v1 magic.
     InvalidMagic,
@@ -154,24 +155,12 @@ impl fmt::Display for OpenSshKeyError {
 
 impl std::error::Error for OpenSshKeyError {}
 
-/// Compatibility name for [`OpenSshKeyError`].
-pub type Error = OpenSshKeyError;
-
-/// Compatibility name for [`OpenSshKeyError`].
-pub type ParseError = OpenSshKeyError;
-
-/// Compatibility name for [`OpenSshKeyError`].
-pub type OpenSshPrivateKeyError = OpenSshKeyError;
-
-/// Compatibility name for [`OpenSshKeyError`].
-#[allow(clippy::upper_case_acronyms)]
-pub type OpenSSHKeyError = OpenSshKeyError;
-
 /// One parsed private key from an `openssh-key-v1` file.
 ///
 /// The `Ed25519` and `Rsa` variants expose the exact SSH public-key blob and
 /// the raw comment bytes.  Private components are zeroizing values and are
 /// redacted from this type's debug representation.
+#[non_exhaustive]
 pub enum OpenSshPrivateKey {
     /// An Ed25519 seed and its matching SSH public-key blob.
     Ed25519 {
@@ -357,19 +346,6 @@ impl fmt::Debug for OpenSshPrivateKey {
     }
 }
 
-/// Compatibility name for [`OpenSshPrivateKey`].
-pub type PrivateKey = OpenSshPrivateKey;
-
-/// Compatibility name for [`OpenSshPrivateKey`].
-pub type ParsedPrivateKey = OpenSshPrivateKey;
-
-/// Compatibility name for [`OpenSshPrivateKey`].
-pub type OpenSshKey = OpenSshPrivateKey;
-
-/// Compatibility name for [`OpenSshPrivateKey`].
-#[allow(clippy::upper_case_acronyms)]
-pub type OpenSSHPrivateKey = OpenSshPrivateKey;
-
 /// Parses one binary `openssh-key-v1` private-key file.
 ///
 /// The input is the decoded binary container, not a PEM armor wrapper.  Only
@@ -467,48 +443,6 @@ pub fn parse_openssh_private_key(
         public_material,
         public_blob,
     )
-}
-
-/// Parses one binary OpenSSH private-key file.
-///
-/// This is a short compatibility spelling of
-/// [`parse_openssh_private_key`].
-///
-/// # Errors
-///
-/// Returns the same errors as [`parse_openssh_private_key`].
-pub fn parse_private_key(
-    bytes: &[u8],
-    passphrase: &mut [u8],
-) -> Result<OpenSshPrivateKey, OpenSshKeyError> {
-    parse_openssh_private_key(bytes, passphrase)
-}
-
-/// Parses one binary OpenSSH private-key file.
-///
-/// This is a short compatibility spelling of
-/// [`parse_openssh_private_key`].
-///
-/// # Errors
-///
-/// Returns the same errors as [`parse_openssh_private_key`].
-pub fn parse_openssh_key(
-    bytes: &[u8],
-    passphrase: &mut [u8],
-) -> Result<OpenSshPrivateKey, OpenSshKeyError> {
-    parse_openssh_private_key(bytes, passphrase)
-}
-
-/// Parses one binary OpenSSH private-key file.
-///
-/// This is a short compatibility spelling of
-/// [`parse_openssh_private_key`].
-///
-/// # Errors
-///
-/// Returns the same errors as [`parse_openssh_private_key`].
-pub fn parse(bytes: &[u8], passphrase: &mut [u8]) -> Result<OpenSshPrivateKey, OpenSshKeyError> {
-    parse_openssh_private_key(bytes, passphrase)
 }
 
 #[derive(Clone, Copy)]

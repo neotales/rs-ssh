@@ -7,6 +7,7 @@ use std::fmt;
 /// Error values intentionally contain no input bytes, names, payloads, or
 /// other material from a packet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// The input ended before a complete wire value could be read.
     Truncated,

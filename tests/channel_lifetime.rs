@@ -41,8 +41,8 @@ use std::rc::Rc;
 use neotales_ssh::Writer;
 use neotales_ssh::channel::{
     ChannelConnection, ChannelError, ChannelEvent, ChannelId, ChannelTransport,
-    SSH_MSG_CHANNEL_CLOSE, SSH_MSG_CHANNEL_DATA, SSH_MSG_CHANNEL_EOF, SSH_MSG_CHANNEL_OPEN,
-    SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
+    ChannelTransportError, SSH_MSG_CHANNEL_CLOSE, SSH_MSG_CHANNEL_DATA, SSH_MSG_CHANNEL_EOF,
+    SSH_MSG_CHANNEL_OPEN, SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
 };
 
 /// One channel endpoint over a queue of payloads a test fills by hand.
@@ -75,16 +75,20 @@ impl End {
 }
 
 impl ChannelTransport for End {
-    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
         self.inner.sent.borrow_mut().push(payload.to_vec());
         Ok(())
     }
 
-    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
+    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
         // An empty queue means the test asked for a payload that was never
         // queued. Fabricating one would hide a dispatch bug, so this is a
         // distinct failure the assertions below cannot mistake for data.
-        self.inner.inbound.borrow_mut().pop_front().ok_or(())
+        self.inner
+            .inbound
+            .borrow_mut()
+            .pop_front()
+            .ok_or(ChannelTransportError::closed())
     }
 }
 

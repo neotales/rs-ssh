@@ -18,6 +18,7 @@ use std::sync::{Arc, Weak};
 
 use crate::channel::{
     ChannelConnection, ChannelError, ChannelEvent, ChannelId, ChannelOpenRequest, ChannelTransport,
+    ChannelTransportError,
 };
 use crate::direct_tcpip::{DIRECT_TCPIP_CHANNEL_TYPE, DirectTcpipTuple};
 use crate::tcpip_forward::{
@@ -151,7 +152,9 @@ impl ReverseListener {
             connection
                 .transport_mut()
                 .write_channel_payload(&response.encode().map_err(protocol_error)?)
-                .map_err(|()| channel_error(ChannelError::Transport))?;
+                .map_err(|_| {
+                    channel_error(ChannelError::Transport(ChannelTransportError::failed()))
+                })?;
         }
         Ok(true)
     }
@@ -599,13 +602,16 @@ mod tests {
     }
 
     impl ChannelTransport for MemoryTransport {
-        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
             self.outgoing.borrow_mut().push_back(payload.to_vec());
             Ok(())
         }
 
-        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-            self.incoming.borrow_mut().pop_front().ok_or(())
+        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+            self.incoming
+                .borrow_mut()
+                .pop_front()
+                .ok_or(ChannelTransportError::closed())
         }
     }
 
@@ -972,7 +978,7 @@ mod tests {
         client
             .transport_mut()
             .write_channel_payload(&request)
-            .map_err(|()| "request write failed")?;
+            .map_err(|_| "request write failed")?;
         let event = next_event(&mut server)?;
         assert!(listener.handle_request(&mut server, &event)?);
         assert!(
@@ -1105,7 +1111,7 @@ mod tests {
             server
                 .transport_mut()
                 .write_channel_payload(payload)
-                .map_err(|()| "ignorable write failed")?;
+                .map_err(|_| "ignorable write failed")?;
         }
         server.write_data(server_copy.channel, b"payload")?;
         assert_eq!(client.transport().incoming.borrow().len(), 4);

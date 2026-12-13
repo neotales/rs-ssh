@@ -48,6 +48,7 @@ const SHA512_INTEGRITY_LENGTH: usize = 64;
 
 /// A safe client-handshake failure that contains no attacker-controlled data.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum HandshakeError {
     /// Identification, framing, I/O, protection, or sequence handling failed.
     Transport(TransportError),

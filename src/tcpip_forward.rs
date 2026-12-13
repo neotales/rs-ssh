@@ -65,6 +65,7 @@ pub const MAX_PENDING_TCPIP_FORWARD_REQUESTS: usize = 64;
 
 /// A bounded remote-forwarding protocol, policy, or transport error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum TcpipForwardError {
     /// An SSH primitive was malformed, truncated, or could not be encoded.
     Wire(Error),
@@ -971,6 +972,7 @@ impl ServerTcpipForwardRequest {
 
 /// A channel event routed by a remote-forwarding endpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum TcpipForwardEvent {
     /// A forwarded channel was opened or confirmed.
     Opened {
@@ -2565,6 +2567,7 @@ where
     })
 }
 
+#[allow(unreachable_patterns)]
 fn map_channel_event(
     event: ChannelEvent,
     open_tuples: &mut BTreeMap<ChannelId, ForwardedTcpipTuple>,
@@ -2637,7 +2640,8 @@ fn map_channel_event(
         ChannelEvent::GlobalRequestFailed { data } => {
             Ok(TcpipForwardEvent::GlobalRequestFailed { data })
         }
-        ChannelEvent::OpenRequest(_) => Err(TcpipForwardError::UnexpectedMessage),
+        // `ChannelEvent` is `#[non_exhaustive]`.
+        ChannelEvent::OpenRequest(_) | _ => Err(TcpipForwardError::UnexpectedMessage),
     }
 }
 

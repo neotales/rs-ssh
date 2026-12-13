@@ -80,6 +80,7 @@ pub const MAX_EXIT_SIGNAL_NAME_LENGTH: usize = 32;
 
 /// A bounded session protocol failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SessionError {
     /// The shared channel layer rejected an operation or packet.
     Channel(ChannelError),
@@ -167,6 +168,7 @@ impl From<ChannelError> for SessionError {
 /// command field, so no empty or fabricated command is supplied. `Subsystem`
 /// contains the exact subsystem-name bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SessionRequest<'request> {
     /// An opaque RFC 4254 `exec` command.
     Exec {
@@ -1008,6 +1010,7 @@ impl EnvironmentAssignment {
 ///
 /// The error does not contain a pattern, name, or value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum EnvironmentPlanError {
     /// A `SendEnv` pattern was empty, oversized, or not a name pattern.
     InvalidPattern,
@@ -1527,6 +1530,7 @@ pub type ExitSignalRequest = ExitSignal;
 /// requirement that a session send a termination before `SSH_MSG_CHANNEL_EOF`
 /// and `SSH_MSG_CHANNEL_CLOSE`; a second, conflicting termination is rejected.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SessionTermination {
     /// `SSH_MSG_CHANNEL_REQUEST` `exit-status` with this value.
     ExitStatus(u32),
@@ -1544,6 +1548,7 @@ impl TryFrom<&[u8]> for ExitSignal {
 
 /// A decoded session control. This crate applies no operating-system effects.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SessionControl {
     /// RFC 4254 signal name without the `SIG` prefix.
     Signal(Vec<u8>),
@@ -1600,6 +1605,7 @@ impl SessionControl {
 
 /// One routed client/server session event.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SessionEvent {
     /// Explicit policy result for a session agent-forwarding request.
     AgentForwardingRequested {
@@ -3289,7 +3295,7 @@ where
         let Ok(name) = std::str::from_utf8(request.name()) else {
             return false;
         };
-        if !policy.env_request_allowed(name, request.value()) {
+        if !policy.environment_allowed(name, request.value()) {
             return false;
         }
         self.optional.get(&session).is_some_and(|optional| {

@@ -2246,7 +2246,7 @@ fn direct_tcpip_peer_close_is_a_bounded_transport_error() -> Result<(), Box<dyn 
     drop(server);
     assert!(matches!(
         client.dispatch_one(),
-        Err(DirectTcpipError::Channel(ChannelError::Transport))
+        Err(DirectTcpipError::Channel(ChannelError::Transport(_)))
     ));
     assert!(client.connection().channel(channel).is_some());
     Ok(())

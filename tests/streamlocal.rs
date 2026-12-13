@@ -1,7 +1,7 @@
 //! Streamlocal helpers over a byte-only channel transport, with independent wire assertions.
 use neotales_ssh::{
     Reader,
-    channel::{ChannelConnection, ChannelEvent, ChannelTransport},
+    channel::{ChannelConnection, ChannelEvent, ChannelTransport, ChannelTransportError},
     streamlocal::{MAX_STREAMLOCAL_PATH, Operation, StreamlocalPath, StreamlocalPolicy},
 };
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
@@ -11,12 +11,15 @@ struct End {
     output: Queue,
 }
 impl ChannelTransport for End {
-    fn write_channel_payload(&mut self, data: &[u8]) -> Result<(), ()> {
+    fn write_channel_payload(&mut self, data: &[u8]) -> Result<(), ChannelTransportError> {
         self.output.borrow_mut().push_back(data.to_vec());
         Ok(())
     }
-    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-        self.input.borrow_mut().pop_front().ok_or(())
+    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+        self.input
+            .borrow_mut()
+            .pop_front()
+            .ok_or(ChannelTransportError::closed())
     }
 }
 

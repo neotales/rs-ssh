@@ -115,7 +115,7 @@ impl StreamlocalPath {
         channels
             .transport_mut()
             .write_channel_payload(writer.as_bytes())
-            .map_err(|()| ChannelError::Transport)
+            .map_err(ChannelError::Transport)
     }
 }
 

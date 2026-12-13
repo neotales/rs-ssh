@@ -667,6 +667,7 @@ pub(crate) const DEFAULT_SERVER_KEX_ALGORITHMS: &[&str] = &[
 /// The error intentionally carries no algorithm names, packet bytes, or key
 /// material.  It is therefore safe to expose in protocol diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum NegotiationError {
     /// The client and server proposals have no mutually supported name.
     NoCommonAlgorithm,

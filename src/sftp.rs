@@ -724,6 +724,7 @@ where
 /// Error values intentionally do not retain paths, handles, response packets,
 /// or server-provided message text.  The numeric server status is retained so a
 /// caller can make a policy decision without exposing untrusted text.
+#[non_exhaustive]
 pub enum SftpError {
     /// The caller-supplied byte stream returned an I/O error.
     Io(io::Error),
@@ -3083,42 +3084,6 @@ where
             packet.finish()
         })?;
         status_result(&response, false).map(|_| ())
-    }
-
-    /// Creates a symbolic link with a target-first public argument order.
-    ///
-    /// Uses the same selected wire order as [`Self::symlink`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::symlink`].
-    pub fn create_symbolic_link<Target, Link>(
-        &mut self,
-        target_path: Target,
-        link_path: Link,
-    ) -> Result<(), SftpError>
-    where
-        Target: SftpBytes,
-        Link: SftpBytes,
-    {
-        self.symlink(link_path, target_path)
-    }
-
-    /// Creates a symbolic link using the link-first argument order.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::symlink`].
-    pub fn create_symlink<Link, Target>(
-        &mut self,
-        link_path: Link,
-        target_path: Target,
-    ) -> Result<(), SftpError>
-    where
-        Link: SftpBytes,
-        Target: SftpBytes,
-    {
-        self.symlink(link_path, target_path)
     }
 
     fn mkdir_with_optional_attributes<P>(

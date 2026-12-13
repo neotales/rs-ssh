@@ -16,6 +16,7 @@ use zeroize::Zeroize;
 
 /// A validated public key selected by the transport's host-key negotiation.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum HostPublicKey {
     /// Composite OpenSSH 10.6+ PQ + classical key verified directly.
     ///
@@ -210,6 +211,7 @@ fn verify_rsa_host_key(
 }
 
 #[cfg(feature = "mldsa")]
+#[allow(unreachable_patterns)]
 fn map_composite_error(error: neotales_ssh::hostkey::HostKeyError) -> HostKeyError {
     use neotales_ssh::hostkey::HostKeyError as LibError;
     match error {
@@ -217,11 +219,13 @@ fn map_composite_error(error: neotales_ssh::hostkey::HostKeyError) -> HostKeyErr
         LibError::UnsupportedAlgorithm => HostKeyError::UnsupportedAlgorithm,
         LibError::InvalidFieldLength => HostKeyError::InvalidFieldLength,
         LibError::TrailingData => HostKeyError::TrailingData,
-        LibError::InvalidPublicKey => HostKeyError::InvalidPublicKey,
         LibError::InvalidSignature => HostKeyError::InvalidSignature,
         LibError::SigningFailed => HostKeyError::SigningFailed,
         LibError::TrustRejected => HostKeyError::TrustRejected,
         LibError::VerifierPanicked => HostKeyError::VerifierPanicked,
+        // `HostKeyError` is `#[non_exhaustive]`; invalid keys and any future
+        // variants fail closed as an invalid public key.
+        LibError::InvalidPublicKey | _ => HostKeyError::InvalidPublicKey,
     }
 }
 
@@ -414,6 +418,7 @@ pub const ED25519_SIGNATURE_LENGTH: usize = 64;
 /// Error values never contain seeds, key points, signatures, exchange hashes,
 /// callback errors, panic payloads, or attacker-controlled algorithm names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum HostKeyError {
     /// An RFC 4251 primitive was malformed, truncated, or oversized.
     Wire(WireError),

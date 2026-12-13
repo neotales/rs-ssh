@@ -20,6 +20,7 @@ use std::path::{Component, PathBuf};
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 
 /// Failure to construct an explicit rooted file-transfer adapter.
+#[non_exhaustive]
 pub enum RootedTransferError {
     /// Opening the root failed.
     Io(io::Error),

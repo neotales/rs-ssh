@@ -200,6 +200,9 @@ authenticate_server(&mut transport, &policy).expect("authenticate");
 let _server = ServerSessions::with_policy(transport, |request| match request {
     SessionRequest::Exec { .. } | SessionRequest::Shell => SessionDecision::accept(0),
     SessionRequest::Subsystem { .. } => SessionDecision::reject(),
+    // `SessionRequest` is `#[non_exhaustive]`; future request kinds are
+    // rejected until this policy learns to handle them.
+    _ => SessionDecision::reject(),
 });
 ```
 

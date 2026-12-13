@@ -213,7 +213,7 @@ fn environment_requests_validate_names_values_without_exposing_payloads()
     policy.accept_env("LANG")?;
 
     assert!(policy.environment_allowed("LANG", b"en_US"));
-    assert!(policy.env_request_allowed("LANG", b"en_US"));
+    assert!(policy.environment_allowed("LANG", b"en_US"));
     assert!(!policy.environment_allowed("LANG", b"bad\0value"));
     assert_eq!(
         ServerPolicy::validate_environment_value(b"bad\0value"),

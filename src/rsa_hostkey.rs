@@ -112,6 +112,7 @@ pub type RsaSignatureAlgorithm = RsaHostKeyAlgorithm;
 /// signatures, exchange-hash bytes, callback errors, panic payloads, or
 /// attacker-controlled algorithm names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RsaHostKeyError {
     /// An RFC 4251 primitive was malformed, truncated, or oversized.
     Wire(WireError),
@@ -171,6 +172,11 @@ impl From<WireError> for RsaHostKeyError {
 /// Only `rsa-sha2-256` and `rsa-sha2-512` are accepted.  The legacy
 /// `ssh-rsa` name denotes SHA-1 and is intentionally rejected here, even
 /// though `ssh-rsa` remains the public-key blob type.
+///
+/// # Errors
+///
+/// Returns [`RsaHostKeyError::UnsupportedAlgorithm`] unless `algorithm` is
+/// `rsa-sha2-256` or `rsa-sha2-512`.
 #[inline]
 pub fn check_host_key_algorithm(algorithm: &str) -> Result<(), RsaHostKeyError> {
     RsaHostKeyAlgorithm::from_name(algorithm).map(|_algorithm| ())
@@ -181,6 +187,11 @@ pub fn check_host_key_algorithm(algorithm: &str) -> Result<(), RsaHostKeyError> 
 /// The signature algorithm and the public-key blob type are intentionally
 /// separate checks: the public blob is always `ssh-rsa`, while signatures use
 /// `rsa-sha2-256` or `rsa-sha2-512`.
+///
+/// # Errors
+///
+/// Returns [`RsaHostKeyError::UnsupportedAlgorithm`] unless `algorithm` is
+/// the `ssh-rsa` public-key blob type.
 #[inline]
 pub fn check_public_key_type(algorithm: &str) -> Result<(), RsaHostKeyError> {
     if algorithm == SSH_RSA {
@@ -276,6 +287,11 @@ impl RsaPublicKey {
     }
 
     /// Encodes and returns the exact SSH public-key blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RsaHostKeyError::Wire`] if the public key cannot be encoded
+    /// as SSH wire values.
     pub fn to_blob(&self) -> Result<Vec<u8>, RsaHostKeyError> {
         encode_public_blob(&self.key)
     }
@@ -438,6 +454,10 @@ impl RsaHostSigner {
     }
 
     /// Encodes and returns the exact SSH public-key blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`RsaPublicKey::to_blob`].
     pub fn public_key_blob(&self) -> Result<Vec<u8>, RsaHostKeyError> {
         self.public_key.to_blob()
     }
@@ -449,6 +469,10 @@ impl RsaHostSigner {
     }
 
     /// Encodes and returns a copy of the SSH public-key blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`RsaPublicKey::to_blob`].
     pub fn to_public_key_blob(&self) -> Result<Vec<u8>, RsaHostKeyError> {
         self.public_key.to_blob()
     }

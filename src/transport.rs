@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 use neotales_ssh::{Error, MAX_PACKET_CONTENT, build_packet, decode_packet};
 
+pub use crate::cipher::PacketProtectionError;
 use crate::cipher::{
-    AlignmentError, PacketAlignment, PacketProtectionError, PacketProtector, PacketSuite,
-    PlaintextBytes, PlaintextSlot,
+    AlignmentError, PacketAlignment, PacketProtector, PacketSuite, PlaintextBytes, PlaintextSlot,
 };
 use crate::hostkey::{HostPublicKey, VerifiedHostKey, VerifiedServerHostKey};
 use crate::kex::rekey::Client as RekeyClient;
@@ -84,6 +84,7 @@ impl std::error::Error for IdentificationError {}
 /// Values do not contain stream bytes, version strings, packet payloads,
 /// negotiated algorithm names, or cryptographic material.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TransportError {
     /// The underlying byte stream reported an I/O failure.
     Io(io::Error),
@@ -106,6 +107,11 @@ pub enum TransportError {
     /// Application or ordinary payload I/O was attempted during a rekey.
     RekeyInProgress,
     /// An owned outbound packet is active, or its identifier is invalid.
+    ///
+    /// Ordinary `write_payload`/`read_payload` calls are refused with this
+    /// error while an owned packet (or a deferred PONG owed by
+    /// `read_while_owned`) is pending. Callers can test for that state without
+    /// attempting I/O through `ClientTransport::has_owned_packet`.
     OwnedPacketState,
     /// The peer sent `SSH_MSG_DISCONNECT` during the initial handshake.
     PeerDisconnected,
@@ -174,6 +180,7 @@ pub struct OwnedPacketId(Arc<()>);
 
 /// One bounded inbound step while an owned outbound packet is pending.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum OwnedInbound {
     /// An ordinary authenticated payload, with its inbound sequence committed.
     Payload(Vec<u8>),
@@ -1012,6 +1019,17 @@ where
     #[must_use]
     pub const fn is_established(&self) -> bool {
         self.established
+    }
+
+    /// Returns whether an owned packet write is currently active.
+    ///
+    /// While this is true, [`Self::write_payload`] and [`Self::read_payload`]
+    /// refuse with [`TransportError::OwnedPacketState`]. The flag also covers a
+    /// deferred PONG owed by [`Self::read_while_owned`], so it is the single
+    /// predicate a caller needs before attempting ordinary protected I/O.
+    #[must_use]
+    pub const fn has_owned_packet(&self) -> bool {
+        self.owned_packet.is_some() || self.deferred_owned_pong
     }
 
     /// Marks the transport authenticated and closes the RFC 8308 extension
@@ -1890,9 +1908,23 @@ where
 
     /// Writes and then reads one protected payload in stream order.
     ///
+    /// This is a blocking exchange: it calls [`Self::write_payload`] and then
+    /// [`Self::read_payload`], and the read does not return until one complete
+    /// protected payload arrives. **It is not safe to retry as a unit.** If the
+    /// write succeeds and the read fails (including `WouldBlock` on a
+    /// nonblocking stream), retrying `exchange_payload` would send the payload
+    /// a second time while the reply to the first send is still outstanding.
+    /// A nonblocking caller must drive [`Self::write_payload`] and
+    /// [`Self::read_payload`] separately, or use the owned-packet API
+    /// ([`Self::start_owned_packet`], [`Self::drive_owned_packet`], and
+    /// [`Self::read_while_owned`]) so the send and the receive keep independent
+    /// progress.
+    ///
     /// # Errors
     ///
     /// Returns any error from [`Self::write_payload`] or [`Self::read_payload`].
+    /// A write failure leaves nothing sent; a read failure leaves the payload
+    /// sent exactly once.
     pub fn exchange_payload(&mut self, payload: &[u8]) -> Result<Vec<u8>, TransportError> {
         self.write_payload(payload)?;
         self.read_payload()

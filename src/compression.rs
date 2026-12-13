@@ -36,6 +36,7 @@ pub const MAX_COMPRESSED_PAYLOAD: usize = MAX_PACKET_CONTENT;
 
 /// A bounded compression error with no payload bytes attached.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CompressionError {
     /// The input or output exceeded the SSH payload limit.
     LimitExceeded,

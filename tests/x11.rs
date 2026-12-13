@@ -1,7 +1,7 @@
 //! X11 byte-transport framing, policy, bounds, and redaction.
 use neotales_ssh::{
     Reader,
-    channel::{ChannelConnection, ChannelEvent, ChannelTransport},
+    channel::{ChannelConnection, ChannelEvent, ChannelTransport, ChannelTransportError},
     x11::{MAX_X11_COOKIE, MAX_X11_PROTOCOL, X11Open, X11Policy, X11Request},
 };
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
@@ -11,12 +11,15 @@ struct End {
     output: Queue,
 }
 impl ChannelTransport for End {
-    fn write_channel_payload(&mut self, data: &[u8]) -> Result<(), ()> {
+    fn write_channel_payload(&mut self, data: &[u8]) -> Result<(), ChannelTransportError> {
         self.output.borrow_mut().push_back(data.to_vec());
         Ok(())
     }
-    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-        self.input.borrow_mut().pop_front().ok_or(())
+    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+        self.input
+            .borrow_mut()
+            .pop_front()
+            .ok_or(ChannelTransportError::closed())
     }
 }
 

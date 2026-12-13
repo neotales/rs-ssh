@@ -30,7 +30,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 
 use neotales_ssh::{Error as WireError, MAX_PACKET_CONTENT, MIN_PADDING, Reader, Writer};
 
@@ -166,13 +166,134 @@ impl fmt::Display for WindowError {
 
 impl std::error::Error for WindowError {}
 
+/// A typed failure from [`ChannelTransport`].
+///
+/// The type is a plain, object-safe [`std::error::Error`] so it can cross the
+/// [`ChannelTransport`] boundary, which is also implemented by
+/// `Box<dyn ChannelTransport>` consumers. It deliberately stores an
+/// [`io::ErrorKind`] rather than an [`io::Error`] so it stays `Clone`, `Eq`,
+/// and `PartialEq`: [`ChannelError`] derives those traits and callers compare
+/// channel errors directly.
+///
+/// The diagnostic distinguishes a retryable [`Self::WouldBlock`] from a dead
+/// connection ([`Self::Disconnected`], [`Self::Closed`], or [`Self::Transport`])
+/// without an out-of-band flag. A custom transport can construct the variants
+/// it needs through [`Self::would_block`], [`Self::io`], [`Self::failed`],
+/// [`Self::disconnected`], and [`Self::closed`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ChannelTransportError {
+    /// The stream would block; retry after transport readiness.
+    WouldBlock,
+    /// The underlying stream reported an I/O failure of this kind.
+    ///
+    /// A `WouldBlock` kind is reported as [`Self::WouldBlock`] instead, so
+    /// [`Self::is_would_block`] is the single retryability test.
+    Io(io::ErrorKind),
+    /// The protected transport rejected or could not drive the packet.
+    Transport,
+    /// The peer disconnected or the transport is otherwise dead.
+    Disconnected,
+    /// The channel or connection is already closed.
+    Closed,
+    /// A custom transport failed for an application-defined reason.
+    Failed,
+}
+
+impl ChannelTransportError {
+    /// Returns the retryable would-block kind.
+    #[must_use]
+    pub const fn would_block() -> Self {
+        Self::WouldBlock
+    }
+
+    /// Returns an I/O failure of `kind`.
+    ///
+    /// `io::ErrorKind::WouldBlock` is mapped to [`Self::WouldBlock`], so the
+    /// value round-trips through [`Self::is_would_block`].
+    #[must_use]
+    pub const fn io(kind: io::ErrorKind) -> Self {
+        if matches!(kind, io::ErrorKind::WouldBlock) {
+            Self::WouldBlock
+        } else {
+            Self::Io(kind)
+        }
+    }
+
+    /// Returns the generic custom-transport failure kind.
+    #[must_use]
+    pub const fn failed() -> Self {
+        Self::Failed
+    }
+
+    /// Returns the peer-disconnected kind.
+    #[must_use]
+    pub const fn disconnected() -> Self {
+        Self::Disconnected
+    }
+
+    /// Returns the closed kind.
+    #[must_use]
+    pub const fn closed() -> Self {
+        Self::Closed
+    }
+
+    /// Returns whether the operation can be retried after readiness.
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub const fn is_would_block(&self) -> bool {
+        matches!(self, Self::WouldBlock)
+    }
+}
+
+impl fmt::Display for ChannelTransportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WouldBlock => formatter.write_str("SSH channel transport would block"),
+            Self::Io(kind) => write!(formatter, "SSH channel transport I/O error: {kind}"),
+            Self::Transport | Self::Failed => formatter.write_str("SSH channel transport failed"),
+            Self::Disconnected => formatter.write_str("SSH channel peer disconnected"),
+            Self::Closed => formatter.write_str("SSH channel transport is closed"),
+        }
+    }
+}
+
+impl std::error::Error for ChannelTransportError {}
+
+impl From<io::Error> for ChannelTransportError {
+    fn from(error: io::Error) -> Self {
+        Self::io(error.kind())
+    }
+}
+
+impl From<TransportError> for ChannelTransportError {
+    fn from(error: TransportError) -> Self {
+        match error {
+            TransportError::Io(error) => Self::from(error),
+            TransportError::PeerDisconnected => Self::Disconnected,
+            TransportError::NotEstablished => Self::Closed,
+            _ => Self::Transport,
+        }
+    }
+}
+
+impl From<crate::server::ServerTransportError> for ChannelTransportError {
+    fn from(error: crate::server::ServerTransportError) -> Self {
+        match error {
+            crate::server::ServerTransportError::Transport(error) => Self::from(error),
+            _ => Self::Transport,
+        }
+    }
+}
+
 /// A bounded channel protocol or transport failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ChannelError {
     /// An SSH primitive was malformed or truncated.
     Wire(WireError),
     /// The underlying protected transport failed.
-    Transport,
+    Transport(ChannelTransportError),
     /// A channel packet was structurally invalid for an open channel.
     InvalidMessage,
     /// A channel-open advertisement was invalid.
@@ -231,7 +352,7 @@ impl fmt::Display for ChannelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Wire(error) => write!(formatter, "SSH channel wire error: {error}"),
-            Self::Transport => formatter.write_str("SSH channel transport failed"),
+            Self::Transport(error) => write!(formatter, "SSH channel transport failed: {error}"),
             Self::InvalidMessage => formatter.write_str("SSH channel message is invalid"),
             Self::InvalidOpen => formatter.write_str("SSH channel-open message is invalid"),
             Self::InvalidWindowAdjustment => {
@@ -285,8 +406,8 @@ impl std::error::Error for ChannelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Wire(error) => Some(error),
-            Self::Transport
-            | Self::InvalidMessage
+            Self::Transport(error) => Some(error),
+            Self::InvalidMessage
             | Self::InvalidOpen
             | Self::InvalidWindowAdjustment
             | Self::UnknownChannel
@@ -311,28 +432,61 @@ impl From<WireError> for ChannelError {
     }
 }
 
+impl ChannelError {
+    /// Returns whether the failure is a retryable transport would-block.
+    ///
+    /// This is [`ChannelTransportError::is_would_block`] lifted through
+    /// [`Self::Transport`]; every other variant is not retryable.
+    #[must_use]
+    pub const fn is_would_block(&self) -> bool {
+        match self {
+            Self::Transport(error) => error.is_would_block(),
+            _ => false,
+        }
+    }
+}
+
 /// The minimal packet boundary required by a channel multiplexer.
 ///
 /// Client and server protected transports implement this trait. Applications
 /// and later channel types can also provide another single serialized writer.
+///
+/// The operations return [`ChannelTransportError`] so a caller can distinguish
+/// a retryable [`ChannelTransportError::WouldBlock`] from a dead connection.
+/// The trait is object-safe: `Box<dyn ChannelTransport>` is a valid transport,
+/// which is what owned proxy routes rely on.
 pub trait ChannelTransport {
     /// Writes one complete nonempty SSH payload.
-    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()>;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelTransportError::WouldBlock`] when the stream is not
+    /// ready and the write should be retried, or another
+    /// [`ChannelTransportError`] when the transport is dead or rejected the
+    /// payload.
+    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError>;
 
     /// Reads and consumes one complete SSH payload.
-    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()>;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelTransportError::WouldBlock`] when no complete payload
+    /// is available yet, or another [`ChannelTransportError`] when the
+    /// transport failed.
+    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError>;
 }
 
 impl<S> ChannelTransport for ClientTransport<S>
 where
     S: Read + Write,
 {
-    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
-        self.write_payload(payload).map_err(|_error| ())
+    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
+        self.write_payload(payload)
+            .map_err(ChannelTransportError::from)
     }
 
-    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-        self.read_payload().map_err(|_error| ())
+    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+        self.read_payload().map_err(ChannelTransportError::from)
     }
 }
 
@@ -340,12 +494,13 @@ impl<S> ChannelTransport for ServerTransport<S>
 where
     S: Read + Write,
 {
-    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
-        self.write_payload(payload).map_err(|_error| ())
+    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
+        self.write_payload(payload)
+            .map_err(ChannelTransportError::from)
     }
 
-    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-        self.read_payload().map_err(|_error| ())
+    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+        self.read_payload().map_err(ChannelTransportError::from)
     }
 }
 
@@ -398,6 +553,7 @@ impl ChannelOpenRequest {
 
 /// One completely parsed and routed channel event.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ChannelEvent {
     /// A peer requested a new channel.
     OpenRequest(ChannelOpenRequest),
@@ -714,6 +870,7 @@ pub struct ChannelConnection<T> {
 
 /// Failure of the single-packet owned channel writer.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum OwnedChannelError {
     /// A packet is already admitted, a packet identifier is stale or foreign,
     /// or an inbound obligation is outstanding.
@@ -843,6 +1000,7 @@ struct CloseReply {
 /// [`OwnedChannelDriver::read_while_close_reply`], or
 /// [`OwnedChannelDriver::read_while_pong`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum OwnedChannelInbound {
     /// One complete channel event was decoded and delivered unchanged.
     ///
@@ -964,6 +1122,12 @@ impl<S: Read + Write> OwnedChannelDriver<S> {
     /// that transport work through the transport API and retry. The driver has
     /// no reply path for a pre-existing open or an unanswered close, so
     /// accepting either would leave the caller unable to answer or release it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unmodified connection in `Err` when the transport cannot
+    /// start an owned channel driver, when a peer open is still pending, or
+    /// when a peer close has not yet been answered.
     pub fn try_new(
         connection: ChannelConnection<ClientTransport<S>>,
     ) -> Result<Self, Box<ChannelConnection<ClientTransport<S>>>> {
@@ -2449,6 +2613,12 @@ impl<S: Read + Write> OwnedChannelDriver<S> {
     /// [`Self::try_new`] before the driver takes ownership; a global or channel
     /// request already delivered to the caller is that caller's to answer and is
     /// not tracked by either method.
+    ///
+    /// # Errors
+    ///
+    /// Returns the driver in `Err` while any reply, window, EOF, open, close,
+    /// deferred-pong, owned-packet, partial-read, or rekey obligation is
+    /// still outstanding, or after the driver has failed.
     #[allow(clippy::result_large_err)] // Returning the bounded owner preserves its public recovery API.
     pub fn try_into_connection(self) -> Result<ChannelConnection<ClientTransport<S>>, Self> {
         let transport = &self.connection.transport;
@@ -2657,7 +2827,7 @@ where
         }
         self.transport
             .write_channel_payload(&payload)
-            .map_err(|_error| ChannelError::Transport)?;
+            .map_err(ChannelError::Transport)?;
         self.channels.insert(
             sender_channel,
             Channel {
@@ -2726,7 +2896,7 @@ where
         writer.write_uint32(maximum_packet_size);
         self.transport
             .write_channel_payload(&writer.into_bytes())
-            .map_err(|_error| ChannelError::Transport)?;
+            .map_err(ChannelError::Transport)?;
         let pending = self
             .incoming
             .remove(&remote_channel)
@@ -2777,7 +2947,7 @@ where
         writer.write_string_with_limit(language, MAX_CHANNEL_PACKET_SIZE as usize)?;
         self.transport
             .write_channel_payload(&writer.into_bytes())
-            .map_err(|_error| ChannelError::Transport)?;
+            .map_err(ChannelError::Transport)?;
         self.incoming
             .remove(&remote_channel)
             .ok_or(ChannelError::UnknownChannel)?;
@@ -2897,7 +3067,7 @@ where
         let payload = self
             .transport
             .read_channel_payload()
-            .map_err(|_error| ChannelError::Transport)?;
+            .map_err(ChannelError::Transport)?;
         self.dispatch_decoded_payload(&payload)
     }
 
@@ -3083,7 +3253,7 @@ where
         }
         self.transport
             .write_channel_payload(&[message])
-            .map_err(|_error| ChannelError::Transport)
+            .map_err(ChannelError::Transport)
     }
 
     /// Writes one complete channel-data packet without buffering it.
@@ -3168,7 +3338,7 @@ where
         writer.write_string(data)?;
         self.transport
             .write_channel_payload(&writer.into_bytes())
-            .map_err(|_error| ChannelError::Transport)?;
+            .map_err(ChannelError::Transport)?;
         if let Some(state) = self.channels.get_mut(&channel) {
             state.remote_window -= data_length;
         }
@@ -3266,7 +3436,7 @@ where
         writer.write_uint32(bytes);
         self.transport
             .write_channel_payload(&writer.into_bytes())
-            .map_err(|_error| ChannelError::Transport)?;
+            .map_err(ChannelError::Transport)?;
         if let Some(state) = self.channels.get_mut(&channel) {
             state.local_window = updated;
         }
@@ -3293,7 +3463,7 @@ where
         writer.write_uint32(remote_channel);
         self.transport
             .write_channel_payload(&writer.into_bytes())
-            .map_err(|_error| ChannelError::Transport)?;
+            .map_err(ChannelError::Transport)?;
         if let Some(state) = self.channels.get_mut(&channel) {
             state.local_eof_sent = true;
         }
@@ -3333,7 +3503,7 @@ where
         writer.write_uint32(remote_channel);
         self.transport
             .write_channel_payload(&writer.into_bytes())
-            .map_err(|_error| ChannelError::Transport)?;
+            .map_err(ChannelError::Transport)?;
         if let Some(state) = self.channels.get_mut(&channel) {
             state.local_close_sent = true;
         }
@@ -3463,7 +3633,7 @@ where
         }
         self.transport
             .write_channel_payload(payload)
-            .map_err(|_error| ChannelError::Transport)
+            .map_err(ChannelError::Transport)
     }
 
     fn apply_open(&mut self, request: ChannelOpenRequest) -> Result<ChannelEvent, ChannelError> {

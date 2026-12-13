@@ -102,6 +102,7 @@ const MAX_AUTH_BANNERS: usize = 8;
 /// signature bytes, or callback error. Wire and transport details are
 /// deliberately reduced to safe enum values before they reach this type.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum AuthError {
     /// An SSH primitive was malformed, truncated, or otherwise invalid.
     Wire(WireError),
@@ -680,6 +681,7 @@ fn map_agent_error(error: &AgentError) -> AuthError {
 }
 
 /// A client-side public-key signer usable by the authentication loop.
+#[non_exhaustive]
 pub enum PublicKeySigner {
     /// Explicit composite OpenSSH 10.6+ post-quantum + classical identity.
     ///
@@ -2666,6 +2668,7 @@ impl ServerAuthPolicy {
 
 /// The result of one bounded server authentication step.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ServerAuthStep {
     /// The service request was accepted.
     ServiceAccepted,
@@ -3642,6 +3645,7 @@ where
 
 /// The authentication method that completed on the client.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum AuthMethodKind {
     /// Caller-supplied GSSAPI context with a verified session MIC.
     Gssapi,
@@ -3669,6 +3673,7 @@ pub enum AuthMethodKind {
 /// type this variant carries without adding a dependency on a crypto crate:
 /// `neotales_ssh::Zeroizing`. That matters because the variant is public —
 /// building one directly, or matching on it, requires naming the payload type.
+#[non_exhaustive]
 pub enum ClientAuthMethod {
     /// Explicit integrity-capable context; token-only mechanisms cannot be offered.
     Gssapi(Box<dyn neotales_ssh::gssapi::GssapiMicMechanism>),

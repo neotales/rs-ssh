@@ -1,5 +1,5 @@
 //! Session control wire encodings and default-deny server policy.
-use neotales_ssh::channel::ChannelTransport;
+use neotales_ssh::channel::{ChannelTransport, ChannelTransportError};
 use neotales_ssh::session::{SessionControl, SessionDecision, SessionEvent};
 use neotales_ssh::{
     ClientSessions, KexInit, NegotiatedAlgorithms, NegotiationError, ServerSessions,
@@ -16,12 +16,15 @@ struct End {
     output: Queue,
 }
 impl ChannelTransport for End {
-    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
         self.output.borrow_mut().push_back(payload.to_vec());
         Ok(())
     }
-    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-        self.input.borrow_mut().pop_front().ok_or(())
+    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+        self.input
+            .borrow_mut()
+            .pop_front()
+            .ok_or(ChannelTransportError::closed())
     }
 }
 
@@ -87,6 +90,7 @@ fn controls_use_exact_wire_bytes_and_require_explicit_policy()
                 client.window_change(session, *dimensions)?;
             }
             SessionControl::Break(duration) => client.send_break(session, *duration, false)?,
+            _ => return Err("unexpected session control".into()),
         }
         let valid = incoming
             .borrow()

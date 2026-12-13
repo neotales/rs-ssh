@@ -33,6 +33,7 @@ pub const MAX_PERMIT_OPEN_PATTERNS: usize = 64;
 ///
 /// Errors never contain environment names, command bytes, or patterns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ServerPolicyError {
     /// An environment-variable name was empty.
     EmptyEnvironmentName,
@@ -279,12 +280,6 @@ impl ServerPolicy {
             return Err(ServerPolicyError::InvalidEnvironmentValue);
         }
         Ok(())
-    }
-
-    /// Alias for [`Self::environment_allowed`] using the wire-request name.
-    #[must_use]
-    pub fn env_request_allowed(&self, name: &str, value: &[u8]) -> bool {
-        self.environment_allowed(name, value)
     }
 
     /// Returns whether one environment value has the bounded wire-safe shape.

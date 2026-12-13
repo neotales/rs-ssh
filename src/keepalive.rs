@@ -10,11 +10,22 @@
 use neotales_ssh::{Error, MAX_PACKET_CONTENT, Reader, StringBytes, Writer};
 
 /// OpenSSH transport ping message number (not a global request).
+///
+/// This is the transport-layer ping introduced by OpenSSH 9.2: a bare message
+/// number with an opaque payload, answered by [`SSH_MSG_PONG`]. It is unrelated
+/// to the named `ping@openssh.com` *global request* below, even though both are
+/// spelled "ping".
 pub const SSH_MSG_PING: u8 = 192;
-/// OpenSSH transport pong message number.
+/// OpenSSH transport pong message number (not a global request).
 pub const SSH_MSG_PONG: u8 = 193;
 
 /// OpenSSH transport liveness messages. No timer or socket is owned here.
+///
+/// These are the transport-layer messages 192 and 193 (OpenSSH 9.2+), decoded
+/// and encoded with [`SSH_MSG_PING`] and [`SSH_MSG_PONG`]. They are **not**
+/// [`GlobalRequest`]s and carry no request name. Use [`GlobalRequest`] for the
+/// legacy connection-level `keepalive@openssh.com` and `ping@openssh.com`
+/// request names, which travel as message 80.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TransportPing {
     /// Requests a pong with the same opaque bytes.
@@ -77,22 +88,17 @@ pub const SSH_MSG_REQUEST_SUCCESS: u8 = 81;
 pub const SSH_MSG_REQUEST_FAILURE: u8 = 82;
 
 /// The OpenSSH keepalive request name.
+///
+/// A `keepalive@openssh.com` **global request** (message 80). Not the
+/// transport-layer [`SSH_MSG_PING`] message.
 pub const KEEPALIVE_REQUEST: &str = "keepalive@openssh.com";
 
-/// The OpenSSH ping request name.
+/// The OpenSSH ping global-request name.
+///
+/// A `ping@openssh.com` **global request** (message 80) that carries one SSH
+/// string. Not the transport-layer [`SSH_MSG_PING`] message, which carries an
+/// opaque payload and no request name.
 pub const PING_REQUEST: &str = "ping@openssh.com";
-
-/// A descriptive alias for [`KEEPALIVE_REQUEST`].
-pub const KEEPALIVE_REQUEST_NAME: &str = KEEPALIVE_REQUEST;
-
-/// A descriptive alias for [`PING_REQUEST`].
-pub const PING_REQUEST_NAME: &str = PING_REQUEST;
-
-/// A short alias for [`KEEPALIVE_REQUEST`].
-pub const KEEPALIVE_NAME: &str = KEEPALIVE_REQUEST;
-
-/// A short alias for [`PING_REQUEST`].
-pub const PING_NAME: &str = PING_REQUEST;
 
 /// The protocol shape of a decoded global request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

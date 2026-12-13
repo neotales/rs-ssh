@@ -68,6 +68,7 @@ pub const SERVER_VERSION: &str = DEFAULT_SERVER_IDENTIFICATION;
 /// Error values do not contain peer-controlled payloads, algorithm names,
 /// identification strings, host-key material, or derived keys.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum HandshakeError {
     /// Identification, framing, I/O, packet protection, or sequencing failed.
     Transport(TransportError),
@@ -174,6 +175,7 @@ pub type ServerHandshakeError = HandshakeError;
 
 /// A safe failure returned while reading or writing a server transport packet.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ServerTransportError {
     /// Identification, framing, I/O, protection, or sequencing failed.
     Transport(TransportError),
@@ -403,18 +405,6 @@ impl ServerConfig {
         self.kexinit.compression_algorithms_server_to_client =
             self.kexinit.compression_algorithms_client_to_server.clone();
         self
-    }
-
-    /// Creates a server configuration from an explicit Ed25519 host signer.
-    #[must_use]
-    pub fn with_signer(signer: Ed25519Signer) -> Self {
-        Self::new(signer)
-    }
-
-    /// Creates a server configuration from an explicit Ed25519 host signer.
-    #[must_use]
-    pub fn from_signer(signer: Ed25519Signer) -> Self {
-        Self::new(signer)
     }
 
     /// Offers an Ed25519 host certificate for this configuration's primary key.
@@ -2278,6 +2268,27 @@ where
             return Err(self.fail_protected_write(error.into()));
         }
         Ok(())
+    }
+
+    /// Writes and then reads one protected payload in stream order.
+    ///
+    /// This is a blocking exchange: it calls [`Self::write_payload`] and then
+    /// [`Self::read_payload`], and the read does not return until one complete
+    /// protected payload arrives. **It is not safe to retry as a unit.** If the
+    /// write succeeds and the read fails (including `WouldBlock` on a
+    /// nonblocking stream), retrying `exchange_payload` would send the payload
+    /// a second time while the reply to the first send is still outstanding.
+    /// A nonblocking caller must drive [`Self::write_payload`] and
+    /// [`Self::read_payload`] separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`Self::write_payload`] or [`Self::read_payload`].
+    /// A write failure leaves nothing sent; a read failure leaves the payload
+    /// sent exactly once.
+    pub fn exchange_payload(&mut self, payload: &[u8]) -> Result<Vec<u8>, ServerTransportError> {
+        self.write_payload(payload)?;
+        self.read_payload()
     }
 
     fn write_protected_packet(&mut self, payload: &[u8]) -> Result<u32, ServerTransportError> {

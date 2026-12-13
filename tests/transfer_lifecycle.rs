@@ -26,8 +26,9 @@ use std::{
 use neotales_ssh::{
     ClientSessions, ScpClient, Writer,
     channel::{
-        ChannelTransport, INITIAL_CHANNEL_WINDOW, MAX_CHANNEL_PACKET_SIZE, SSH_MSG_CHANNEL_OPEN,
-        SSH_MSG_CHANNEL_OPEN_CONFIRMATION, SSH_MSG_CHANNEL_REQUEST, SSH_MSG_CHANNEL_SUCCESS,
+        ChannelTransport, ChannelTransportError, INITIAL_CHANNEL_WINDOW, MAX_CHANNEL_PACKET_SIZE,
+        SSH_MSG_CHANNEL_OPEN, SSH_MSG_CHANNEL_OPEN_CONFIRMATION, SSH_MSG_CHANNEL_REQUEST,
+        SSH_MSG_CHANNEL_SUCCESS,
     },
     scp::ScpError,
     session::SessionEvent,
@@ -104,13 +105,15 @@ struct SessionTransport {
 }
 
 impl ChannelTransport for SessionTransport {
-    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
         self.outbound.push(payload.to_vec());
         Ok(())
     }
 
-    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-        self.inbound.pop_front().ok_or(())
+    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+        self.inbound
+            .pop_front()
+            .ok_or(ChannelTransportError::closed())
     }
 }
 

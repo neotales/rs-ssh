@@ -133,6 +133,7 @@ pub const CURVE_NISTP521: &str = ECDSA_CURVE_NISTP521;
 /// exchange-hash bytes, callback errors, or attacker-controlled algorithm and
 /// curve names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum EcdsaHostKeyError {
     /// An RFC 4251 primitive was malformed, truncated, or oversized.
     Wire(WireError),

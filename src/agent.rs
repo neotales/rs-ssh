@@ -75,6 +75,7 @@ impl AgentIdentity {
 /// performs no timing operation of its own; timeout failures therefore appear
 /// as [`AgentError::Io`] from the caller's transport.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AgentError {
     /// The underlying transport returned an I/O error.
     Io(io::Error),

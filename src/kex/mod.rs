@@ -81,6 +81,7 @@ pub(crate) const SNTRUP_NAME: &str = "sntrup761x25519-sha512@openssh.com";
 /// Error values do not contain identification strings, transcript bytes,
 /// ephemeral public keys, host-key blobs, or shared-secret material.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum KexError {
     /// An RFC 4251 primitive was malformed, truncated, or oversized.
     Wire(WireError),
@@ -114,7 +115,7 @@ pub enum KexError {
     InvalidSessionId,
     /// A completion presented a session identifier different from the established one.
     SessionIdMismatch,
-    /// A requested derived-key output exceeded [`MAX_DERIVED_KEY_LENGTH`].
+    /// A requested derived-key output exceeded `MAX_DERIVED_KEY_LENGTH`.
     DerivedKeyLimitExceeded,
 }
 

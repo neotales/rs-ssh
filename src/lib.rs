@@ -22,6 +22,14 @@
 //!
 //! [`KexInit`], [`NegotiatedAlgorithms`], and [`NegotiationError`] are public
 //! so callers can construct and narrow proposals for either handshake.
+//!
+//! # Versioning policy for enums
+//!
+//! Error and event enums that can grow are `#[non_exhaustive]`, so a new
+//! variant is not a breaking change and a caller must include a wildcard arm.
+//! Small closed protocol/result enums that the wire format fully defines stay
+//! exhaustive (for example [`sftp::SftpReadResult`], [`auth::PasswordDecision`],
+//! and [`sequence::Direction`]); matching every arm there is intended.
 #![doc = include_str!("../README.md")]
 
 //! # Cargo features
@@ -54,7 +62,6 @@ pub(crate) mod msg;
 
 #[allow(dead_code)]
 pub mod auth;
-#[allow(clippy::missing_errors_doc, clippy::result_unit_err)]
 pub mod channel;
 #[allow(dead_code)]
 pub(crate) mod cipher;
@@ -86,7 +93,6 @@ pub mod ecdsa_hostkey;
 pub mod ext_info;
 pub mod gssapi;
 pub mod keepalive;
-#[allow(clippy::missing_errors_doc, clippy::must_use_candidate)]
 pub mod known_hosts;
 #[cfg(feature = "mldsa")]
 pub mod mldsa_hostkey;
@@ -101,7 +107,6 @@ pub use recipes_impl::{
     DEFAULT_MAX_KNOWN_HOSTS_BYTES, ExecOptions, ExecOutput, SessionStream, SessionTermination,
     SshClient, SshClientBuilder, SshSession,
 };
-#[allow(clippy::missing_errors_doc)]
 pub mod rsa_hostkey;
 pub mod scp;
 pub mod security_key;
@@ -116,15 +121,18 @@ pub mod x11;
 pub use agent::AgentClient;
 pub use cert::Certificate;
 pub use chacha_cipher::ChaChaCipher;
+pub use channel::ChannelTransportError;
+pub use cipher::PacketProtectionError;
 pub use ecdsa_hostkey::EcdsaPublicKey;
 pub use ext_info::ExtInfo;
 pub use gssapi::{
     GSSAPI_WITH_MIC_METHOD, GssapiError, GssapiExchange, GssapiExchangeAction,
     GssapiExchangeComplete, GssapiExchangeState, GssapiMechanismResult, GssapiMessage,
-    GssapiRequest, GssapiResponse, GssapiToken, GssapiTokenMechanism,
+    GssapiMicMechanism, GssapiRequest, GssapiResponse, GssapiToken, GssapiTokenMechanism,
 };
 pub use hostkey::HostPublicKey;
 pub use keepalive::GlobalRequest;
+pub use kex::KexError;
 pub use known_hosts::KnownHosts;
 pub use msg::kexinit::{KexInit, NegotiatedAlgorithms, NegotiationError};
 pub use openssh_key::OpenSshPrivateKey;
@@ -177,11 +185,9 @@ pub use zeroize::Zeroizing;
 pub use error::Error;
 pub use packet::{
     DEFAULT_BLOCK_SIZE, FixedPadding, MAX_PACKET_BODY, MAX_PACKET_CONTENT, MIN_PADDING, Packet,
-    PaddingFill, PaddingSource, build_packet, build_packet_default,
-    build_packet_with_default_block_size, build_packet_with_source,
+    PaddingFill, PaddingSource, build_packet, build_packet_default, build_packet_with_source,
     build_packet_with_source_default, decode_packet, decode_packet_default, decode_packet_prefix,
-    decode_packet_prefix_default, encode_packet, encode_packet_with_source, parse_packet,
-    round_trip_packet,
+    decode_packet_prefix_default,
 };
 pub use wire::{
     DEFAULT_STRING_LIMIT, IntoMpint, Reader, StringBytes, Writer, decode_boolean, decode_mpint,

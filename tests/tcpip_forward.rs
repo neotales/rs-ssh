@@ -11,7 +11,7 @@ use std::error::Error as StdError;
 use std::rc::Rc;
 
 use neotales_ssh::channel::{
-    ChannelConnection, ChannelEvent, ChannelId, ChannelTransport,
+    ChannelConnection, ChannelEvent, ChannelId, ChannelTransport, ChannelTransportError,
     SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
 };
 use neotales_ssh::{Error, Reader, Writer};
@@ -59,13 +59,16 @@ impl MemoryTransport {
 }
 
 impl ChannelTransport for MemoryTransport {
-    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
         self.outgoing.borrow_mut().push_back(payload.to_vec());
         Ok(())
     }
 
-    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-        self.incoming.borrow_mut().pop_front().ok_or(())
+    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+        self.incoming
+            .borrow_mut()
+            .pop_front()
+            .ok_or(ChannelTransportError::closed())
     }
 }
 

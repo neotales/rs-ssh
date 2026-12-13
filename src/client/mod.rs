@@ -7,6 +7,7 @@
 
 mod handshake;
 
+pub use crate::kex::KexError;
 pub use crate::transport::{
     ClientTransport, IdentificationError, MAX_IDENTIFICATION_LINE, MAX_PRE_BANNER_BYTES,
     TransportError,

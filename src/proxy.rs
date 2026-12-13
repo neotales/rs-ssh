@@ -10,7 +10,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 use neotales_ssh::ClientDirectTcpip;
-use neotales_ssh::channel::{ChannelId, ChannelState, ChannelTransport};
+use neotales_ssh::channel::{ChannelId, ChannelState, ChannelTransport, ChannelTransportError};
 use neotales_ssh::direct_tcpip::{DirectTcpipEvent, DirectTcpipTuple};
 use neotales_ssh::hostkey::Ed25519PublicKey;
 use neotales_ssh::{ClientAuthMethod, ClientConfig, ClientTransport};
@@ -48,6 +48,7 @@ pub type ProxyCommandOpener<'stream, S> = dyn FnMut(&str) -> io::Result<S> + 'st
 /// fixed variants. In particular, this type never retains a password, private
 /// key, expanded command, destination user, or host from the failed route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ProxyError {
     /// A comma-separated jump-list item was empty.
     EmptyJumpItem,
@@ -528,11 +529,11 @@ impl<'stream> OwnedChannelTransport<'stream> {
 }
 
 impl ChannelTransport for OwnedChannelTransport<'_> {
-    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+    fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
         self.inner.write_channel_payload(payload)
     }
 
-    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
+    fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
         self.inner.read_channel_payload()
     }
 }
@@ -548,6 +549,7 @@ struct DirectTcpipStream<'stream> {
 }
 
 impl<'stream> DirectTcpipStream<'stream> {
+    #[allow(unreachable_patterns)]
     fn open<T>(transport: T, host: &str, port: u16) -> Result<Self, ProxyError>
     where
         T: ChannelTransport + 'stream,
@@ -576,7 +578,9 @@ impl<'stream> DirectTcpipStream<'stream> {
             | DirectTcpipEvent::Data { .. }
             | DirectTcpipEvent::ExtendedData { .. }
             | DirectTcpipEvent::Eof { .. }
-            | DirectTcpipEvent::Close { .. } => Err(ProxyError::ChannelProtocol),
+            | DirectTcpipEvent::Close { .. }
+            // `DirectTcpipEvent` is `#[non_exhaustive]`.
+            | _ => Err(ProxyError::ChannelProtocol),
         }
     }
 
@@ -587,6 +591,7 @@ impl<'stream> DirectTcpipStream<'stream> {
             .ok_or(ProxyError::ChannelProtocol)
     }
 
+    #[allow(unreachable_patterns)]
     fn dispatch_read_event(&mut self) -> io::Result<()> {
         match self
             .channels
@@ -625,10 +630,13 @@ impl<'stream> DirectTcpipStream<'stream> {
             | DirectTcpipEvent::Data { .. }
             | DirectTcpipEvent::ExtendedData { .. }
             | DirectTcpipEvent::Eof { .. }
-            | DirectTcpipEvent::Close { .. } => Err(io::Error::other(ProxyError::ChannelProtocol)),
+            | DirectTcpipEvent::Close { .. }
+            // `DirectTcpipEvent` is `#[non_exhaustive]`.
+            | _ => Err(io::Error::other(ProxyError::ChannelProtocol)),
         }
     }
 
+    #[allow(unreachable_patterns)]
     fn dispatch_write_event(&mut self) -> io::Result<()> {
         match self
             .channels
@@ -656,7 +664,9 @@ impl<'stream> DirectTcpipStream<'stream> {
             | DirectTcpipEvent::Data { .. }
             | DirectTcpipEvent::ExtendedData { .. }
             | DirectTcpipEvent::Eof { .. }
-            | DirectTcpipEvent::Close { .. } => Err(io::Error::other(ProxyError::ChannelProtocol)),
+            | DirectTcpipEvent::Close { .. }
+            // `DirectTcpipEvent` is `#[non_exhaustive]`.
+            | _ => Err(io::Error::other(ProxyError::ChannelProtocol)),
         }
     }
 }
@@ -1005,11 +1015,14 @@ mod tests {
     }
 
     impl ChannelTransport for Peer {
-        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-            self.incoming.borrow_mut().pop_front().ok_or(())
+        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+            self.incoming
+                .borrow_mut()
+                .pop_front()
+                .ok_or(ChannelTransportError::closed())
         }
 
-        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
             self.outgoing.borrow_mut().push(payload.to_vec());
             Ok(())
         }

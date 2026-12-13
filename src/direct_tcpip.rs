@@ -23,6 +23,7 @@ pub const MAX_DIRECT_TCPIP_PORT: u32 = 65_535;
 
 /// A bounded direct-tcpip protocol or channel error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DirectTcpipError {
     /// An SSH primitive was malformed, truncated, or could not be encoded.
     Wire(WireError),
@@ -405,6 +406,7 @@ where
 
 /// One routed client/server direct-tcpip event.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DirectTcpipEvent {
     /// A locally opened channel was confirmed by the peer.
     Opened {

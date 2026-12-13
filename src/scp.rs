@@ -77,6 +77,7 @@ pub const SCP_ACKNOWLEDGEMENT: u8 = SCP_ACK;
 /// untrusted diagnostic content.  Both formatting implementations use fixed
 /// text even for transport and peer errors.
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ScpError {
     /// The caller-supplied stream returned an I/O error.
     Io(io::ErrorKind),

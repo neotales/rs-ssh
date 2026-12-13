@@ -598,6 +598,7 @@ fn ed25519_seed(key: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>> {
         }
         #[cfg(feature = "mldsa")]
         OpenSshPrivateKey::Composite { .. } => Err("the generated key is not Ed25519".into()),
+        _ => Err("the generated key is not Ed25519".into()),
     }
 }
 
@@ -821,7 +822,7 @@ fn the_first_payload_after_authentication_is_the_hostkeys_global_request()
     let raw = channels
         .transport_mut()
         .read_channel_payload()
-        .map_err(|()| "the first post-authentication payload could not be read")?;
+        .map_err(|_error| "the first post-authentication payload could not be read")?;
     assert_eq!(
         raw.first().copied(),
         Some(80),
@@ -1096,7 +1097,7 @@ fn ignored_packets_between_two_channels_do_not_break_the_connection()
         channels
             .transport_mut()
             .write_channel_payload(&[2])
-            .map_err(|()| "an ignorable packet could not be written")?;
+            .map_err(|_error| "an ignorable packet could not be written")?;
     }
     channels.open_channel(0, b"session", &[])?;
     await_open(&mut channels, 0)?;
@@ -1109,7 +1110,7 @@ fn ignored_packets_between_two_channels_do_not_break_the_connection()
         channels
             .transport_mut()
             .write_channel_payload(&[2])
-            .map_err(|()| "an ignorable packet could not be written")?;
+            .map_err(|_error| "an ignorable packet could not be written")?;
     }
     let second = channels.allocate_channel_id()?;
     channels.open_channel(second, b"session", &[])?;
