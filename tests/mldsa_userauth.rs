@@ -1,4 +1,5 @@
 //! In-memory draft-08 identities and Go-vendor certificates; no live ML-DSA peer.
+#![cfg(feature = "mldsa")]
 use neotales_ssh::{
     ClientAuthMethod, ClientConfig, Reader, ServerAuthPolicy, ServerConfig, Writer,
     auth::PublicKeySigner,

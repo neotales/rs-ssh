@@ -44,6 +44,8 @@ pub const RSA_SHA512: &str = SSH_RSA_SHA2_512;
 pub enum RsaHostKeyAlgorithm {
     /// Deprecated RSA PKCS#1 v1.5 with SHA-1; explicit legacy use only.
     /// Not parsed by `from_name` and never included in `supported`.
+    /// Only present with the `legacy-algorithms` feature.
+    #[cfg(feature = "legacy-algorithms")]
     LegacySha1,
     /// RSA PKCS#1 v1.5 with a SHA-256 digest.
     Sha256,
@@ -56,6 +58,7 @@ impl RsaHostKeyAlgorithm {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "legacy-algorithms")]
             Self::LegacySha1 => SSH_RSA,
             Self::Sha256 => SSH_RSA_SHA2_256,
             Self::Sha512 => SSH_RSA_SHA2_512,
@@ -514,6 +517,7 @@ impl RsaHostSigner {
         algorithm: RsaHostKeyAlgorithm,
     ) -> Result<Vec<u8>, RsaHostKeyError> {
         let raw_signature = match algorithm {
+            #[cfg(feature = "legacy-algorithms")]
             RsaHostKeyAlgorithm::LegacySha1 => self
                 .key
                 .sign(legacy_sha1_padding(), &sha1::Sha1::digest(exchange_hash)),
@@ -584,8 +588,12 @@ pub fn verify_host_key_signature(
 /// Verifies a deprecated SHA-1 RSA signature after an explicit legacy opt-in.
 /// Modern signatures are also accepted. Does not establish host trust.
 ///
+/// Only present with the `legacy-algorithms` feature, because that is the only
+/// build in which an `ssh-rsa` signature can verify at all.
+///
 /// # Errors
 /// Returns the same structural and signature errors as [`verify_host_key_signature`].
+#[cfg(feature = "legacy-algorithms")]
 pub fn verify_legacy_host_key_signature(
     public_key: &RsaPublicKey,
     signature_blob: &[u8],
@@ -606,6 +614,7 @@ fn verify_signature(
     }
 
     match algorithm {
+        #[cfg(feature = "legacy-algorithms")]
         RsaHostKeyAlgorithm::LegacySha1 => public_key
             .public_key()
             .verify(
@@ -773,11 +782,15 @@ fn decode_signature_blob_with_legacy(
     let mut reader = Reader::new(blob);
     let name = std::str::from_utf8(reader.read_string()?)
         .map_err(|_| RsaHostKeyError::UnsupportedAlgorithm)?;
+    let _ = legacy;
+    #[cfg(feature = "legacy-algorithms")]
     let algorithm = if legacy && name == SSH_RSA {
         RsaHostKeyAlgorithm::LegacySha1
     } else {
         RsaHostKeyAlgorithm::from_name(name)?
     };
+    #[cfg(not(feature = "legacy-algorithms"))]
+    let algorithm = RsaHostKeyAlgorithm::from_name(name)?;
     let signature = reader.read_string()?;
     if !reader.is_empty() {
         return Err(RsaHostKeyError::TrailingData);
@@ -788,6 +801,7 @@ fn decode_signature_blob_with_legacy(
     Ok((algorithm, signature))
 }
 
+#[cfg(feature = "legacy-algorithms")]
 fn legacy_sha1_padding() -> rsa::Pkcs1v15Sign {
     // RFC 8017 Appendix B.1: DER DigestInfo for id-sha1, including NULL.
     // Pkcs1v15Sign carries the explicit DigestInfo prefix for SHA-1 verification.

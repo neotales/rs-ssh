@@ -352,6 +352,9 @@ impl ServerConfig {
     /// Enables deprecated SHA-1, CBC, 3DES, RC4, and group1 algorithms.
     /// Appends them after modern choices. RSA SHA-1 still requires an RSA host key.
     /// Custom proposals containing these names are rejected without this call.
+    ///
+    /// Only present with the `legacy-algorithms` feature.
+    #[cfg(feature = "legacy-algorithms")]
     #[must_use]
     pub fn with_legacy_algorithms(mut self) -> Self {
         self.legacy_algorithms = true;
@@ -361,6 +364,9 @@ impl ServerConfig {
 
     /// Offers and permits `zlib@openssh.com`, activated only after authentication.
     /// Default configurations offer only `none`. Does not enable immediate `zlib`.
+    ///
+    /// Only present with the `compression` feature.
+    #[cfg(feature = "compression")]
     #[must_use]
     pub fn with_delayed_compression(mut self) -> Self {
         self.delayed_compression = true;
@@ -381,6 +387,9 @@ impl ServerConfig {
 
     /// Offers and permits RFC 4253 `zlib` from NEWKEYS, including authentication.
     /// Not enabled by default or by `with_delayed_compression`. Streams reset at rekey.
+    ///
+    /// Only present with the `compression` feature.
+    #[cfg(feature = "compression")]
     #[must_use]
     pub fn with_immediate_compression(mut self) -> Self {
         self.immediate_compression = true;
@@ -520,6 +529,9 @@ impl ServerConfig {
 
     /// Adds an explicit pure ML-DSA host signer and offers only its parameter set.
     /// No ML-DSA name is offered by default or without a matching configured key.
+    ///
+    /// Only present with the `mldsa` feature.
+    #[cfg(feature = "mldsa")]
     #[must_use]
     pub fn with_mldsa_host_key(mut self, signer: neotales_ssh::mldsa_hostkey::MldsaSigner) -> Self {
         let name = signer.public_key().algorithm().name();
@@ -539,6 +551,9 @@ impl ServerConfig {
     }
 
     /// Adds a composite OpenSSH 10.6+ post-quantum host key.
+    ///
+    /// Only present with the `mldsa` feature.
+    #[cfg(feature = "mldsa")]
     #[must_use]
     pub fn with_composite_host_key(
         mut self,
@@ -565,6 +580,9 @@ impl ServerConfig {
     /// # Errors
     /// Returns [`HostKeyError::InvalidPublicKey`] if the certificate is not a valid host
     /// certificate for `signer`.
+    ///
+    /// Only present with the `mldsa` feature.
+    #[cfg(feature = "mldsa")]
     pub fn with_composite_host_certificate(
         mut self,
         certificate_blob: Vec<u8>,
@@ -3189,7 +3207,6 @@ fn supported_server_kexinit(cookie: [u8; 16]) -> KexInit {
             KEX_MLKEM768X25519_SHA256.to_owned(),
             crate::kex::mlkem_nist::MLKEM1024_NISTP384_NAME.to_owned(),
             crate::kex::mlkem_nist::MLKEM768_NISTP256_NAME.to_owned(),
-            crate::kex::sntrup::NAME.to_owned(),
             CURVE25519_SHA256.to_owned(),
             CURVE25519_SHA256_LIBSSH.to_owned(),
             ECDH_SHA2_NISTP256.to_owned(),

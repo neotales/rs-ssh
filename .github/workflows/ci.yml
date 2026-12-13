@@ -85,6 +85,45 @@ jobs:
           command -v sshd >/dev/null
           cargo test --workspace -p neotales-ssh-e2e --all-features
 
+  # The feature surface, on one runner. `--all-features` hides a feature gate
+  # that only compiles when another feature supplies it, and a default build
+  # hides a mechanism that is not actually optional. Each `--no-default-features`
+  # line proves one capability stands alone; the full-feature line proves they
+  # compose. `tools/check-test-support-feature.sh` is here too, because the
+  # `test-support` hooks must be invisible in published docs.
+  features:
+    name: features
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: features
+
+      - name: No default features
+        run: |
+          cargo check -p neotales-ssh --no-default-features --all-targets
+          cargo test -p neotales-ssh --no-default-features
+
+      - name: Default features
+        run: cargo test -p neotales-ssh
+
+      - name: Each feature alone
+        run: |
+          cargo check -p neotales-ssh --no-default-features --features mldsa
+          cargo check -p neotales-ssh --no-default-features --features hashed-known-hosts
+          cargo check -p neotales-ssh --no-default-features --features legacy-algorithms
+          cargo check -p neotales-ssh --no-default-features --features compression
+          cargo check -p neotales-ssh --no-default-features --features sntrup
+
+      - name: Every production feature together
+        run: cargo test -p neotales-ssh --features "mldsa,hashed-known-hosts,legacy-algorithms,compression,sntrup"
+
+      - name: Test-support surface
+        run: bash tools/check-test-support-feature.sh
+
   msrv:
     name: msrv
     runs-on: ubuntu-latest

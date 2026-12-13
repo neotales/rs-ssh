@@ -1,3 +1,6 @@
+//! SSH transport compression primitives are compiled only with the
+//! `compression` feature; this whole binary exercises them.
+#![cfg(feature = "compression")]
 // `missing_docs` is a workspace lint aimed at the published API. An integration
 // test binary has no public API to document, so the lint firing here is noise
 // rather than a finding, and leaving it in makes the real count on the library

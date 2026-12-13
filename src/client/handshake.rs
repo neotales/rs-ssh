@@ -226,6 +226,10 @@ impl ClientConfig {
     /// Explicitly offers pure ML-DSA-44/65/87 draft host keys after existing choices.
     /// Defaults exclude these names. A custom KEXINIT can also opt in directly.
     /// Use `connect_with_host_keys` to supply application trust for these keys.
+    ///
+    /// Only present with the `mldsa` feature, which is what compiles the
+    /// verifier these names would reach.
+    #[cfg(feature = "mldsa")]
     #[must_use]
     pub fn with_mldsa_host_keys(mut self) -> Self {
         for name in ["ssh-mldsa-44", "ssh-mldsa-65", "ssh-mldsa-87"] {
@@ -246,6 +250,11 @@ impl ClientConfig {
     /// Enables deprecated SHA-1, CBC, 3DES, RC4, and group1 algorithms.
     /// Appends them after modern choices; never use this for untrusted legacy peers.
     /// Custom proposals containing these names are rejected without this call.
+    ///
+    /// Only present with the `legacy-algorithms` feature. Enabling that feature
+    /// compiles the mechanisms in; calling this method is what puts them in a
+    /// proposal.
+    #[cfg(feature = "legacy-algorithms")]
     #[must_use]
     pub fn with_legacy_algorithms(mut self) -> Self {
         self.legacy_algorithms = true;
@@ -255,6 +264,10 @@ impl ClientConfig {
 
     /// Offers and permits `zlib@openssh.com`, activated only after authentication.
     /// Default configurations offer only `none`. Does not enable immediate `zlib`.
+    ///
+    /// Only present with the `compression` feature. The default proposal is
+    /// `none` either way.
+    #[cfg(feature = "compression")]
     #[must_use]
     pub fn with_delayed_compression(mut self) -> Self {
         self.delayed_compression = true;
@@ -275,6 +288,9 @@ impl ClientConfig {
 
     /// Offers and permits RFC 4253 `zlib` from NEWKEYS, including authentication.
     /// Not enabled by default or by `with_delayed_compression`. Streams reset at rekey.
+    ///
+    /// Only present with the `compression` feature.
+    #[cfg(feature = "compression")]
     #[must_use]
     pub fn with_immediate_compression(mut self) -> Self {
         self.immediate_compression = true;
@@ -1652,7 +1668,6 @@ fn supported_client_kexinit(cookie: [u8; 16]) -> KexInit {
             KEX_MLKEM768X25519_SHA256.to_owned(),
             crate::kex::mlkem_nist::MLKEM1024_NISTP384_NAME.to_owned(),
             crate::kex::mlkem_nist::MLKEM768_NISTP256_NAME.to_owned(),
-            crate::kex::sntrup::NAME.to_owned(),
             CURVE25519_SHA256.to_owned(),
             CURVE25519_SHA256_LIBSSH.to_owned(),
             ECDH_SHA2_NISTP256.to_owned(),

@@ -3,11 +3,21 @@
 //! Compression is applied to the SSH packet payload before packet framing and
 //! removed after authenticated packet opening. The implementation uses the
 //! pure-Rust `miniz_oxide` backend selected by this crate's `flate2` feature.
+//!
+//! The `flate2` dependency, the zlib stream types and the zlib name variants
+//! below are compiled only with the `compression` feature. Without it,
+//! [`CompressionAlgorithm`] still exists and still spells [`COMPRESSION_NONE`],
+//! so the packet-protection API keeps one shape, [`CompressionAlgorithm::from_name`]
+//! recognises the zlib names and reports them as not compiled in, and no default
+//! proposal mentions compression in either configuration.
 
 use std::fmt;
+#[cfg(feature = "compression")]
 use std::io::Write;
 
+#[cfg(feature = "compression")]
 use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+#[cfg(feature = "compression")]
 use zeroize::Zeroizing;
 
 use neotales_ssh::MAX_PACKET_CONTENT;
@@ -52,19 +62,28 @@ impl std::error::Error for CompressionError {}
 pub enum CompressionAlgorithm {
     /// No compression.
     None,
-    /// OpenSSH zlib compression.
+    /// OpenSSH zlib compression. Only present with the `compression` feature.
+    #[cfg(feature = "compression")]
     Zlib,
     /// RFC 4253 zlib compression, active from NEWKEYS, including authentication.
+    /// Only present with the `compression` feature.
+    #[cfg(feature = "compression")]
     ImmediateZlib,
 }
 
 impl CompressionAlgorithm {
     /// Parses a negotiated compression name.
+    ///
+    /// Without the `compression` feature the two zlib names are recognised but
+    /// return `None`, so a caller learns that compression is not compiled in
+    /// rather than getting a mode it cannot run.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             COMPRESSION_NONE => Some(Self::None),
+            #[cfg(feature = "compression")]
             COMPRESSION_ZLIB_OPENSSH => Some(Self::Zlib),
+            #[cfg(feature = "compression")]
             COMPRESSION_ZLIB => Some(Self::ImmediateZlib),
             _ => None,
         }
@@ -75,15 +94,21 @@ impl CompressionAlgorithm {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => COMPRESSION_NONE,
+            #[cfg(feature = "compression")]
             Self::Zlib => COMPRESSION_ZLIB_OPENSSH,
+            #[cfg(feature = "compression")]
             Self::ImmediateZlib => COMPRESSION_ZLIB,
         }
     }
 }
 
 /// One outbound SSH zlib context, retained until NEWKEYS.
+///
+/// Only present with the `compression` feature.
+#[cfg(feature = "compression")]
 pub struct CompressionStream(ZlibEncoder<Vec<u8>>);
 
+#[cfg(feature = "compression")]
 impl fmt::Debug for CompressionStream {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -92,12 +117,14 @@ impl fmt::Debug for CompressionStream {
     }
 }
 
+#[cfg(feature = "compression")]
 impl Default for CompressionStream {
     fn default() -> Self {
         Self(ZlibEncoder::new(Vec::new(), Compression::default()))
     }
 }
 
+#[cfg(feature = "compression")]
 impl CompressionStream {
     /// Compresses a packet with a sync flush, never finishing the stream.
     ///
@@ -123,8 +150,12 @@ impl CompressionStream {
 }
 
 /// One inbound SSH zlib context, retained until NEWKEYS.
+///
+/// Only present with the `compression` feature.
+#[cfg(feature = "compression")]
 pub struct DecompressionStream(Decompress);
 
+#[cfg(feature = "compression")]
 impl fmt::Debug for DecompressionStream {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -133,12 +164,14 @@ impl fmt::Debug for DecompressionStream {
     }
 }
 
+#[cfg(feature = "compression")]
 impl Default for DecompressionStream {
     fn default() -> Self {
         Self(Decompress::new(true))
     }
 }
 
+#[cfg(feature = "compression")]
 impl DecompressionStream {
     /// Inflates one packet without requiring a stream-end marker.
     ///
@@ -189,6 +222,7 @@ impl DecompressionStream {
 ///
 /// Returns [`CompressionError`] for an oversized payload or a local encoder
 /// failure.
+#[cfg(feature = "compression")]
 pub fn compress_payload(payload: &[u8]) -> Result<Vec<u8>, CompressionError> {
     if payload.len() > MAX_COMPRESSED_PAYLOAD {
         return Err(CompressionError::LimitExceeded);
@@ -212,6 +246,7 @@ pub fn compress_payload(payload: &[u8]) -> Result<Vec<u8>, CompressionError> {
 ///
 /// Returns [`CompressionError`] for an oversized, malformed, truncated, or
 /// trailing-data stream.
+#[cfg(feature = "compression")]
 pub fn decompress_payload(payload: &[u8]) -> Result<Vec<u8>, CompressionError> {
     if payload.is_empty() || payload.len() > MAX_COMPRESSED_PAYLOAD {
         return Err(if payload.is_empty() {

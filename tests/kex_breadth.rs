@@ -58,6 +58,7 @@ fn new_and_baseline_exchanges_complete_with_correct_session_widths_and_stages()
         ("mlkem768x25519-sha256", 32),
         ("mlkem1024nistp384-sha384", 48),
         ("mlkem768nistp256-sha256", 32),
+        #[cfg(feature = "sntrup")]
         ("sntrup761x25519-sha512@openssh.com", 64),
         ("ecdh-sha2-nistp384", 48),
         ("ecdh-sha2-nistp521", 64),
@@ -152,7 +153,6 @@ fn defaults_retain_existing_choices_and_advertise_only_modern_names_once() {
             "mlkem768x25519-sha256",
             "mlkem1024nistp384-sha384",
             "mlkem768nistp256-sha256",
-            "sntrup761x25519-sha512@openssh.com",
             "curve25519-sha256",
             "ecdh-sha2-nistp256",
             "diffie-hellman-group16-sha512",
@@ -170,13 +170,19 @@ fn defaults_retain_existing_choices_and_advertise_only_modern_names_once() {
             );
         }
         assert_eq!(
-            &proposal.kex_algorithms[..4],
+            &proposal.kex_algorithms[..3],
             &[
                 "mlkem768x25519-sha256",
                 "mlkem1024nistp384-sha384",
                 "mlkem768nistp256-sha256",
-                "sntrup761x25519-sha512@openssh.com",
             ]
+        );
+        assert!(
+            !proposal
+                .kex_algorithms
+                .iter()
+                .any(|name| name == "sntrup761x25519-sha512@openssh.com"),
+            "sntrup is opt-in only, even with the feature enabled"
         );
         for name in [
             "diffie-hellman-group-exchange-sha1",

@@ -1086,7 +1086,8 @@ fn default_proposal_advertises_only_implemented_mechanisms_and_required_categori
             "mlkem768x25519-sha256",
             "mlkem1024nistp384-sha384",
             "mlkem768nistp256-sha256",
-            "sntrup761x25519-sha512@openssh.com",
+            // `sntrup761x25519-sha512@openssh.com` is never a default even with
+            // the `sntrup` feature; a caller selects it in an explicit KEXINIT.
             CURVE25519_SHA256,
             CURVE25519_SHA256_LIBSSH,
             ECDH_SHA2_NISTP256,
@@ -1102,7 +1103,9 @@ fn default_proposal_advertises_only_implemented_mechanisms_and_required_categori
     assert_eq!(
         kexinit.server_host_key_algorithms,
         [
+            #[cfg(feature = "mldsa")]
             "ssh-mldsa44-ed25519",
+            #[cfg(feature = "mldsa")]
             "ssh-mldsa87-p384",
             HOST_KEY_SSH_ED25519,
             "rsa-sha2-512",

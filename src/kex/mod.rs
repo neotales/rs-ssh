@@ -27,6 +27,7 @@ mod ecdh_p256;
 #[path = "mlkem768_x25519.rs"]
 pub(crate) mod mlkem768_x25519;
 pub(crate) mod mlkem_nist;
+#[cfg(feature = "sntrup")]
 pub(crate) mod sntrup;
 // Legacy codec harnesses include this file without the transport dispatchers.
 // Their unused modern entry points are exercised through both public transports
@@ -66,6 +67,14 @@ pub(crate) const SSH_MSG_KEX_ECDH_REPLY: u8 = 31;
 
 /// The maximum output length accepted by the RFC 4253 key-expansion function.
 pub(crate) const MAX_DERIVED_KEY_LENGTH: usize = 1_048_576;
+
+/// The OpenSSH `sntrup761x25519-sha512@openssh.com` hybrid key-exchange name.
+///
+/// Spelled unconditionally so the name stays part of the wire vocabulary a build
+/// without the `sntrup` feature recognises, and can therefore be refused as an
+/// unsupported mechanism instead of an unknown one. The mechanism itself is
+/// compiled only with the `sntrup` feature.
+pub(crate) const SNTRUP_NAME: &str = "sntrup761x25519-sha512@openssh.com";
 
 /// A safe error produced while preparing or completing an SSH key exchange.
 ///

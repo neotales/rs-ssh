@@ -18,8 +18,14 @@ use zeroize::Zeroize;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HostPublicKey {
     /// Composite OpenSSH 10.6+ PQ + classical key verified directly.
+    ///
+    /// Only present with the `mldsa` feature.
+    #[cfg(feature = "mldsa")]
     Composite(neotales_ssh::composite_hostkey::CompositePublicKey),
     /// Pure ML-DSA key verified with empty context; application trust is separate.
+    ///
+    /// Only present with the `mldsa` feature.
+    #[cfg(feature = "mldsa")]
     Mldsa(neotales_ssh::mldsa_hostkey::MldsaPublicKey),
     /// Callback-verified OpenSSH security-key blob; no hardware provenance claim.
     SecurityKey(Vec<u8>),
@@ -46,7 +52,9 @@ impl HostPublicKey {
     /// Returns a bounded host-key error if encoding fails.
     pub fn to_blob(&self) -> Result<Vec<u8>, HostKeyError> {
         match self {
+            #[cfg(feature = "mldsa")]
             Self::Composite(key) => key.to_blob().map_err(map_composite_error),
+            #[cfg(feature = "mldsa")]
             Self::Mldsa(key) => key.to_blob().map_err(|_| HostKeyError::InvalidPublicKey),
             Self::Certificate(blob) | Self::SecurityKey(blob) => Ok(blob.clone()),
             Self::Ed25519(key) => key.to_blob(),
@@ -80,7 +88,9 @@ where
     // SHA-2 algorithm negotiated in KEXINIT. Never infer it from the blob.
     let signature_algorithm = match algorithm {
         neotales_ssh::cert::SSH_ED25519_CERT_V01 => SSH_ED25519,
+        #[cfg(feature = "mldsa")]
         neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT => neotales_ssh::cert::SSH_MLDSA44_ED25519,
+        #[cfg(feature = "mldsa")]
         neotales_ssh::cert::SSH_MLDSA87_P384_CERT => neotales_ssh::cert::SSH_MLDSA87_P384,
         _ => algorithm,
     };
@@ -88,13 +98,16 @@ where
         return Err(HostKeyError::UnsupportedAlgorithm);
     }
     let (key, legacy) = match algorithm {
+        #[cfg(feature = "mldsa")]
         neotales_ssh::cert::SSH_MLDSA44_ED25519 | neotales_ssh::cert::SSH_MLDSA87_P384 => {
             verify_composite_host_key(algorithm, blob, signature, hash)?
         }
+        #[cfg(feature = "mldsa")]
         neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT
         | neotales_ssh::cert::SSH_MLDSA87_P384_CERT => {
             verify_composite_host_certificate(algorithm, blob, signature, hash)?
         }
+        #[cfg(feature = "mldsa")]
         "ssh-mldsa-44" | "ssh-mldsa-65" | "ssh-mldsa-87" => {
             let key = neotales_ssh::mldsa_hostkey::MldsaPublicKey::from_blob(blob)
                 .map_err(|_| HostKeyError::InvalidPublicKey)?;
@@ -131,18 +144,9 @@ where
                 Some(verified),
             )
         }
-        "rsa-sha2-256" | "rsa-sha2-512" | "ssh-rsa" => {
-            let key = neotales_ssh::rsa_hostkey::RsaPublicKey::from_blob(blob)
-                .map_err(|_| HostKeyError::InvalidPublicKey)?;
-            // The handshake admits this name only from a policy-gated proposal.
-            let verify = if algorithm == "ssh-rsa" {
-                neotales_ssh::rsa_hostkey::verify_legacy_host_key_signature
-            } else {
-                neotales_ssh::rsa_hostkey::verify_host_key_signature
-            };
-            verify(&key, signature, hash).map_err(|_| HostKeyError::InvalidSignature)?;
-            (HostPublicKey::Rsa(key), None)
-        }
+        "rsa-sha2-256" | "rsa-sha2-512" => verify_rsa_host_key(algorithm, blob, signature, hash)?,
+        #[cfg(feature = "legacy-algorithms")]
+        "ssh-rsa" => verify_rsa_host_key(algorithm, blob, signature, hash)?,
         "ecdsa-sha2-nistp256" => {
             let key = neotales_ssh::ecdsa_hostkey::EcdsaPublicKey::from_blob(blob)
                 .map_err(|_| HostKeyError::InvalidPublicKey)?;
@@ -178,6 +182,34 @@ where
     }
 }
 
+/// Verifies an RSA host-key signature for the negotiated name.
+///
+/// `ssh-rsa` means PKCS#1 v1.5 over SHA-1 and is reachable only with the
+/// `legacy-algorithms` feature and only from a policy-gated proposal; the two
+/// SHA-2 names are the modern path. Kept out of the dispatch match because the
+/// match is already at the line budget.
+fn verify_rsa_host_key(
+    algorithm: &str,
+    blob: &[u8],
+    signature: &[u8],
+    hash: &[u8],
+) -> Result<(HostPublicKey, Option<VerifiedHostKey>), HostKeyError> {
+    let key = neotales_ssh::rsa_hostkey::RsaPublicKey::from_blob(blob)
+        .map_err(|_| HostKeyError::InvalidPublicKey)?;
+    #[cfg(feature = "legacy-algorithms")]
+    if algorithm == "ssh-rsa" {
+        neotales_ssh::rsa_hostkey::verify_legacy_host_key_signature(&key, signature, hash)
+            .map_err(|_| HostKeyError::InvalidSignature)?;
+        return Ok((HostPublicKey::Rsa(key), None));
+    }
+    #[cfg(not(feature = "legacy-algorithms"))]
+    let _ = algorithm;
+    neotales_ssh::rsa_hostkey::verify_host_key_signature(&key, signature, hash)
+        .map_err(|_| HostKeyError::InvalidSignature)?;
+    Ok((HostPublicKey::Rsa(key), None))
+}
+
+#[cfg(feature = "mldsa")]
 fn map_composite_error(error: neotales_ssh::hostkey::HostKeyError) -> HostKeyError {
     use neotales_ssh::hostkey::HostKeyError as LibError;
     match error {
@@ -193,6 +225,7 @@ fn map_composite_error(error: neotales_ssh::hostkey::HostKeyError) -> HostKeyErr
     }
 }
 
+#[cfg(feature = "mldsa")]
 fn verify_composite_host_key(
     algorithm: &str,
     blob: &[u8],
@@ -208,6 +241,7 @@ fn verify_composite_host_key(
     Ok((HostPublicKey::Composite(key), None))
 }
 
+#[cfg(feature = "mldsa")]
 fn verify_composite_host_certificate(
     algorithm: &str,
     blob: &[u8],
@@ -237,11 +271,14 @@ fn verify_composite_host_certificate(
 
 #[derive(Debug)]
 pub(crate) enum HostSigner {
+    #[cfg(feature = "mldsa")]
     Composite(Box<neotales_ssh::composite_hostkey::CompositeSigner>),
+    #[cfg(feature = "mldsa")]
     CompositeCertificate {
         signer: Box<neotales_ssh::composite_hostkey::CompositeSigner>,
         blob: Vec<u8>,
     },
+    #[cfg(feature = "mldsa")]
     Mldsa(Box<neotales_ssh::mldsa_hostkey::MldsaSigner>),
     Certificate {
         signer: std::sync::Arc<Ed25519Signer>,
@@ -256,38 +293,51 @@ pub(crate) enum HostSigner {
 
 impl HostSigner {
     pub(crate) fn supports(&self, algorithm: &str) -> bool {
+        #[cfg(feature = "mldsa")]
         if let Self::Composite(signer) = self {
             return signer.algorithm_name() == algorithm;
         }
+        #[cfg(feature = "mldsa")]
         if let Self::CompositeCertificate { signer, .. } = self {
             return signer.certificate_algorithm_name() == algorithm;
         }
+        #[cfg(feature = "mldsa")]
         if let Self::Mldsa(signer) = self {
             return signer.public_key().algorithm().name() == algorithm;
         }
-        matches!(
+        let supported = matches!(
             (self, algorithm),
             (
                 Self::Certificate { .. },
                 neotales_ssh::cert::SSH_ED25519_CERT_V01
             ) | (Self::Ed25519(_), SSH_ED25519)
-                | (Self::Rsa(_), "rsa-sha2-256" | "rsa-sha2-512" | "ssh-rsa")
+                | (Self::Rsa(_), "rsa-sha2-256" | "rsa-sha2-512")
                 | (Self::Ecdsa(_), "ecdsa-sha2-nistp256")
                 | (Self::EcdsaP384(_), "ecdsa-sha2-nistp384")
                 | (Self::EcdsaP521(_), "ecdsa-sha2-nistp521")
-        )
+        );
+        #[cfg(feature = "legacy-algorithms")]
+        if matches!((self, algorithm), (Self::Rsa(_), "ssh-rsa")) {
+            return true;
+        }
+        supported
     }
 
     pub(crate) fn public_key_blob(&self) -> Result<Vec<u8>, HostKeyError> {
         match self {
+            #[cfg(feature = "mldsa")]
             Self::Composite(signer) => signer.public_key_blob().map_err(map_composite_error),
+            #[cfg(feature = "mldsa")]
             Self::CompositeCertificate { blob, .. } | Self::Certificate { blob, .. } => {
                 Ok(blob.clone())
             }
+            #[cfg(feature = "mldsa")]
             Self::Mldsa(signer) => signer
                 .public_key()
                 .to_blob()
                 .map_err(|_| HostKeyError::InvalidPublicKey),
+            #[cfg(not(feature = "mldsa"))]
+            Self::Certificate { blob, .. } => Ok(blob.clone()),
             Self::Ed25519(signer) => signer.public_key_blob(),
             Self::Rsa(signer) => signer
                 .public_key_blob()
@@ -309,24 +359,31 @@ impl HostSigner {
             return Err(HostKeyError::UnsupportedAlgorithm);
         }
         match self {
+            #[cfg(feature = "mldsa")]
             Self::Composite(signer) | Self::CompositeCertificate { signer, .. } => {
                 signer.sign(hash).map_err(map_composite_error)
             }
+            #[cfg(feature = "mldsa")]
             Self::Mldsa(signer) => signer.sign(hash).map_err(|_| HostKeyError::SigningFailed),
             Self::Certificate { signer, .. } | Self::Ed25519(signer) => {
                 signer.sign_exchange_hash(hash)
             }
-            Self::Rsa(signer) => signer
-                .sign_with_algorithm(
-                    hash,
-                    if algorithm == "ssh-rsa" {
-                        neotales_ssh::rsa_hostkey::RsaHostKeyAlgorithm::LegacySha1
-                    } else {
-                        neotales_ssh::rsa_hostkey::RsaHostKeyAlgorithm::from_name(algorithm)
-                            .map_err(|_| HostKeyError::UnsupportedAlgorithm)?
-                    },
-                )
-                .map_err(|_| HostKeyError::SigningFailed),
+            Self::Rsa(signer) => {
+                #[cfg(feature = "legacy-algorithms")]
+                let algorithm = if algorithm == "ssh-rsa" {
+                    neotales_ssh::rsa_hostkey::RsaHostKeyAlgorithm::LegacySha1
+                } else {
+                    neotales_ssh::rsa_hostkey::RsaHostKeyAlgorithm::from_name(algorithm)
+                        .map_err(|_| HostKeyError::UnsupportedAlgorithm)?
+                };
+                #[cfg(not(feature = "legacy-algorithms"))]
+                let algorithm =
+                    neotales_ssh::rsa_hostkey::RsaHostKeyAlgorithm::from_name(algorithm)
+                        .map_err(|_| HostKeyError::UnsupportedAlgorithm)?;
+                signer
+                    .sign_with_algorithm(hash, algorithm)
+                    .map_err(|_| HostKeyError::SigningFailed)
+            }
             Self::Ecdsa(signer) => signer
                 .sign_exchange_hash(hash)
                 .map_err(|_| HostKeyError::SigningFailed),

@@ -13,17 +13,20 @@ use neotales_ssh::chacha_cipher::{ChaChaCipher, ChaChaCipherError};
 
 use crate::MAX_PACKET_CONTENT;
 use crate::kex::wipes_itself_on_drop;
+use neotales_ssh::compression::CompressionAlgorithm;
+#[cfg(feature = "compression")]
 use neotales_ssh::compression::{
-    CompressionAlgorithm, CompressionError, CompressionStream, DecompressionStream,
-    padding_for_payload,
+    CompressionError, CompressionStream, DecompressionStream, padding_for_payload,
 };
 
 use aes::cipher::{InnerIvInit, KeyInit, StreamCipher, StreamCipherSeek};
 use aes_gcm::aead::AeadInOut;
 use hmac::Mac;
 
+#[cfg(feature = "legacy-algorithms")]
 #[path = "legacy_cipher.rs"]
 mod legacy_cipher;
+#[cfg(feature = "legacy-algorithms")]
 use legacy_cipher::LegacyCipher;
 
 const AES128_CTR_NAME: &str = "aes128-ctr";
@@ -52,6 +55,7 @@ const CHACHA_KEY_SIZE: usize = 64;
 const CHACHA_IV_SIZE: usize = 8;
 
 type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+#[cfg(feature = "legacy-algorithms")]
 type HmacSha1 = hmac::Hmac<sha1::Sha1>;
 type HmacSha512 = hmac::Hmac<sha2::Sha512>;
 type GcmNonce = aes_gcm::Nonce<aes::cipher::consts::U12>;
@@ -85,6 +89,10 @@ pub enum PacketProtectionError {
     /// the suite's processed-packet count is unavailable.
     CounterExhausted,
     /// The negotiated compression stream was malformed or exceeded its bound.
+    ///
+    /// Unused, and therefore allowed dead, in a build without the `compression`
+    /// feature: no compressed payload can arrive to produce it.
+    #[cfg_attr(not(feature = "compression"), allow(dead_code))]
     InvalidCompression,
 }
 
@@ -110,8 +118,11 @@ impl std::error::Error for PacketProtectionError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CipherAlgorithm {
+    #[cfg(feature = "legacy-algorithms")]
     Aes128Cbc,
+    #[cfg(feature = "legacy-algorithms")]
     Aes256Cbc,
+    #[cfg(feature = "legacy-algorithms")]
     DesCbc,
     Aes128Ctr,
     Aes256Ctr,
@@ -123,8 +134,11 @@ enum CipherAlgorithm {
 impl CipherAlgorithm {
     const fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "legacy-algorithms")]
             Self::Aes128Cbc => "aes128-cbc",
+            #[cfg(feature = "legacy-algorithms")]
             Self::Aes256Cbc => "aes256-cbc",
+            #[cfg(feature = "legacy-algorithms")]
             Self::DesCbc => "3des-cbc",
             Self::Aes128Ctr => AES128_CTR_NAME,
             Self::Aes256Ctr => AES256_CTR_NAME,
@@ -136,8 +150,13 @@ impl CipherAlgorithm {
 
     const fn key_size(self) -> usize {
         match self {
-            Self::Aes128Cbc | Self::Aes128Ctr | Self::Aes128Gcm => 16,
-            Self::Aes256Cbc | Self::Aes256Ctr | Self::Aes256Gcm => 32,
+            Self::Aes128Ctr | Self::Aes128Gcm => 16,
+            #[cfg(feature = "legacy-algorithms")]
+            Self::Aes128Cbc => 16,
+            Self::Aes256Ctr | Self::Aes256Gcm => 32,
+            #[cfg(feature = "legacy-algorithms")]
+            Self::Aes256Cbc => 32,
+            #[cfg(feature = "legacy-algorithms")]
             Self::DesCbc => 24,
             Self::Chacha20Poly1305 => CHACHA_KEY_SIZE,
         }
@@ -151,14 +170,43 @@ impl CipherAlgorithm {
         matches!(self, Self::Chacha20Poly1305)
     }
 
+    // Without the feature there is no legacy variant for the body to match, so
+    // the argument is unused there and only there.
+    #[cfg_attr(not(feature = "legacy-algorithms"), allow(clippy::unused_self))]
     const fn is_legacy(self) -> bool {
-        matches!(self, Self::Aes128Cbc | Self::Aes256Cbc | Self::DesCbc)
+        #[cfg(feature = "legacy-algorithms")]
+        {
+            matches!(self, Self::Aes128Cbc | Self::Aes256Cbc | Self::DesCbc)
+        }
+        #[cfg(not(feature = "legacy-algorithms"))]
+        {
+            false
+        }
+    }
+
+    /// Whether this cipher's block size is eight octets rather than sixteen.
+    ///
+    /// Only `3des-cbc` has an eight-octet block among the suites this crate
+    /// negotiates. Spelled as a method so the alignment rule and the legacy
+    /// cipher catalog cannot disagree behind a feature gate.
+    #[cfg_attr(not(feature = "legacy-algorithms"), allow(clippy::unused_self))]
+    const fn has_eight_byte_blocks(self) -> bool {
+        #[cfg(feature = "legacy-algorithms")]
+        {
+            matches!(self, Self::DesCbc)
+        }
+        #[cfg(not(feature = "legacy-algorithms"))]
+        {
+            false
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IntegrityAlgorithm {
+    #[cfg(feature = "legacy-algorithms")]
     HmacSha1,
+    #[cfg(feature = "legacy-algorithms")]
     HmacSha1Etm,
     HmacSha256,
     HmacSha512,
@@ -169,7 +217,9 @@ enum IntegrityAlgorithm {
 impl IntegrityAlgorithm {
     const fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "legacy-algorithms")]
             Self::HmacSha1 => "hmac-sha1",
+            #[cfg(feature = "legacy-algorithms")]
             Self::HmacSha1Etm => "hmac-sha1-etm@openssh.com",
             Self::HmacSha256 => HMAC_SHA2_256_NAME,
             Self::HmacSha512 => HMAC_SHA2_512_NAME,
@@ -180,6 +230,7 @@ impl IntegrityAlgorithm {
 
     const fn key_size(self) -> usize {
         match self {
+            #[cfg(feature = "legacy-algorithms")]
             Self::HmacSha1 | Self::HmacSha1Etm => 20,
             Self::HmacSha256 | Self::HmacSha256Etm => SHA256_KEY_SIZE,
             Self::HmacSha512 | Self::HmacSha512Etm => SHA512_KEY_SIZE,
@@ -188,6 +239,7 @@ impl IntegrityAlgorithm {
 
     const fn tag_size(self) -> usize {
         match self {
+            #[cfg(feature = "legacy-algorithms")]
             Self::HmacSha1 | Self::HmacSha1Etm => 20,
             Self::HmacSha256 | Self::HmacSha256Etm => SHA256_KEY_SIZE,
             Self::HmacSha512 | Self::HmacSha512Etm => SHA512_KEY_SIZE,
@@ -195,10 +247,11 @@ impl IntegrityAlgorithm {
     }
 
     const fn encrypt_then_mac(self) -> bool {
-        matches!(
-            self,
-            Self::HmacSha1Etm | Self::HmacSha256Etm | Self::HmacSha512Etm
-        )
+        #[cfg(feature = "legacy-algorithms")]
+        if matches!(self, Self::HmacSha1Etm) {
+            return true;
+        }
+        matches!(self, Self::HmacSha256Etm | Self::HmacSha512Etm)
     }
 }
 
@@ -236,14 +289,23 @@ impl PacketSuite {
     }
 
     /// Validates a suite after an explicit caller legacy-policy decision.
+    ///
+    /// `legacy` is only meaningful with the `legacy-algorithms` feature; without
+    /// it the deprecated names are not in the catalog, so passing `true` cannot
+    /// select one.
     pub(crate) fn new_with_legacy(
         encryption_name: &str,
         integrity_name: Option<&str>,
         legacy: bool,
     ) -> Result<Self, PacketProtectionError> {
+        #[cfg(not(feature = "legacy-algorithms"))]
+        let _ = legacy;
         let cipher = match encryption_name {
+            #[cfg(feature = "legacy-algorithms")]
             "aes128-cbc" if legacy => CipherAlgorithm::Aes128Cbc,
+            #[cfg(feature = "legacy-algorithms")]
             "aes256-cbc" if legacy => CipherAlgorithm::Aes256Cbc,
+            #[cfg(feature = "legacy-algorithms")]
             "3des-cbc" if legacy => CipherAlgorithm::DesCbc,
             AES128_CTR_NAME => CipherAlgorithm::Aes128Ctr,
             AES256_CTR_NAME => CipherAlgorithm::Aes256Ctr,
@@ -253,7 +315,9 @@ impl PacketSuite {
             _ => return Err(PacketProtectionError::UnsupportedSuite),
         };
         let integrity = match integrity_name {
+            #[cfg(feature = "legacy-algorithms")]
             Some("hmac-sha1") if legacy => Some(IntegrityAlgorithm::HmacSha1),
+            #[cfg(feature = "legacy-algorithms")]
             Some("hmac-sha1-etm@openssh.com") if legacy => Some(IntegrityAlgorithm::HmacSha1Etm),
             Some(HMAC_SHA2_256_NAME) => Some(IntegrityAlgorithm::HmacSha256),
             Some(HMAC_SHA2_512_NAME) => Some(IntegrityAlgorithm::HmacSha512),
@@ -298,9 +362,16 @@ impl PacketSuite {
     }
 
     /// Bytes needed to probe an encrypted length without consuming cipher state.
+    ///
+    /// The transport is the caller; the source-borrowing test harnesses that
+    /// include this module without the transport are why this is allowed dead in
+    /// a build where no cipher returns anything but four bytes.
+    #[cfg_attr(not(feature = "legacy-algorithms"), allow(dead_code))]
     pub(crate) const fn length_probe_size(self) -> usize {
         match self.cipher {
+            #[cfg(feature = "legacy-algorithms")]
             CipherAlgorithm::Aes128Cbc | CipherAlgorithm::Aes256Cbc => 16,
+            #[cfg(feature = "legacy-algorithms")]
             CipherAlgorithm::DesCbc => 8,
             _ => 4,
         }
@@ -431,7 +502,7 @@ impl PacketAlignment {
             Some(name) => name.contains("-etm@openssh.com"),
         };
         Self {
-            block_size: if suite.is_chacha() || matches!(suite.cipher, CipherAlgorithm::DesCbc) {
+            block_size: if suite.is_chacha() || suite.cipher.has_eight_byte_blocks() {
                 CHACHA_BLOCK_SIZE
             } else {
                 AES_BLOCK_SIZE
@@ -612,6 +683,7 @@ struct ChachaState {
     cipher: ChaChaCipher,
 }
 
+#[cfg(feature = "legacy-algorithms")]
 struct LegacyState {
     cipher: LegacyCipher,
     integrity: IntegrityAlgorithm,
@@ -619,6 +691,7 @@ struct LegacyState {
 }
 
 enum ProtectorState {
+    #[cfg(feature = "legacy-algorithms")]
     Legacy(LegacyState),
     Ctr(CtrState),
     Gcm(GcmState),
@@ -632,22 +705,30 @@ impl ProtectorState {
         }
 
         if suite.cipher.is_legacy() {
-            let integrity = suite
-                .integrity
-                .ok_or(PacketProtectionError::InvalidKeyMaterial)?;
-            let integrity_key = material
-                .integrity_key
-                .as_ref()
-                .ok_or(PacketProtectionError::InvalidKeyMaterial)?;
-            if integrity_key.len() != integrity.key_size() {
-                return Err(PacketProtectionError::InvalidKeyMaterial);
+            #[cfg(feature = "legacy-algorithms")]
+            {
+                let integrity = suite
+                    .integrity
+                    .ok_or(PacketProtectionError::InvalidKeyMaterial)?;
+                let integrity_key = material
+                    .integrity_key
+                    .as_ref()
+                    .ok_or(PacketProtectionError::InvalidKeyMaterial)?;
+                if integrity_key.len() != integrity.key_size() {
+                    return Err(PacketProtectionError::InvalidKeyMaterial);
+                }
+                let cipher =
+                    LegacyCipher::new(suite.cipher, &material.encryption_key, &material.iv)?;
+                return Ok(Self::Legacy(LegacyState {
+                    cipher,
+                    integrity,
+                    integrity_key: integrity_key.clone(),
+                }));
             }
-            let cipher = LegacyCipher::new(suite.cipher, &material.encryption_key, &material.iv)?;
-            return Ok(Self::Legacy(LegacyState {
-                cipher,
-                integrity,
-                integrity_key: integrity_key.clone(),
-            }));
+            #[cfg(not(feature = "legacy-algorithms"))]
+            {
+                return Err(PacketProtectionError::UnsupportedSuite);
+            }
         }
 
         if suite.cipher.is_chacha() {
@@ -720,8 +801,14 @@ pub(crate) struct PacketProtector {
     seal_input: PlaintextBytes,
     suite: PacketSuite,
     compression: CompressionAlgorithm,
+    // Written by `activate_compression` in every build, because the handshake
+    // calls it after USERAUTH_SUCCESS unconditionally, and read only where a
+    // compression stream exists.
+    #[cfg_attr(not(feature = "compression"), allow(dead_code))]
     compression_active: bool,
+    #[cfg(feature = "compression")]
     compressor: Option<CompressionStream>,
+    #[cfg(feature = "compression")]
     decompressor: Option<DecompressionStream>,
     state: ProtectorState,
     last_chacha_seal: Option<u32>,
@@ -776,7 +863,9 @@ impl PacketProtector {
             suite,
             compression,
             compression_active: true,
+            #[cfg(feature = "compression")]
             compressor: None,
+            #[cfg(feature = "compression")]
             decompressor: None,
             last_chacha_seal: None,
         })
@@ -802,6 +891,10 @@ impl PacketProtector {
     }
 
     /// Returns the negotiated compression mode.
+    ///
+    /// The transport is the caller; a source-borrowing harness that does not
+    /// include it has no use for the value.
+    #[cfg_attr(not(feature = "compression"), allow(dead_code))]
     #[must_use]
     pub(crate) const fn compression(&self) -> CompressionAlgorithm {
         self.compression
@@ -838,6 +931,7 @@ impl PacketProtector {
         input: &[u8],
     ) -> Result<u32, PacketProtectionError> {
         match &self.state {
+            #[cfg(feature = "legacy-algorithms")]
             ProtectorState::Legacy(state) => {
                 if state.integrity.encrypt_then_mac() {
                     return Err(PacketProtectionError::UnsupportedSuite);
@@ -910,8 +1004,11 @@ impl PacketProtector {
         let state = ProtectorState::new(suite, key_material)?;
         self.suite = suite;
         self.compression = compression;
-        self.compressor = None;
-        self.decompressor = None;
+        #[cfg(feature = "compression")]
+        {
+            self.compressor = None;
+            self.decompressor = None;
+        }
         self.state = state;
         self.last_chacha_seal = None;
         self.seal_input.bytes.clear();
@@ -952,12 +1049,14 @@ impl PacketProtector {
         {
             return Err(PacketProtectionError::InvalidPacket);
         }
+        #[cfg(feature = "compression")]
         let selected =
             if self.compression_active || self.compression == CompressionAlgorithm::ImmediateZlib {
                 self.compression
             } else {
                 CompressionAlgorithm::None
             };
+        #[cfg(feature = "compression")]
         let (payload, padding) = match selected {
             CompressionAlgorithm::None => (self.stage_seal_input(payload), padding.to_vec()),
             CompressionAlgorithm::Zlib | CompressionAlgorithm::ImmediateZlib => {
@@ -987,6 +1086,8 @@ impl PacketProtector {
                 (staged, padding)
             }
         };
+        #[cfg(not(feature = "compression"))]
+        let (payload, padding) = (self.stage_seal_input(payload), padding.to_vec());
         let packet = match self.seal_payload(sequence_number, payload.as_slice(), &padding) {
             Ok(packet) => packet,
             Err(error) => {
@@ -1037,6 +1138,7 @@ impl PacketProtector {
             return Ok(clear_packet.into_ciphertext());
         }
         match &mut self.state {
+            #[cfg(feature = "legacy-algorithms")]
             ProtectorState::Legacy(state) => {
                 let mut cipher = state.cipher.clone();
                 let tag = if state.integrity.encrypt_then_mac() {
@@ -1125,6 +1227,7 @@ impl PacketProtector {
         sequence_number: u32,
         input: &[u8],
     ) -> Result<Vec<u8>, PacketProtectionError> {
+        #[cfg(feature = "compression")]
         let compression = ((self.compression_active
             || self.compression == CompressionAlgorithm::ImmediateZlib)
             && self.compression != CompressionAlgorithm::None)
@@ -1132,8 +1235,11 @@ impl PacketProtector {
                 self.decompressor
                     .get_or_insert_with(DecompressionStream::default)
             });
+        #[cfg(not(feature = "compression"))]
+        let compression = NO_DECOMPRESSOR;
         let alignment = PacketAlignment::for_suite(self.suite);
         match &mut self.state {
+            #[cfg(feature = "legacy-algorithms")]
             ProtectorState::Legacy(state) => {
                 open_legacy(state, sequence_number, input, compression, alignment)
             }
@@ -1150,6 +1256,20 @@ impl PacketProtector {
         }
     }
 }
+
+/// The decompression state an open helper is given.
+///
+/// With the `compression` feature it is the retained stream for this direction.
+/// Without it there is nothing to decompress, and a zero-sized marker keeps the
+/// open helpers to one signature in both configurations rather than duplicating
+/// each of them behind a feature gate.
+#[cfg(feature = "compression")]
+type PacketDecompressor<'a> = Option<&'a mut DecompressionStream>;
+#[cfg(not(feature = "compression"))]
+type PacketDecompressor<'a> = std::marker::PhantomData<&'a ()>;
+
+#[cfg(not(feature = "compression"))]
+const NO_DECOMPRESSOR: PacketDecompressor<'static> = std::marker::PhantomData;
 
 /// The widest authentication tag any suite appends after the clear packet.
 ///
@@ -1441,7 +1561,7 @@ fn open_chacha(
     state: &mut ChachaState,
     sequence_number: u32,
     input: &[u8],
-    compression: Option<&mut DecompressionStream>,
+    compression: PacketDecompressor<'_>,
     alignment: PacketAlignment,
 ) -> Result<Vec<u8>, PacketProtectionError> {
     let clear = PlaintextBytes::new(
@@ -1458,10 +1578,15 @@ fn open_chacha(
     decompress_if_selected(payload, compression)
 }
 
+// The open helpers are infallible here only because there is nothing that can
+// fail without a decompressor; the signature stays identical so no caller is
+// duplicated behind a feature gate.
+#[cfg_attr(not(feature = "compression"), allow(clippy::unnecessary_wraps))]
 fn decompress_if_selected(
     payload: Vec<u8>,
-    compression: Option<&mut DecompressionStream>,
+    compression: PacketDecompressor<'_>,
 ) -> Result<Vec<u8>, PacketProtectionError> {
+    #[cfg(feature = "compression")]
     match compression {
         None => Ok(payload),
         Some(stream) => {
@@ -1469,8 +1594,14 @@ fn decompress_if_selected(
             stream.decompress(&payload).map_err(map_compression_error)
         }
     }
+    #[cfg(not(feature = "compression"))]
+    {
+        let _ = compression;
+        Ok(payload)
+    }
 }
 
+#[cfg(feature = "compression")]
 fn map_compression_error(error: CompressionError) -> PacketProtectionError {
     match error {
         CompressionError::LimitExceeded => PacketProtectionError::LimitExceeded,
@@ -1491,11 +1622,12 @@ fn map_chacha_error(error: ChaChaCipherError) -> PacketProtectionError {
     }
 }
 
+#[cfg(feature = "legacy-algorithms")]
 fn open_legacy(
     state: &mut LegacyState,
     sequence: u32,
     input: &[u8],
-    compression: Option<&mut DecompressionStream>,
+    compression: PacketDecompressor<'_>,
     alignment: PacketAlignment,
 ) -> Result<Vec<u8>, PacketProtectionError> {
     let tag_size = state.integrity.tag_size();
@@ -1544,7 +1676,7 @@ fn open_eam(
     state: &mut CtrState,
     sequence_number: u32,
     input: &[u8],
-    compression: Option<&mut DecompressionStream>,
+    compression: PacketDecompressor<'_>,
     alignment: PacketAlignment,
 ) -> Result<Vec<u8>, PacketProtectionError> {
     let tag_size = state.integrity.tag_size();
@@ -1596,7 +1728,7 @@ fn open_etm(
     state: &mut CtrState,
     sequence_number: u32,
     input: &[u8],
-    compression: Option<&mut DecompressionStream>,
+    compression: PacketDecompressor<'_>,
     alignment: PacketAlignment,
 ) -> Result<Vec<u8>, PacketProtectionError> {
     let packet = parse_clear_packet(input, state.integrity.tag_size(), alignment)?;
@@ -1623,7 +1755,7 @@ fn open_etm(
 fn open_gcm(
     state: &mut GcmState,
     input: &[u8],
-    compression: Option<&mut DecompressionStream>,
+    compression: PacketDecompressor<'_>,
     alignment: PacketAlignment,
 ) -> Result<Vec<u8>, PacketProtectionError> {
     let packet = parse_clear_packet(input, GCM_TAG_SIZE, alignment)?;
@@ -1881,6 +2013,7 @@ impl StreamCipher for CtrStream<'_> {
 }
 
 enum CalculatedTag {
+    #[cfg(feature = "legacy-algorithms")]
     Sha1(Zeroizing<[u8; 20]>),
     Sha256(Zeroizing<[u8; SHA256_KEY_SIZE]>),
     Sha512(Zeroizing<[u8; SHA512_KEY_SIZE]>),
@@ -1889,6 +2022,7 @@ enum CalculatedTag {
 impl CalculatedTag {
     fn as_slice(&self) -> &[u8] {
         match self {
+            #[cfg(feature = "legacy-algorithms")]
             Self::Sha1(tag) => tag.as_slice(),
             Self::Sha256(tag) => tag.as_slice(),
             Self::Sha512(tag) => tag.as_slice(),
@@ -1904,6 +2038,7 @@ fn calculate_mac(
 ) -> Result<CalculatedTag, PacketProtectionError> {
     let sequence = sequence_number.to_be_bytes();
     match integrity {
+        #[cfg(feature = "legacy-algorithms")]
         IntegrityAlgorithm::HmacSha1 | IntegrityAlgorithm::HmacSha1Etm => {
             let mut mac = <HmacSha1 as hmac::KeyInit>::new_from_slice(key)
                 .map_err(|_| PacketProtectionError::InvalidKeyMaterial)?;
@@ -1957,6 +2092,7 @@ fn verify_mac(
 ) -> Result<(), PacketProtectionError> {
     let sequence = sequence_number.to_be_bytes();
     match integrity {
+        #[cfg(feature = "legacy-algorithms")]
         IntegrityAlgorithm::HmacSha1 | IntegrityAlgorithm::HmacSha1Etm => {
             let mut mac = <HmacSha1 as hmac::KeyInit>::new_from_slice(key)
                 .map_err(|_| PacketProtectionError::InvalidKeyMaterial)?;

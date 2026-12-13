@@ -7,7 +7,7 @@ use sntrup_kem::sntrup761::{self, Ciphertext, DecapsulationKey, EncapsulationKey
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-pub(crate) const NAME: &str = "sntrup761x25519-sha512@openssh.com";
+pub(crate) const NAME: &str = super::SNTRUP_NAME;
 pub(crate) const CLIENT_LEN: usize = 1158 + 32;
 pub(crate) const SERVER_LEN: usize = 1039 + 32;
 

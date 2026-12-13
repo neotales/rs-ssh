@@ -14,6 +14,7 @@ use std::fmt;
 
 use crypto_bigint::ConcatenatingMul as _;
 
+#[cfg(feature = "mldsa")]
 use neotales_ssh::composite_hostkey::{CompositeAlgorithm, CompositePublicKey, CompositeSigner};
 use neotales_ssh::ecdsa_hostkey::{ECDSA_SECRET_SCALAR_LENGTH, EcdsaSigner};
 use neotales_ssh::{Error as WireError, Reader, Writer};
@@ -33,9 +34,13 @@ const KDF_BCRYPT: &[u8] = b"bcrypt";
 const SSH_ED25519: &[u8] = b"ssh-ed25519";
 const SSH_RSA: &[u8] = b"ssh-rsa";
 const SSH_ECDSA_SHA2_NISTP256: &[u8] = b"ecdsa-sha2-nistp256";
+#[cfg(feature = "mldsa")]
 const SSH_MLDSA44_ED25519: &[u8] = b"ssh-mldsa44-ed25519";
+#[cfg(feature = "mldsa")]
 const SSH_MLDSA87_P384: &[u8] = b"ssh-mldsa87-p384";
+#[cfg(feature = "mldsa")]
 const COMPOSITE_SEED_LENGTH: usize = 32;
+#[cfg(feature = "mldsa")]
 const P384_SCALAR_LENGTH: usize = 48;
 const ECDSA_CURVE_NISTP256: &[u8] = b"nistp256";
 const ED25519_SEED_LENGTH: usize = 32;
@@ -201,6 +206,9 @@ pub enum OpenSshPrivateKey {
         comment: Vec<u8>,
     },
     /// A composite OpenSSH 10.6+ post-quantum + classical key and its blob.
+    ///
+    /// Only present with the `mldsa` feature.
+    #[cfg(feature = "mldsa")]
     Composite {
         /// The decoded composite signer (zeroized on drop).
         signer: Box<CompositeSigner>,
@@ -239,8 +247,9 @@ impl OpenSshPrivateKey {
         match self {
             Self::Ed25519 { public_blob, .. }
             | Self::Ecdsa { public_blob, .. }
-            | Self::Rsa { public_blob, .. }
-            | Self::Composite { public_blob, .. } => public_blob,
+            | Self::Rsa { public_blob, .. } => public_blob,
+            #[cfg(feature = "mldsa")]
+            Self::Composite { public_blob, .. } => public_blob,
         }
     }
 
@@ -256,8 +265,9 @@ impl OpenSshPrivateKey {
         match self {
             Self::Ed25519 { comment, .. }
             | Self::Ecdsa { comment, .. }
-            | Self::Rsa { comment, .. }
-            | Self::Composite { comment, .. } => comment,
+            | Self::Rsa { comment, .. } => comment,
+            #[cfg(feature = "mldsa")]
+            Self::Composite { comment, .. } => comment,
         }
     }
 
@@ -266,7 +276,9 @@ impl OpenSshPrivateKey {
     pub fn seed(&self) -> Option<&[u8]> {
         match self {
             Self::Ed25519 { seed, .. } => Some(seed.as_slice()),
-            Self::Ecdsa { .. } | Self::Rsa { .. } | Self::Composite { .. } => None,
+            Self::Ecdsa { .. } | Self::Rsa { .. } => None,
+            #[cfg(feature = "mldsa")]
+            Self::Composite { .. } => None,
         }
     }
 
@@ -275,7 +287,9 @@ impl OpenSshPrivateKey {
     pub fn ecdsa_secret(&self) -> Option<&[u8; ECDSA_SECRET_SCALAR_LENGTH]> {
         match self {
             Self::Ecdsa { secret, .. } => Some(&**secret),
-            Self::Ed25519 { .. } | Self::Rsa { .. } | Self::Composite { .. } => None,
+            Self::Ed25519 { .. } | Self::Rsa { .. } => None,
+            #[cfg(feature = "mldsa")]
+            Self::Composite { .. } => None,
         }
     }
 
@@ -284,11 +298,16 @@ impl OpenSshPrivateKey {
     pub fn rsa_components(&self) -> Option<(&[u8], &[u8], &[u8])> {
         match self {
             Self::Rsa { p, q, e, .. } => Some((p.as_slice(), q.as_slice(), e.as_slice())),
-            Self::Ed25519 { .. } | Self::Ecdsa { .. } | Self::Composite { .. } => None,
+            Self::Ed25519 { .. } | Self::Ecdsa { .. } => None,
+            #[cfg(feature = "mldsa")]
+            Self::Composite { .. } => None,
         }
     }
 
     /// Returns the composite signer, or `None` for any other key type.
+    ///
+    /// Only present with the `mldsa` feature.
+    #[cfg(feature = "mldsa")]
     #[must_use]
     pub fn composite_signer(&self) -> Option<&CompositeSigner> {
         match self {
@@ -316,6 +335,7 @@ impl fmt::Debug for OpenSshPrivateKey {
                 comment,
                 ..
             } => ("ssh-rsa", public_blob.len(), comment.len()),
+            #[cfg(feature = "mldsa")]
             Self::Composite {
                 signer,
                 public_blob,
@@ -512,6 +532,7 @@ enum PublicKeyMaterial {
         e: Vec<u8>,
         n: Vec<u8>,
     },
+    #[cfg(feature = "mldsa")]
     Composite {
         algorithm: CompositeAlgorithm,
         public_field: Vec<u8>,
@@ -530,9 +551,8 @@ enum ParsedPrivate {
         q: Zeroizing<Vec<u8>>,
         e: Zeroizing<Vec<u8>>,
     },
-    Composite {
-        signer: Box<CompositeSigner>,
-    },
+    #[cfg(feature = "mldsa")]
+    Composite { signer: Box<CompositeSigner> },
 }
 
 struct PassphraseGuard<'a> {
@@ -631,6 +651,7 @@ fn parse_public_blob(blob: &[u8]) -> Result<PublicKeyMaterial, OpenSshKeyError> 
                 secret: None,
             }
         }
+        #[cfg(feature = "mldsa")]
         value if value == SSH_MLDSA44_ED25519 => {
             let public_field = read_public_string(&mut reader)?.to_vec();
             CompositePublicKey::from_public_field(
@@ -643,6 +664,7 @@ fn parse_public_blob(blob: &[u8]) -> Result<PublicKeyMaterial, OpenSshKeyError> 
                 public_field,
             }
         }
+        #[cfg(feature = "mldsa")]
         value if value == SSH_MLDSA87_P384 => {
             let public_field = read_public_string(&mut reader)?.to_vec();
             CompositePublicKey::from_public_field(CompositeAlgorithm::MlDsa87P384, &public_field)
@@ -683,9 +705,11 @@ fn parse_private_section(
             PublicKeyMaterial::Ed25519(outer_public) => {
                 parse_ed25519_private(&mut reader, &outer_public)?
             }
-            PublicKeyMaterial::Ecdsa { .. }
-            | PublicKeyMaterial::Rsa { .. }
-            | PublicKeyMaterial::Composite { .. } => {
+            PublicKeyMaterial::Ecdsa { .. } | PublicKeyMaterial::Rsa { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+            #[cfg(feature = "mldsa")]
+            PublicKeyMaterial::Composite { .. } => {
                 return Err(OpenSshKeyError::PublicKeyMismatch);
             }
         },
@@ -693,20 +717,25 @@ fn parse_private_section(
             PublicKeyMaterial::Ecdsa { point, .. } => {
                 parse_ecdsa_private(&mut reader, &point, &public_blob)?
             }
-            PublicKeyMaterial::Ed25519(_)
-            | PublicKeyMaterial::Rsa { .. }
-            | PublicKeyMaterial::Composite { .. } => {
+            PublicKeyMaterial::Ed25519(_) | PublicKeyMaterial::Rsa { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+            #[cfg(feature = "mldsa")]
+            PublicKeyMaterial::Composite { .. } => {
                 return Err(OpenSshKeyError::PublicKeyMismatch);
             }
         },
         value if value == SSH_RSA => match public_material {
             PublicKeyMaterial::Rsa { e, n } => parse_rsa_private(&mut reader, &e, &n)?,
-            PublicKeyMaterial::Ed25519(_)
-            | PublicKeyMaterial::Ecdsa { .. }
-            | PublicKeyMaterial::Composite { .. } => {
+            PublicKeyMaterial::Ed25519(_) | PublicKeyMaterial::Ecdsa { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+            #[cfg(feature = "mldsa")]
+            PublicKeyMaterial::Composite { .. } => {
                 return Err(OpenSshKeyError::PublicKeyMismatch);
             }
         },
+        #[cfg(feature = "mldsa")]
         value if value == SSH_MLDSA44_ED25519 => match public_material {
             PublicKeyMaterial::Composite {
                 algorithm: CompositeAlgorithm::MlDsa44Ed25519,
@@ -714,6 +743,7 @@ fn parse_private_section(
             } => parse_mldsa44_ed25519_private(&mut reader, &public_field, &public_blob)?,
             _ => return Err(OpenSshKeyError::PublicKeyMismatch),
         },
+        #[cfg(feature = "mldsa")]
         value if value == SSH_MLDSA87_P384 => match public_material {
             PublicKeyMaterial::Composite {
                 algorithm: CompositeAlgorithm::MlDsa87P384,
@@ -747,6 +777,7 @@ fn parse_private_section(
             public_blob,
             comment,
         }),
+        #[cfg(feature = "mldsa")]
         ParsedPrivate::Composite { signer } => Ok(OpenSshPrivateKey::Composite {
             signer,
             public_blob,
@@ -829,6 +860,7 @@ fn parse_ecdsa_private(
     Ok(ParsedPrivate::Ecdsa { secret })
 }
 
+#[cfg(feature = "mldsa")]
 fn parse_mldsa44_ed25519_private(
     reader: &mut Reader<'_>,
     outer_public_field: &[u8],
@@ -858,6 +890,7 @@ fn parse_mldsa44_ed25519_private(
     })
 }
 
+#[cfg(feature = "mldsa")]
 fn parse_mldsa87_p384_private(
     reader: &mut Reader<'_>,
     outer_public_field: &[u8],
@@ -1140,6 +1173,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "mldsa")]
     #[test]
     fn parses_mldsa44_ed25519_and_mldsa87_p384_openssh_key_v1_fixtures()
     -> Result<(), Box<dyn std::error::Error>> {

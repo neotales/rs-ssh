@@ -1,4 +1,5 @@
 //! Draft-08 ML-DSA framing, real FIPS 204 verification and both handshakes.
+#![cfg(feature = "mldsa")]
 use ml_dsa::signature::rand_core::{TryCryptoRng, TryRng};
 use ml_dsa::{Keypair, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Signer, Verifier};
 use neotales_ssh::{

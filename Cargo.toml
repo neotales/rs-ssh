@@ -18,12 +18,39 @@ categories = ["cryptography", "network-programming"]
 include = ["src/**", "tests/**", "LICENSE.md", "README.md", "Cargo.toml", "docs/compatibility.md"]
 
 [package.metadata.docs.rs]
-# docs.rs builds the default feature set, not every feature. `test-support`
-# exposes test-only hooks and must never be documented as the public surface.
-# Expand this list in a later stage when production features exist.
-features = []
+# docs.rs builds the default feature set unless told otherwise. This list is the
+# full production surface: it deliberately omits `test-support`, which exposes
+# test-only hooks and must never be documented as the public API.
+features = ["mldsa", "hashed-known-hosts", "legacy-algorithms", "compression", "sntrup"]
 
 [features]
+# The modern mechanisms a caller gets without asking for anything. Both are
+# additive: neither changes what a connection offers, only what it can handle.
+default = ["mldsa", "hashed-known-hosts"]
+# ML-DSA (FIPS 204) host keys and OpenSSH 10.6+ ML-DSA/classical composite host
+# keys. `neotales-x509/ssh-mldsa` turns on the matching certificate algorithms;
+# without it those names would be accepted by this crate's catalogs but refused
+# by the certificate verifier. On by default because it is a modern mechanism,
+# not a compatibility one.
+mldsa = ["dep:ml-dsa", "neotales-x509/ssh-mldsa"]
+# OpenSSH `|1|` salted HMAC-SHA1 host entry parsing, matching, hashing and
+# writing. Without it a `|1|` token is rejected with
+# `KnownHostsError::UnsupportedHashedHost` rather than silently reported as an
+# unmatched host.
+hashed-known-hosts = ["dep:sha1"]
+# Deprecated algorithms that only run after an explicit `with_legacy_algorithms`
+# call: `ssh-rsa` (RSA-SHA1), `hmac-sha1`, `hmac-sha1-etm@openssh.com`,
+# `diffie-hellman-group1-sha1`, `diffie-hellman-group-exchange-sha1`,
+# `aes128-cbc`, `aes256-cbc`, and `3des-cbc`. Enabling the feature compiles them
+# in; it never adds them to a default proposal.
+legacy-algorithms = ["dep:des", "dep:sha1"]
+# OpenSSH `zlib` and `zlib@openssh.com` packet compression. Optional because it
+# pulls in `flate2`; enabling it never adds compression to a default proposal.
+compression = ["dep:flate2"]
+# OpenSSH `sntrup761x25519-sha512@openssh.com` hybrid key exchange. Optional
+# because `sntrup-kem` is a large KEM implementation; enabling it never adds the
+# name to a default proposal.
+sntrup = ["dep:sntrup-kem"]
 # Public opt-in protected-packet counter and controlled-peer
 # `ServerTransport::write_rekey_ignorable` hook for authenticated, active,
 # non-strict rekeys. Cargo feature unification depends on resolver and dependency
@@ -37,22 +64,33 @@ aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 chacha20 = { version = "0.10.2", features = ["cipher", "legacy", "xchacha", "zeroize"] }
 crypto-bigint = { version = "0.7", default-features = false, features = ["alloc", "zeroize"] }
 ctr = { version = "0.10.1", features = ["zeroize"] }
-des = { version = "0.9.0", features = ["zeroize"] }
+# `3des-cbc`, compiled only for the `legacy-algorithms` feature.
+des = { version = "0.9.0", features = ["zeroize"], optional = true }
 ed25519-dalek = { version = "3.0.0", features = ["alloc", "pkcs8"] }
-flate2 = "1.1"
+# OpenSSH zlib, compiled only for the `compression` feature.
+flate2 = { version = "1.1", optional = true }
 getrandom = "0.4"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
-ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize", "rand_core"] }
-neotales-x509 = { version = "0.1", default-features = false, features = ["openssh-cert", "ssh-mldsa", "openssh-bcrypt"] }
+# ML-DSA host keys, compiled only for the `mldsa` feature.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize", "rand_core"], optional = true }
+# `ssh-mldsa` is enabled by the `mldsa` feature, not unconditionally: without it
+# the certificate verifier would reject the ML-DSA names this crate advertises.
+neotales-x509 = { version = "0.1", default-features = false, features = ["openssh-cert", "openssh-bcrypt"] }
 p256 = { version = "0.14.0", features = ["arithmetic"] }
 p384 = { version = "0.14.0", features = ["arithmetic"] }
 p521 = { version = "0.14.1", features = ["arithmetic"] }
 poly1305 = "0.9.1"
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
-sha1 = "0.11.0"
+# HMAC-SHA1 for `hashed-known-hosts`, and RSA-SHA1 plus the SHA-1 KEX and MAC
+# names for `legacy-algorithms`. Never a default dependency.
+sha1 = { version = "0.11.0", optional = true }
 sha2 = "0.11"
-sntrup-kem = { version = "=0.1.0-rc.0", features = ["force-scalar"] }
+# `force-scalar` selects the pure-Rust portable scalar implementation: no C or
+# assembly build scripts, and no architecture-specific codegen to audit. The
+# cost is speed, which is why the KEM is isolated behind the opt-in `sntrup`
+# feature and never part of a default proposal.
+sntrup-kem = { version = "=0.1.0-rc.0", features = ["force-scalar"], optional = true }
 subtle = "2.6.1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 # A direct dependency because a public type carries `zeroize::Zeroizing`.
@@ -63,6 +101,12 @@ nix = { version = "0.32", default-features = false, features = ["process", "sign
 
 [dev-dependencies]
 getrandom = { version = "0.4", features = ["sys_rng"] }
+# The library links SHA-1 only for `legacy-algorithms` and
+# `hashed-known-hosts`. Several tests build deliberately invalid SHA-1
+# signatures to assert that the *modern* verifier refuses them, which needs the
+# digest without needing either feature, so the same crate is also a
+# dev-dependency. It does not appear in `cargo tree --edges normal`.
+sha1 = "0.11.0"
 tempfile = "3.24"
 
 [target.'cfg(target_os = "linux")'.dependencies]

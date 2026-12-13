@@ -10,11 +10,14 @@ mod known_hosts;
 
 use std::error::Error;
 
+#[cfg(feature = "hashed-known-hosts")]
 use known_hosts::{
-    AppendEntry, KnownHosts, KnownHostsMarker, KnownHostsStatus, append_certificate_authority,
-    append_hashed, append_plain, append_revoked, base64_decode, encode_base64, fingerprint,
-    format_append_entry_with_salt, hash_host_token_with_salt, try_host_token,
+    AppendEntry, KnownHostsMarker, append_certificate_authority, append_hashed, append_plain,
+    append_revoked, format_append_entry_with_salt, hash_host_token_with_salt, try_host_token,
 };
+use known_hosts::{KnownHosts, KnownHostsStatus, base64_decode, encode_base64, fingerprint};
+#[cfg(not(feature = "hashed-known-hosts"))]
+use known_hosts::{KnownHostsError, hash_hostname};
 use neotales_ssh::Writer;
 
 const ALGORITHM: &str = "ssh-ed25519";
@@ -58,6 +61,7 @@ fn parses_comments_plain_patterns_and_nondefault_ports() -> Result<(), Box<dyn E
     Ok(())
 }
 
+#[cfg(feature = "hashed-known-hosts")]
 #[test]
 fn matches_hashed_entries_and_pins_the_encoding() -> Result<(), Box<dyn Error>> {
     let key = key_blob(0x22)?;
@@ -153,6 +157,7 @@ fn a_certificate_authority_line_does_not_trust_a_raw_host_key() -> Result<(), Bo
     Ok(())
 }
 
+#[cfg(feature = "hashed-known-hosts")]
 #[test]
 fn append_writes_plain_hashed_and_marked_lines() -> Result<(), Box<dyn Error>> {
     let key = key_blob(0x88)?;
@@ -187,6 +192,32 @@ fn append_writes_plain_hashed_and_marked_lines() -> Result<(), Box<dyn Error>> {
     let expected = hash_host_token_with_salt("fixed.example", &[0x5a; 20])?;
     assert!(fixed.starts_with(&format!("{expected} ")));
     assert!(fixed.ends_with('\n'));
+    Ok(())
+}
+
+/// Without the feature a `|1|` token is an explicit error, never a silent
+/// "not found": a caller that believes it checked a hashed entry must not be
+/// told the host is absent when the check never ran.
+#[cfg(not(feature = "hashed-known-hosts"))]
+#[test]
+fn hashed_entries_are_rejected_when_the_feature_is_off() -> Result<(), Box<dyn Error>> {
+    let key = key_blob(0xcc)?;
+    let line = format!(
+        "|1|MzMzMzMzMzMzMzMzMzMzMzMzMzM=|ZwTv6WWoDbmNa7vP5hekfHBLS20= {ALGORITHM} {}",
+        encode_base64(&key)
+    );
+    assert_eq!(
+        KnownHosts::parse(&line),
+        Err(KnownHostsError::UnsupportedHashedHost)
+    );
+    assert_eq!(
+        hash_hostname("hashed.example", 22),
+        Err(KnownHostsError::UnsupportedHashedHost)
+    );
+    assert_eq!(
+        known_hosts::hash_host_token("hashed.example"),
+        Err(KnownHostsError::UnsupportedHashedHost)
+    );
     Ok(())
 }
 

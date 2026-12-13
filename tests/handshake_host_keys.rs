@@ -55,6 +55,7 @@ fn custom_legacy_proposals_fail_closed_without_config_opt_in() {
     }
 }
 
+#[cfg(feature = "legacy-algorithms")]
 #[test]
 fn legacy_opt_in_completes_host_signature_packets_and_rekey()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -132,6 +133,7 @@ fn legacy_opt_in_completes_host_signature_packets_and_rekey()
     Ok(())
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn compression_is_opt_in_and_authentication_activates_both_directions()
 -> Result<(), Box<dyn std::error::Error>> {

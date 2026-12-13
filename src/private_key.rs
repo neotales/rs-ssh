@@ -86,6 +86,7 @@ pub fn import_openssh(bytes: &[u8], passphrase: &mut [u8]) -> Result<PublicKeySi
             )
             .map(PublicKeySigner::rsa)
         }
+        #[cfg(feature = "mldsa")]
         OpenSshPrivateKey::Composite { signer, .. } => Ok(PublicKeySigner::composite(*signer)),
     }
 }

@@ -27,7 +27,7 @@ case "${1:-}" in
     doc)
         mkdir -p "$(dirname "$page")"
         if printf '%s\n' "$@" | grep -qx 'test-support'; then
-            printf 'write_rekey_ignorable\n' >"$page"
+            printf 'write_rekey_ignorable\nprotected_packets_read\n' >"$page"
         else
             printf 'no hook\n' >"$page"
         fi

@@ -26,6 +26,7 @@ use msg::kexinit::{
     HMAC_SHA2_512_ETM_OPENSSH,
 };
 use neotales_ssh::MAX_PACKET_CONTENT;
+#[cfg(feature = "compression")]
 use neotales_ssh::compression::CompressionAlgorithm;
 
 use aes::cipher::{KeyIvInit, StreamCipher};
@@ -39,6 +40,7 @@ const EAM_PADDING: &[u8] = &[0xa5; 4];
 const BODY_PADDING: &[u8] = &[0xa5; 8];
 const SEQUENCE: u32 = 7;
 
+#[cfg(feature = "legacy-algorithms")]
 #[test]
 fn legacy_cipher_and_sha1_packets_match_openssl_and_python_vectors() {
     // Independent oracle: OpenSSL enc -nopad, and Python hmac/hashlib SHA-1.
@@ -105,6 +107,7 @@ fn legacy_cipher_and_sha1_packets_match_openssl_and_python_vectors() {
     }
 }
 
+#[cfg(feature = "legacy-algorithms")]
 #[test]
 fn sha1_etm_and_eam_round_trip_with_modern_and_legacy_ciphers() {
     for (cipher, key_size, iv_size) in [
@@ -135,6 +138,7 @@ fn sha1_etm_and_eam_round_trip_with_modern_and_legacy_ciphers() {
     }
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn delayed_compression_leaves_authentication_uncompressed() {
     let suite = PacketSuite::new(AES128_GCM_OPENSSH, None).expect("suite");
@@ -173,6 +177,7 @@ fn delayed_compression_leaves_authentication_uncompressed() {
     assert_eq!(output, payload);
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn immediate_zlib_compresses_authentication_and_retains_its_dictionary() {
     let suite = PacketSuite::new(AES128_GCM_OPENSSH, None).expect("suite");
@@ -235,6 +240,7 @@ fn immediate_zlib_compresses_authentication_and_retains_its_dictionary() {
     assert_eq!(framing.open(2, &packet).expect("decrypt"), chunks[0]);
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn zlib_packets_share_an_independent_stream_and_rekey_resets_it() {
     use flate2::{Compression, Decompress, FlushDecompress, write::ZlibEncoder};
@@ -420,6 +426,7 @@ fn chacha_protector_emits_exactly_what_the_cipher_seals_over_hand_assembled_clea
     Ok(())
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn zlib_compression_is_applied_after_decryption_and_before_framing()
 -> Result<(), PacketProtectionError> {
@@ -1268,6 +1275,7 @@ fn raw_key_material_can_be_fed_from_the_completed_kex_type() -> Result<(), Packe
 
 /// All suites encrypt the clear packet in place and hand on its ciphertext.
 /// The intermediate payload copy must still be wiped before it is released.
+#[cfg(feature = "compression")]
 #[test]
 fn a_seal_wipes_every_plaintext_buffer_it_made() -> Result<(), Box<dyn std::error::Error>> {
     const SECRET: &[u8] = b"hunter2";
@@ -1360,6 +1368,7 @@ fn a_seal_wipes_every_plaintext_buffer_it_made() -> Result<(), Box<dyn std::erro
 /// refused by `validate_ctr_range` for an IV at the top of the range; the zlib
 /// case has already compressed the payload and is refused by
 /// `padding_for_payload` for an empty padding pattern.
+#[cfg(feature = "compression")]
 #[test]
 fn a_seal_that_fails_midway_wipes_the_plaintext_it_built() -> Result<(), Box<dyn std::error::Error>>
 {

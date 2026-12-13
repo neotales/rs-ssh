@@ -57,6 +57,12 @@ pub(crate) fn has_legacy_algorithms(proposal: &KexInit) -> bool {
         .any(|list| list.iter().any(|n| LEGACY_MACS.contains(&n.as_str())))
 }
 
+/// Appends the deprecated names to an explicit legacy proposal.
+///
+/// Only reachable through `with_legacy_algorithms`, which is itself compiled
+/// only with the `legacy-algorithms` feature. Nothing here runs for a default
+/// proposal.
+#[cfg(feature = "legacy-algorithms")]
 pub(crate) fn enable_legacy_algorithms(proposal: &mut KexInit) {
     fn append(list: &mut Vec<String>, names: &[&str]) {
         for name in names {
@@ -324,7 +330,12 @@ pub(crate) const MAC_SHA2_512_ETM_OPENSSH: &str = MAC_HMAC_SHA2_512_ETM_OPENSSH;
 ///
 /// The list is a proposal, not a ranking: preference order lives in
 /// [`DEFAULT_KEX_ALGORITHMS`].
+///
+/// `sntrup761x25519-sha512@openssh.com` is listed only when the `sntrup` feature
+/// is enabled, because a name in this list is a promise that a handshake can
+/// complete with it.
 pub(crate) const SUPPORTED_KEX_ALGORITHMS: &[&str] = &[
+    #[cfg(feature = "sntrup")]
     "sntrup761x25519-sha512@openssh.com",
     KEX_MLKEM768X25519_SHA256,
     "mlkem1024nistp384-sha384",
@@ -346,14 +357,22 @@ pub(crate) const SUPPORTED_KEX_ALGORITHMS: &[&str] = &[
 /// hard-coded name.
 ///
 /// Ed25519, RSA SHA-2, and ECDSA NIST curves are wired into both handshakes. A server
-/// advertises only names for which it has a configured signing key.
+/// advertises only names for which it has a configured signing key. The ML-DSA
+/// and composite names are listed only when the `mldsa` feature is enabled.
 pub(crate) const SUPPORTED_HOST_KEY_ALGORITHMS: &[&str] = &[
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa44-ed25519",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa87-p384",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa44-ed25519-cert",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa87-p384-cert",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa-44",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa-65",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa-87",
     "ssh-ed25519-cert-v01@openssh.com",
     HOST_KEY_SSH_ED25519,
@@ -398,12 +417,19 @@ pub(crate) const KNOWN_KEX_ALGORITHMS: &[&str] = &[
 /// This list also includes recognized host-key names without a full transport
 /// implementation, if any.
 pub(crate) const KNOWN_HOST_KEY_ALGORITHMS: &[&str] = &[
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa44-ed25519",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa87-p384",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa44-ed25519-cert",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa87-p384-cert",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa-44",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa-65",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa-87",
     "ssh-ed25519-cert-v01@openssh.com",
     HOST_KEY_SSH_ED25519,
@@ -459,6 +485,7 @@ pub(crate) const SUPPORTED_EXTENSIONS: &[&str] = &[
 /// [`KNOWN_KEX_ALGORITHMS`] and [`KNOWN_HOST_KEY_ALGORITHMS`].
 pub(crate) const SUPPORTED_ALGORITHMS: &[&str] = &[
     // SUPPORTED_KEX_ALGORITHMS
+    #[cfg(feature = "sntrup")]
     "sntrup761x25519-sha512@openssh.com",
     KEX_ECDH_SHA2_NISTP384,
     KEX_ECDH_SHA2_NISTP521,
@@ -471,12 +498,19 @@ pub(crate) const SUPPORTED_ALGORITHMS: &[&str] = &[
     KEX_ECDH_SHA2_NISTP256,
     KEX_DIFFIE_HELLMAN_GROUP16_SHA512,
     // SUPPORTED_HOST_KEY_ALGORITHMS
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa44-ed25519",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa87-p384",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa44-ed25519-cert",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa87-p384-cert",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa-44",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa-65",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa-87",
     "ssh-ed25519-cert-v01@openssh.com",
     HOST_KEY_SSH_ED25519,
@@ -512,6 +546,12 @@ pub(crate) const SUPPORTED_ALGORITHMS: &[&str] = &[
 /// [`KexInit::new`] completes a handshake with either transport. A peer can
 /// negotiate a different order by supplying its own proposal.
 ///
+/// `sntrup761x25519-sha512@openssh.com` is deliberately absent even when the
+/// `sntrup` feature is enabled. Cargo features are unified across a dependency
+/// graph, so keying a proposal on one would let a build dependency silently
+/// change what a connection offers. A caller that wants the KEM names it in an
+/// explicit [`KexInit`], which is also what `docs/compatibility.md` promises.
+///
 /// Each name appears exactly once. A duplicated entry does not change what is
 /// selected — negotiation takes the first client-preferred name the server also
 /// offers — but it does put a lie in the encoded name-list, so
@@ -520,7 +560,6 @@ pub(crate) const DEFAULT_KEX_ALGORITHMS: &[&str] = &[
     KEX_MLKEM768X25519_SHA256,
     "mlkem1024nistp384-sha384",
     "mlkem768nistp256-sha256",
-    "sntrup761x25519-sha512@openssh.com",
     KEX_CURVE25519_SHA256,
     KEX_CURVE25519_SHA256_LIBCSSH,
     KEX_ECDH_SHA2_NISTP256,
@@ -535,7 +574,9 @@ pub(crate) const DEFAULT_KEX_ALGORITHMS: &[&str] = &[
 /// Every entry is in [`SUPPORTED_HOST_KEY_ALGORITHMS`]. Server configurations
 /// further restrict the proposal to the keys they actually hold.
 pub(crate) const DEFAULT_HOST_KEY_ALGORITHMS: &[&str] = &[
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa44-ed25519",
+    #[cfg(feature = "mldsa")]
     "ssh-mldsa87-p384",
     HOST_KEY_SSH_ED25519,
     HOST_KEY_RSA_SHA2_512,
@@ -573,11 +614,10 @@ pub(crate) const DEFAULT_COMPRESSION: &[&str] = DEFAULT_COMPRESSION_ALGORITHMS;
 
 /// Returns the default compression proposal.
 ///
-/// # Examples
-///
-/// ```
-/// assert_eq!(default_compression_proposal(), ["none"]);
-/// ```
+/// It is [`DEFAULT_COMPRESSION_PROPOSAL`] under another name, and it always
+/// proposes only [`COMPRESSION_NONE`]: compression is opt-in through
+/// `with_delayed_compression` or `with_immediate_compression`, never part of a
+/// default proposal. `tests/kexinit.rs` asserts that.
 #[must_use]
 pub(crate) fn default_compression_proposal() -> &'static [&'static str] {
     DEFAULT_COMPRESSION_PROPOSAL
@@ -594,7 +634,6 @@ pub(crate) const DEFAULT_CLIENT_KEX_ALGORITHMS: &[&str] = &[
     KEX_MLKEM768X25519_SHA256,
     "mlkem1024nistp384-sha384",
     "mlkem768nistp256-sha256",
-    "sntrup761x25519-sha512@openssh.com",
     KEX_CURVE25519_SHA256,
     KEX_CURVE25519_SHA256_LIBCSSH,
     KEX_ECDH_SHA2_NISTP256,
@@ -613,7 +652,6 @@ pub(crate) const DEFAULT_SERVER_KEX_ALGORITHMS: &[&str] = &[
     KEX_MLKEM768X25519_SHA256,
     "mlkem1024nistp384-sha384",
     "mlkem768nistp256-sha256",
-    "sntrup761x25519-sha512@openssh.com",
     KEX_CURVE25519_SHA256,
     KEX_CURVE25519_SHA256_LIBCSSH,
     KEX_ECDH_SHA2_NISTP256,

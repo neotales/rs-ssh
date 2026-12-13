@@ -1,5 +1,6 @@
 //! End-to-end composite OpenSSH 10.6+ PQ host-key, host-certificate, and
 //! user-authentication handshakes over loopback TCP.
+#![cfg(feature = "mldsa")]
 
 use std::{
     net::{TcpListener, TcpStream},

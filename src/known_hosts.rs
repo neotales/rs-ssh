@@ -15,6 +15,7 @@ use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
+#[cfg(feature = "hashed-known-hosts")]
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Digest;
 
@@ -35,6 +36,7 @@ pub const CERTIFICATE_AUTHORITY_MARKER: &str = "@cert-authority";
 
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+#[cfg(feature = "hashed-known-hosts")]
 const HMAC_SHA1_OUTPUT_LENGTH: usize = 20;
 
 /// A parsing, formatting, or writing error produced by this module.
@@ -51,6 +53,13 @@ pub enum KnownHostsError {
     InvalidBase64,
     /// A `|1|` host token was malformed or had an invalid salt or MAC.
     InvalidHashedHost,
+    /// A `|1|` host token was read, but this build has no `hashed-known-hosts`
+    /// feature, so HMAC-SHA1 host matching is not compiled in.
+    ///
+    /// This is deliberately an error rather than a silent "not found": a caller
+    /// that thinks it checked a hashed entry must not be told the host is
+    /// absent when the answer is that the check never ran.
+    UnsupportedHashedHost,
     /// A host pattern or host list was empty or malformed.
     InvalidHostPattern,
     /// A host argument was empty or contained a delimiter or whitespace.
@@ -74,6 +83,9 @@ impl fmt::Display for KnownHostsError {
             Self::UnsupportedMarker => formatter.write_str("known_hosts marker is unsupported"),
             Self::InvalidBase64 => formatter.write_str("known_hosts contains invalid base64"),
             Self::InvalidHashedHost => formatter.write_str("known_hosts hashed host is invalid"),
+            Self::UnsupportedHashedHost => {
+                formatter.write_str("known_hosts hashed host support is not compiled in")
+            }
             Self::InvalidHostPattern => formatter.write_str("known_hosts host pattern is invalid"),
             Self::InvalidHost => formatter.write_str("known_hosts host is invalid"),
             Self::InvalidPort => formatter.write_str("known_hosts port is invalid"),
@@ -243,9 +255,17 @@ impl AppendEntry {
     ///
     /// # Errors
     ///
-    /// Returns an error when `host` is empty.
+    /// Returns an error when `host` is empty, and
+    /// [`KnownHostsError::UnsupportedHashedHost`] when this build has no
+    /// `hashed-known-hosts` feature, because no hash could be written.
     pub fn hashed(host: &str, key_blob: &[u8]) -> Result<Self, KnownHostsError> {
         validate_host(host)?;
+        #[cfg(not(feature = "hashed-known-hosts"))]
+        {
+            let _ = key_blob;
+            Err(KnownHostsError::UnsupportedHashedHost)
+        }
+        #[cfg(feature = "hashed-known-hosts")]
         Self::new([host], key_blob, KnownHostsMarker::None, true)
     }
 }
@@ -256,6 +276,7 @@ enum HostPattern {
         negated: bool,
         pattern: String,
     },
+    #[cfg(feature = "hashed-known-hosts")]
     Hashed {
         negated: bool,
         salt: [u8; HASHED_HOST_SALT_LENGTH],
@@ -282,8 +303,19 @@ impl HostPattern {
             return Err(KnownHostsError::UnsupportedMarker);
         }
 
-        if let Some(hashed) = body.strip_prefix(HASHED_HOST_PREFIX) {
-            return parse_hashed_pattern(negated, hashed);
+        if body.starts_with(HASHED_HOST_PREFIX) {
+            #[cfg(feature = "hashed-known-hosts")]
+            {
+                let encoded = body
+                    .strip_prefix(HASHED_HOST_PREFIX)
+                    .ok_or(KnownHostsError::InvalidHashedHost)?;
+                return parse_hashed_pattern(negated, encoded);
+            }
+            #[cfg(not(feature = "hashed-known-hosts"))]
+            {
+                let _ = negated;
+                return Err(KnownHostsError::UnsupportedHashedHost);
+            }
         }
 
         Ok(Self::Plain {
@@ -295,6 +327,7 @@ impl HostPattern {
     fn matches(&self, host_token: &str) -> bool {
         match self {
             Self::Plain { pattern, .. } => wildcard_match(pattern, host_token),
+            #[cfg(feature = "hashed-known-hosts")]
             Self::Hashed { salt, digest, .. } => {
                 let Ok(actual) = hmac_sha1(salt, host_token.as_bytes()) else {
                     return false;
@@ -342,7 +375,9 @@ impl Entry {
 
 fn pattern_is_negated(pattern: &HostPattern) -> bool {
     match pattern {
-        HostPattern::Plain { negated, .. } | HostPattern::Hashed { negated, .. } => *negated,
+        HostPattern::Plain { negated, .. } => *negated,
+        #[cfg(feature = "hashed-known-hosts")]
+        HostPattern::Hashed { negated, .. } => *negated,
     }
 }
 
@@ -362,10 +397,16 @@ impl KnownHosts {
     /// ignored.  Any malformed non-comment line, including an unknown marker,
     /// rejects the complete document.
     ///
+    /// A `|1|` hashed host token requires the `hashed-known-hosts` feature.
+    /// Without it the whole document is rejected with
+    /// [`KnownHostsError::UnsupportedHashedHost`], so a lookup can never mistake
+    /// an unreadable entry for an absent one.
+    ///
     /// # Errors
     ///
     /// Returns [`KnownHostsError`] for malformed fields, invalid base64, an
-    /// invalid hashed host token, or an unknown marker.
+    /// invalid hashed host token, an unknown marker, or a hashed host token in a
+    /// build without the `hashed-known-hosts` feature.
     pub fn parse(text: &str) -> Result<Self, KnownHostsError> {
         let mut entries = Vec::new();
         for raw_line in text.split('\n') {
@@ -593,6 +634,7 @@ pub fn host_token(host: &str, port: u16) -> Result<String, KnownHostsError> {
 ///
 /// Returns [`KnownHostsError::InvalidHashSaltLength`] when `salt` is not
 /// exactly 20 bytes.
+#[cfg(feature = "hashed-known-hosts")]
 pub fn hash_host_token_with_salt(host_token: &str, salt: &[u8]) -> Result<String, KnownHostsError> {
     if salt.len() != HASHED_HOST_SALT_LENGTH {
         return Err(KnownHostsError::InvalidHashSaltLength);
@@ -605,7 +647,33 @@ pub fn hash_host_token_with_salt(host_token: &str, salt: &[u8]) -> Result<String
     ))
 }
 
+/// Hashes one already formed host token with a caller-supplied salt.
+///
+/// # Errors
+///
+/// Returns [`KnownHostsError::UnsupportedHashedHost`]: this build has no
+/// `hashed-known-hosts` feature, so no HMAC-SHA1 is available to hash with.
+#[cfg(not(feature = "hashed-known-hosts"))]
+pub fn hash_host_token_with_salt(
+    _host_token: &str,
+    _salt: &[u8],
+) -> Result<String, KnownHostsError> {
+    Err(KnownHostsError::UnsupportedHashedHost)
+}
+
 /// A compatibility spelling of [`hash_host_token_with_salt`].
+#[cfg(feature = "hashed-known-hosts")]
+pub fn hash_host_with_salt(host_token: &str, salt: &[u8]) -> Result<String, KnownHostsError> {
+    hash_host_token_with_salt(host_token, salt)
+}
+
+/// A compatibility spelling of [`hash_host_token_with_salt`].
+///
+/// # Errors
+///
+/// Returns [`KnownHostsError::UnsupportedHashedHost`] in a build without the
+/// `hashed-known-hosts` feature.
+#[cfg(not(feature = "hashed-known-hosts"))]
 pub fn hash_host_with_salt(host_token: &str, salt: &[u8]) -> Result<String, KnownHostsError> {
     hash_host_token_with_salt(host_token, salt)
 }
@@ -617,13 +685,37 @@ pub fn hash_host_with_salt(host_token: &str, salt: &[u8]) -> Result<String, Know
 /// Returns [`KnownHostsError::EntropyFailure`] if operating-system entropy is
 /// unavailable, or [`KnownHostsError::InvalidHashSaltLength`] if the internal
 /// salt size invariant is violated.
+#[cfg(feature = "hashed-known-hosts")]
 pub fn hash_host_token(host_token: &str) -> Result<String, KnownHostsError> {
     let mut salt = [0_u8; HASHED_HOST_SALT_LENGTH];
     getrandom::fill(&mut salt).map_err(|_error| KnownHostsError::EntropyFailure)?;
     hash_host_token_with_salt(host_token, &salt)
 }
 
+/// Hashes one already formed host token with a fresh 20-byte salt.
+///
+/// # Errors
+///
+/// Returns [`KnownHostsError::UnsupportedHashedHost`]: this build has no
+/// `hashed-known-hosts` feature.
+#[cfg(not(feature = "hashed-known-hosts"))]
+pub fn hash_host_token(_host_token: &str) -> Result<String, KnownHostsError> {
+    Err(KnownHostsError::UnsupportedHashedHost)
+}
+
 /// A compatibility spelling of [`hash_host_token`].
+#[cfg(feature = "hashed-known-hosts")]
+pub fn hash_host(host_token: &str) -> Result<String, KnownHostsError> {
+    hash_host_token(host_token)
+}
+
+/// A compatibility spelling of [`hash_host_token`].
+///
+/// # Errors
+///
+/// Returns [`KnownHostsError::UnsupportedHashedHost`] in a build without the
+/// `hashed-known-hosts` feature.
+#[cfg(not(feature = "hashed-known-hosts"))]
 pub fn hash_host(host_token: &str) -> Result<String, KnownHostsError> {
     hash_host_token(host_token)
 }
@@ -633,9 +725,24 @@ pub fn hash_host(host_token: &str) -> Result<String, KnownHostsError> {
 /// # Errors
 ///
 /// Returns any error from [`try_host_token`] or [`hash_host_token`].
+#[cfg(feature = "hashed-known-hosts")]
 pub fn hash_hostname(host: &str, port: u16) -> Result<String, KnownHostsError> {
     let token = try_host_token(host, port)?;
     hash_host_token(&token)
+}
+
+/// Hashes a host and port using a fresh OpenSSH salt.
+///
+/// # Errors
+///
+/// Returns [`KnownHostsError::UnsupportedHashedHost`]: this build has no
+/// `hashed-known-hosts` feature. It is an error rather than a plain string
+/// because a caller that expected a `|1|` token must not be handed one it cannot
+/// later match.
+#[cfg(not(feature = "hashed-known-hosts"))]
+pub fn hash_hostname(host: &str, port: u16) -> Result<String, KnownHostsError> {
+    let _ = try_host_token(host, port)?;
+    Err(KnownHostsError::UnsupportedHashedHost)
 }
 
 /// Hashes a host and port with a caller-supplied OpenSSH salt.
@@ -644,6 +751,24 @@ pub fn hash_hostname(host: &str, port: u16) -> Result<String, KnownHostsError> {
 ///
 /// Returns any error from [`try_host_token`] or
 /// [`hash_host_token_with_salt`].
+#[cfg(feature = "hashed-known-hosts")]
+pub fn hash_hostname_with_salt(
+    host: &str,
+    port: u16,
+    salt: &[u8],
+) -> Result<String, KnownHostsError> {
+    let token = try_host_token(host, port)?;
+    hash_host_token_with_salt(&token, salt)
+}
+
+/// Hashes a host and port with a caller-supplied OpenSSH salt.
+///
+/// # Errors
+///
+/// Returns any error from [`try_host_token`], and
+/// [`KnownHostsError::UnsupportedHashedHost`] in a build without the
+/// `hashed-known-hosts` feature.
+#[cfg(not(feature = "hashed-known-hosts"))]
 pub fn hash_hostname_with_salt(
     host: &str,
     port: u16,
@@ -1074,6 +1199,7 @@ fn validate_append_pattern(pattern: &str) -> Result<(), KnownHostsError> {
     {
         return Err(KnownHostsError::InvalidHostPattern);
     }
+    #[cfg(feature = "hashed-known-hosts")]
     if pattern.starts_with(HASHED_HOST_PREFIX)
         || pattern
             .strip_prefix('!')
@@ -1115,6 +1241,7 @@ fn parse_host_list(field: &str) -> Result<Vec<HostPattern>, KnownHostsError> {
         .collect::<Result<Vec<_>, _>>()
 }
 
+#[cfg(feature = "hashed-known-hosts")]
 fn parse_hashed_pattern(negated: bool, encoded: &str) -> Result<HostPattern, KnownHostsError> {
     let mut pieces = encoded.split('|');
     let salt_text = pieces.next().ok_or(KnownHostsError::InvalidHashedHost)?;
@@ -1144,6 +1271,7 @@ fn parse_hashed_pattern(negated: bool, encoded: &str) -> Result<HostPattern, Kno
     })
 }
 
+#[cfg(feature = "hashed-known-hosts")]
 fn decode_padded_base64(text: &str) -> Result<Vec<u8>, KnownHostsError> {
     if !text.ends_with('=') {
         return Err(KnownHostsError::InvalidBase64);
@@ -1175,6 +1303,7 @@ fn first_ssh_string(input: &[u8]) -> Option<&[u8]> {
     input.get(4..end)
 }
 
+#[cfg(feature = "hashed-known-hosts")]
 fn hmac_sha1(key: &[u8], data: &[u8]) -> Result<[u8; HMAC_SHA1_OUTPUT_LENGTH], KnownHostsError> {
     type HmacSha1 = Hmac<sha1::Sha1>;
     let mut mac = <HmacSha1 as KeyInit>::new_from_slice(key)
@@ -1186,6 +1315,7 @@ fn hmac_sha1(key: &[u8], data: &[u8]) -> Result<[u8; HMAC_SHA1_OUTPUT_LENGTH], K
     Ok(output)
 }
 
+#[cfg(feature = "hashed-known-hosts")]
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;

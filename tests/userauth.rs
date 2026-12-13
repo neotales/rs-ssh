@@ -242,7 +242,8 @@ fn default_server_proposal_matches_the_supported_client_lists() {
             "mlkem768x25519-sha256",
             "mlkem1024nistp384-sha384",
             "mlkem768nistp256-sha256",
-            "sntrup761x25519-sha512@openssh.com",
+            // `sntrup761x25519-sha512@openssh.com` is never a default even with
+            // the `sntrup` feature; a caller selects it in an explicit KEXINIT.
             CURVE25519_SHA256,
             CURVE25519_SHA256_LIBSSH,
             ECDH_SHA2_NISTP256,

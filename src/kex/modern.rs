@@ -12,24 +12,51 @@ use zeroize::Zeroizing;
 pub(crate) const P384: &str = "ecdh-sha2-nistp384";
 pub(crate) const P521: &str = "ecdh-sha2-nistp521";
 pub(crate) const GEX: &str = "diffie-hellman-group-exchange-sha256";
+#[cfg(feature = "legacy-algorithms")]
 pub(crate) const GEX_SHA1: &str = "diffie-hellman-group-exchange-sha1";
+#[cfg(feature = "legacy-algorithms")]
 pub(crate) const GROUP1: &str = "diffie-hellman-group1-sha1";
 
 pub(crate) fn is_gex(name: &str) -> bool {
-    matches!(name, GEX | GEX_SHA1)
+    #[cfg(feature = "legacy-algorithms")]
+    if name == GEX_SHA1 {
+        return true;
+    }
+    name == GEX
+}
+
+/// Whether `name` is RFC 4253's legacy group1 finite-field mechanism.
+///
+/// Kept as a function rather than a bare comparison so the legacy branches can
+/// be written once and read the same in both feature configurations.
+fn is_group1(name: &str) -> bool {
+    #[cfg(feature = "legacy-algorithms")]
+    {
+        name == GROUP1
+    }
+    #[cfg(not(feature = "legacy-algorithms"))]
+    {
+        let _ = name;
+        false
+    }
 }
 // A deliberately narrow safe-prime policy, not arbitrary untrusted DH groups.
 const GROUP_BITS: u32 = 4096;
 const REQUEST: [u32; 3] = [4096, 4096, 4096];
 
 pub(crate) fn supported(name: &str) -> bool {
+    #[cfg(feature = "legacy-algorithms")]
+    if matches!(name, GEX_SHA1 | GROUP1) {
+        return true;
+    }
+    #[cfg(feature = "sntrup")]
+    if name == super::sntrup::NAME {
+        return true;
+    }
     matches!(
         name,
         P384 | P521
             | GEX
-            | GEX_SHA1
-            | GROUP1
-            | super::sntrup::NAME
             | super::mlkem_nist::MLKEM768_NISTP256_NAME
             | super::mlkem_nist::MLKEM1024_NISTP384_NAME
     )
@@ -85,7 +112,7 @@ impl Context {
             positive(&mut writer, &[2])?;
             positive(&mut writer, client)?;
             positive(&mut writer, server)?;
-        } else if self.algorithm == GROUP1 {
+        } else if is_group1(&self.algorithm) {
             positive(&mut writer, client)?;
             positive(&mut writer, server)?;
         } else {
@@ -100,15 +127,18 @@ impl Context {
 }
 
 enum Secret {
+    #[cfg(feature = "sntrup")]
     Sntrup(super::sntrup::Client),
     MlkemNist(super::mlkem_nist::Client),
     P384(p384::SecretKey),
     P521(p521::SecretKey),
     Dh(EphemeralKey),
+    #[cfg(feature = "legacy-algorithms")]
     Group1(EphemeralKey),
 }
 impl Secret {
     fn generate(algorithm: &str) -> Result<Self, KexError> {
+        #[cfg(feature = "sntrup")]
         if algorithm == super::sntrup::NAME {
             return super::sntrup::Client::new().map(Self::Sntrup);
         }
@@ -118,6 +148,7 @@ impl Secret {
         ) {
             return super::mlkem_nist::Client::new(algorithm).map(Self::MlkemNist);
         }
+        #[cfg(feature = "legacy-algorithms")]
         if algorithm == GROUP1 {
             return DhGroup16::new().generate_private().map(Self::Group1);
         }
@@ -144,11 +175,13 @@ impl Secret {
     }
     fn public(&self) -> Result<Vec<u8>, KexError> {
         match self {
+            #[cfg(feature = "sntrup")]
             Self::Sntrup(client) => Ok(client.public.clone()),
             Self::MlkemNist(client) => Ok(client.public.clone()),
             Self::P384(key) => Ok(key.public_key().to_sec1_point(false).to_bytes().to_vec()),
             Self::P521(key) => Ok(key.public_key().to_sec1_point(false).to_bytes().to_vec()),
             Self::Dh(key) => DhGroup16::new().public_key(key),
+            #[cfg(feature = "legacy-algorithms")]
             Self::Group1(key) => DhGroup16::group1_public(key),
         }
     }
@@ -172,11 +205,13 @@ impl Secret {
             }};
         }
         match self {
+            #[cfg(feature = "sntrup")]
             Self::Sntrup(client) => client.complete(peer),
             Self::MlkemNist(client) => client.complete(peer),
             Self::P384(key) => curve!(key, p384, 97),
             Self::P521(key) => curve!(key, p521, 133),
             Self::Dh(key) => DhGroup16::new().agree(key, peer),
+            #[cfg(feature = "legacy-algorithms")]
             Self::Group1(key) => DhGroup16::group1_agree(key, peer),
         }
     }
@@ -222,7 +257,7 @@ impl Client {
             }
         } else {
             writer.write_byte(30);
-            if self.context.algorithm == GROUP1 {
+            if is_group1(&self.context.algorithm) {
                 positive(&mut writer, &self.public)?;
             } else {
                 writer.write_string(&self.public)?;
@@ -265,10 +300,11 @@ impl Client {
             return Err(KexError::InvalidMessageType);
         }
         let host = reader.read_string()?.to_vec();
-        let peer = if expected == 33 || self.context.algorithm == GROUP1 {
+        let peer = if expected == 33 || is_group1(&self.context.algorithm) {
             magnitude(&mut reader)?
         } else {
             reader.read_string_with_limit(match self.context.algorithm.as_str() {
+                #[cfg(feature = "sntrup")]
                 super::sntrup::NAME => super::sntrup::SERVER_LEN,
                 super::mlkem_nist::MLKEM768_NISTP256_NAME => {
                     super::mlkem_nist::MLKEM768_SERVER_MAX_LEN
@@ -371,10 +407,11 @@ impl Server {
         if message != if gex { 32 } else { 30 } {
             return Err(KexError::InvalidMessageType);
         }
-        let client = if gex || self.context.algorithm == GROUP1 {
+        let client = if gex || is_group1(&self.context.algorithm) {
             magnitude(&mut reader)?
         } else {
             reader.read_string_with_limit(match self.context.algorithm.as_str() {
+                #[cfg(feature = "sntrup")]
                 super::sntrup::NAME => super::sntrup::CLIENT_LEN,
                 super::mlkem_nist::MLKEM768_NISTP256_NAME => {
                     super::mlkem_nist::MLKEM768_CLIENT_MAX_LEN
@@ -388,8 +425,15 @@ impl Server {
         if !reader.is_empty() {
             return Err(KexError::TrailingData);
         }
-        let (public, shared) = if self.context.algorithm == super::sntrup::NAME {
-            super::sntrup::respond(client)?
+        let (public, shared) = if self.context.algorithm == super::SNTRUP_NAME {
+            #[cfg(feature = "sntrup")]
+            {
+                super::sntrup::respond(client)?
+            }
+            #[cfg(not(feature = "sntrup"))]
+            {
+                return Err(KexError::AlgorithmMismatch);
+            }
         } else if matches!(
             self.context.algorithm.as_str(),
             super::mlkem_nist::MLKEM768_NISTP256_NAME | super::mlkem_nist::MLKEM1024_NISTP384_NAME
@@ -413,7 +457,7 @@ impl Server {
             },
             public,
             gex,
-            group1: self.context.algorithm == GROUP1,
+            group1: is_group1(&self.context.algorithm),
         }))
     }
 }
@@ -459,10 +503,15 @@ fn positive(writer: &mut Writer, value: &[u8]) -> Result<(), KexError> {
     Ok(())
 }
 fn hash(algorithm: &str, input: &[u8]) -> Vec<u8> {
+    #[cfg(feature = "legacy-algorithms")]
+    if matches!(algorithm, GROUP1 | GEX_SHA1) {
+        return sha1::Sha1::digest(input).to_vec();
+    }
     match algorithm {
-        GROUP1 | GEX_SHA1 => sha1::Sha1::digest(input).to_vec(),
         P384 | super::mlkem_nist::MLKEM1024_NISTP384_NAME => Sha384::digest(input).to_vec(),
-        P521 | super::sntrup::NAME => Sha512::digest(input).to_vec(),
+        P521 => Sha512::digest(input).to_vec(),
+        #[cfg(feature = "sntrup")]
+        super::sntrup::NAME => Sha512::digest(input).to_vec(),
         _ => Sha256::digest(input).to_vec(),
     }
 }
@@ -475,8 +524,11 @@ pub(crate) fn derive(
 ) -> Result<DerivedKeys, KexError> {
     let width = match algorithm {
         P384 | super::mlkem_nist::MLKEM1024_NISTP384_NAME => 48,
-        P521 | super::sntrup::NAME => 64,
+        P521 => 64,
+        #[cfg(feature = "sntrup")]
+        super::sntrup::NAME => 64,
         GEX | super::mlkem_nist::MLKEM768_NISTP256_NAME => 32,
+        #[cfg(feature = "legacy-algorithms")]
         GROUP1 | GEX_SHA1 => 20,
         _ => return Err(KexError::AlgorithmMismatch),
     };
@@ -538,6 +590,7 @@ mod tests {
             prefix: b"\0\0\0\x02vc\0\0\0\x02vs\0\0\0\x02\x14c\0\0\0\x02\x14s".to_vec(),
         }
     }
+    #[cfg(feature = "sntrup")]
     #[test]
     fn sntrup_string_secret_transcript_and_expansion_match_python_sha512() {
         // Independent Python hashlib/struct fixture: SHA512(bytes(range(64))),
@@ -594,11 +647,13 @@ mod tests {
                 "41e64f83dca59987206aecd3d1bcb581c94c711cfaf2ec09c3d4b1d42896c352",
                 "c07d0c483bdf2195b6df2e9745542d7657d9142a3314e5a1841809067e8034962ca5f921cd865e1009cb3d4ec88e9ab0c0d888774d3cf3e2900481d38b199588b6cd9b59b8ff21c34158810652e871a512accdb860b04603b22e8f6c38240403ad065eb0",
             ),
+            #[cfg(feature = "legacy-algorithms")]
             (
                 GEX_SHA1,
                 "b309a7d04df197b17872d348f149de133238e6bd",
                 "d669912d7dea4d7d99dd94b60de2a43447bac320479074539e977e404b110fe1b4138eb39a32b5b5ee824f49d5a6869cea9a5c39f2ddc2bea964ba9282d8892c27e308f6a5e7685db2b247e4ee1247f9cf4bfa043203f2db5271898c40d0de9c6a4dcf25",
             ),
+            #[cfg(feature = "legacy-algorithms")]
             (
                 GROUP1,
                 "112de0fae3a5220b5c31a014407ae80ba658d5f1",
@@ -613,7 +668,7 @@ mod tests {
                     b"\x04".as_slice(),
                     Some([2048, 4096, 8192]),
                 )
-            } else if algorithm == GROUP1 {
+            } else if is_group1(algorithm) {
                 (b"\x03".as_slice(), b"\x04".as_slice(), None)
             } else {
                 (b"client".as_slice(), b"server".as_slice(), None)
@@ -647,6 +702,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "legacy-algorithms")]
     #[test]
     fn group1_modular_arithmetic_matches_python_pow_fixture() {
         // Critical crypto boundary: Python pow(base, exponent, RFC4253_prime),
@@ -691,7 +747,11 @@ mod tests {
             packet.write_byte(31);
             positive(&mut packet, &p).unwrap();
             positive(&mut packet, &g).unwrap();
-            for algorithm in [GEX, GEX_SHA1] {
+            #[cfg(feature = "legacy-algorithms")]
+            let algorithms = vec![GEX, GEX_SHA1];
+            #[cfg(not(feature = "legacy-algorithms"))]
+            let algorithms = vec![GEX];
+            for algorithm in algorithms {
                 let mut client = Client::new(context(algorithm)).unwrap();
                 assert!(client.accept_group(packet.as_bytes()).is_err());
                 assert!(client.secret.is_none());
