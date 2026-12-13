@@ -1,4 +1,9 @@
 //! Server-side SSH identification, negotiation, and initial key exchange.
+//!
+//! [`ServerConfig::new`] writes the `SSH-2.0-neotales_ssh_0.1`
+//! identification string. [`ServerHandshake::advance`] drives a nonblocking
+//! handshake one step at a time. Partial reads and writes stay queued, and
+//! `WouldBlock` leaves the handshake resumable instead of failing it.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -181,7 +186,7 @@ pub enum ServerTransportError {
     Transport(TransportError),
     /// The transport has not completed NEWKEYS.
     NotEstablished,
-    /// A packet was received before the SSH-009 authentication state machine.
+    /// A packet was received before authentication began.
     ///
     /// Only service requests, userauth requests and method responses are
     /// accepted by [`ServerTransport::read_auth_packet`]. The authenticator
@@ -321,7 +326,7 @@ pub type ServerError = ServerTransportError;
 /// A server always owns an explicit [`Ed25519Signer`]. There is no `Default`
 /// implementation and no constructor that can create a server without a
 /// signer. The default proposal advertises only algorithms implemented by the
-/// baseline SSH-008 transport and uses a fresh KEXINIT cookie per connection.
+/// baseline server transport and uses a fresh KEXINIT cookie per connection.
 #[derive(Debug)]
 pub struct ServerConfig {
     legacy_algorithms: bool,
@@ -348,7 +353,7 @@ impl ServerConfig {
         }
     }
 
-    /// Enables deprecated SHA-1, CBC, 3DES, RC4, and group1 algorithms.
+    /// Enables deprecated SHA-1, CBC, 3DES, and group1 algorithms.
     /// Appends them after modern choices. RSA SHA-1 still requires an RSA host key.
     /// Custom proposals containing these names are rejected without this call.
     ///
@@ -698,7 +703,8 @@ impl ServerConfig {
     /// The client identification is read before this method writes the server
     /// identification. The returned transport has completed packet protection
     /// but is explicitly unauthenticated; callers must use
-    /// [`ServerTransport::read_auth_packet`] before installing SSH-009 policy.
+    /// [`ServerTransport::read_auth_packet`] before installing an
+    /// authentication policy.
     ///
     /// # Errors
     ///
@@ -1635,7 +1641,7 @@ where
 /// The transport owns the stream and packet sequence state. Construction is
 /// possible only after both NEWKEYS messages, so protected packet methods
 /// cannot be used with an unestablished connection. The current type never
-/// marks itself authenticated; SSH-009 must consume it through the bounded
+/// marks itself authenticated; an authentication loop must consume it through the bounded
 /// authentication packet boundary. A caller can start the bounded
 /// rekey API with [`Self::begin_rekey`], while peer KEXINIT packets are
 /// consumed by [`Self::read_auth_packet`] and [`Self::read_payload`] before
@@ -1698,7 +1704,7 @@ pub struct ServerTransport<S> {
     protected_packets_read: Option<u64>,
 }
 
-/// An explicit name for the server state returned before SSH-009 authentication.
+/// An explicit name for the server state returned before authentication.
 pub type UnauthenticatedServerTransport<S> = ServerTransport<S>;
 
 struct ServerRekeyState {
@@ -1805,8 +1811,8 @@ where
 
     /// Returns whether the connection has completed user authentication.
     ///
-    /// SSH-008 always returns `false`; the state exists to make the boundary
-    /// explicit for the later authentication module.
+    /// Returns `false` until the authentication layer marks this transport
+    /// authenticated after `SSH_MSG_USERAUTH_SUCCESS`.
     #[must_use]
     pub const fn is_authenticated(&self) -> bool {
         self.authenticated

@@ -1,13 +1,19 @@
 //! Parser for the binary `openssh-key-v1` private-key container.
 //!
 //! This module handles the unencrypted container and the `bcrypt` plus
-//! `aes256-ctr` encrypted container.  It deliberately accepts one Ed25519,
-//! RSA, or NIST P-256 ECDSA key only.  The returned private components are held in zeroizing
-//! containers so that a caller can pass them to the existing signers without
-//! making another unprotected copy.
+//! `aes256-ctr` encrypted container. It accepts one Ed25519, RSA, or NIST
+//! P-256 ECDSA key. With the `mldsa` feature it also accepts the composite
+//! OpenSSH 10.6+ keys `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384`. The
+//! returned private components are held in zeroizing containers so that a
+//! caller can pass them to the existing signers without making another
+//! unprotected copy.
 //! RSA public and private component magnitudes are limited to 1024 bytes
 //! (8192 bits) each, before integer conversion and validation arithmetic, and
-//! the RSA modulus must be at least 2048 bits.
+//! the RSA modulus must be at least 2048 bits. RSA private keys pass full
+//! validation, including the private exponent `d` and the CRT coefficient
+//! `iqmp`. Encrypted containers run through the `neotales-x509` bcrypt KDF,
+//! and a header whose bcrypt work exceeds that budget fails with a
+//! work-limit error instead of reading as a wrong passphrase.
 
 #![allow(clippy::module_name_repetitions)]
 
@@ -157,9 +163,13 @@ impl std::error::Error for OpenSshKeyError {}
 
 /// One parsed private key from an `openssh-key-v1` file.
 ///
-/// The `Ed25519` and `Rsa` variants expose the exact SSH public-key blob and
-/// the raw comment bytes.  Private components are zeroizing values and are
-/// redacted from this type's debug representation.
+/// The `Ed25519`, `Rsa`, and `Ecdsa` variants expose the exact SSH public-key
+/// blob and the raw comment bytes. RSA moduli below 2048 bits are refused,
+/// and RSA private keys pass full validation of `d` and the CRT coefficient
+/// `iqmp`. With the `mldsa` feature the `Composite` variant carries an
+/// `ssh-mldsa44-ed25519` or `ssh-mldsa87-p384` signer. Private components
+/// are zeroizing values and are redacted from this type's debug
+/// representation.
 #[non_exhaustive]
 pub enum OpenSshPrivateKey {
     /// An Ed25519 seed and its matching SSH public-key blob.

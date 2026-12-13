@@ -1,5 +1,10 @@
 # SSH specification and portable coverage review
 
+> **Historical document.** This review is a point-in-time snapshot of
+> `neotales-ssh` `0.0.0-alpha.2` from 2026-11-11. Its coverage table does not
+> describe the current crate. For current 0.1.0 coverage, read
+> [`../compatibility.md`](../compatibility.md).
+
 Reviewed 2026-11-11. Package: `neotales-ssh` `0.0.0-alpha.2`, including the current uncommitted source and tests.
 I did not scan the rest of the monorepo.
 No credentials, tokens, or environment files were read. This is a source review, not a new build, test run, or cross-platform certification.

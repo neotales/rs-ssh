@@ -6,21 +6,25 @@ to be public but is not.
 
 ## The measurement, and why the first one was wrong
 
-Update: task 0013 exports `KexInit`, `NegotiatedAlgorithms`, and
-`NegotiationError` from the crate root. The doctest mirror exposes the same
-three names. The historical unnameable-type measurement below describes the
-state before that fix. The internal catalogs remain private.
+Update for 0.1.0: the crate root re-exports `KexInit`,
+`NegotiatedAlgorithms`, and `NegotiationError` from `msg`, plus `Direction`
+and `SequenceError` from `sequence`, `KexError` from `kex`,
+`PacketProtectionError` from `cipher`, `GssapiMicMechanism` from `gssapi`,
+`RootedTransferError` from `transfer_root`, and `ChannelTransportError` from
+`channel`. The `#[cfg(doctest)] mod msg` mirror that exposed those names to
+doctests is removed. The historical unnameable-type measurement below
+describes the state before the re-exports landed. The internal catalogs
+remain private.
 
 Count it with:
 
 ```sh
-export PATH="$HOME/.local/share/mise/installs/rust/1.98.1:$PATH"
-ssh/ssh/tools/unreachable-pub --per-file
+vjs tools/unreachable-pub.vts --per-file
 ```
 
 The tool exits non-zero if the library target is not zero, so it is usable as a
 gate. It needs the pinned toolchain in `PATH`: the repository's
-`rust-version` is 1.98 and the system cargo is older.
+`rust-version` is 1.100 and the system cargo is older.
 
 The measurement this note replaces was one number taken with
 `cargo clippy --all-targets --all-features`, and it mixed two populations that
@@ -66,9 +70,9 @@ consumers.
 | Module | Items | Why it is `pub(crate)` |
 | --- | ---: | --- |
 | `sequence` | 224 | Two items are public and re-exported at the crate root: `Direction` and `SequenceError`. The other 224 back the sequence state machine, which is driven by the transports and has no caller-facing surface. |
-| `kex` | 176 | The key-exchange mechanisms, the transcript, the key derivation and `DerivedKeys`. None is nameable outside the crate today, and the ticket for the live session key already describes `kex` as internal. |
+| `kex` | 176 | The key-exchange mechanisms, the transcript, the key derivation and `DerivedKeys`. `KexError` is re-exported at the crate root for 0.1.0. The mechanisms stay internal, and the ticket for the live session key already describes `kex` as internal. |
 | `msg` | 107 | The KEXINIT codec and the algorithm catalogs. See "the one thing that is not a narrowing" below. |
-| `cipher` | 17 | Packet protection. `PacketProtector` is reached through the transports, not by name. |
+| `cipher` | 17 | Packet protection. `PacketProtectionError` is re-exported at the crate root for 0.1.0. `PacketProtector` itself is reached through the transports, not by name. |
 | `kex::dh_group16` | (in `kex`) | Included above. |
 | `cipher` and the four `kex` mechanism modules | (in the above) | Included above. |
 
@@ -100,11 +104,10 @@ given a new signature, and no reachable item was narrowed.
 
 ## The one thing that is not a narrowing: `KexInit` is public and unnameable
 
-`msg` is `pub(crate) mod msg`, and its own module documentation says the module
-is "kept separate from the crate root until the crate-surface integration
-ticket wires it into the public library API". That recorded intent is the reason
-this module is treated differently from the other three, and it is still
-accurate.
+`msg` is `pub(crate) mod msg`. Its catalogs stay private, and the three
+names below are re-exported from the crate root for 0.1.0, so a caller can
+name every type the public signatures hand out. That recorded intent is the
+reason this module was treated differently from the other three.
 
 `KexInit` is already in the published API. `ClientConfig::with_kexinit` takes
 one, `ClientConfig::kexinit` returns one, and `ServerConfig::with_kexinit` takes
@@ -126,12 +129,13 @@ Two consequences, both measured rather than asserted:
   therefore **not** a pure visibility change, and doing it would have turned a
   naming problem into a real API defect.
 
-What this needs is the widening decision, which the visibility ticket puts out
-of scope: re-export `KexInit`, `NegotiatedAlgorithms` and `NegotiationError`
-from the crate root, so the type the API already hands out can be written down.
-That is one type and its two collaborators, not the 107 items in `msg`. It has
-not been done here, and the note exists so the next person does not have to
-rediscover that the two are the same problem.
+What this needed was the widening decision, which the visibility ticket put
+out of scope at the time: re-export `KexInit`, `NegotiatedAlgorithms` and
+`NegotiationError` from the crate root, so the type the API already hands out
+can be written down. That is one type and its two collaborators, not the 107
+items in `msg`. The widening landed for 0.1.0, together with the other
+re-exports listed at the top of this note, and the doctest-only `msg` mirror
+that stood in for it was removed.
 
 ### The relationship to the algorithm-catalog ticket
 
@@ -164,12 +168,13 @@ narrowing sweep deliberately left alone.
 | | Library target |
 | --- | ---: |
 | Before | 526 |
-| After | 3 |
+| After | 0 |
 
-The 3 are pre-existing `missing_debug_implementations` on `ServerAuthenticator`,
-`ClientAuthenticator` and `ScpClient`, which are in reachable modules and are
-unrelated to visibility. No `private_interfaces` warning was introduced: that is
-the check that the sweep did not narrow anything a public signature mentions.
+`ServerAuthenticator`, `ClientAuthenticator`, and `ScpClient` once lacked a
+`Debug` implementation. All three now have redacting `Debug` implementations,
+so the library target reports zero warnings. No `private_interfaces` warning
+was introduced: that is the check that the sweep did not narrow anything a
+public signature mentions.
 
 ## See also
 

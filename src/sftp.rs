@@ -1669,8 +1669,11 @@ pub type SftpReadOutcome = SftpReadResult;
 
 /// An extension pair received in a VERSION response.
 ///
-/// This client parses and retains these pairs for inspection, but does not
-/// implement any extension operation.
+/// This client parses and retains these pairs for inspection. The extension
+/// operations it implements are `posix-rename@openssh.com`,
+/// `hardlink@openssh.com`, `fsync@openssh.com`, `statvfs@openssh.com`, and
+/// `limits@openssh.com`. Each operation requires the server to advertise the
+/// exact extension version listed for it.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SftpExtension {
     /// Exact extension name bytes.
@@ -2410,7 +2413,7 @@ where
     /// Sends INIT and requires a VERSION response with version exactly 3.
     ///
     /// Extension pairs following the version are parsed and retained for
-    /// inspection, but no extension operation is enabled.
+    /// inspection. They gate the extension operations on [`SftpClient`].
     ///
     /// # Errors
     ///

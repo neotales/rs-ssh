@@ -296,7 +296,8 @@ where
     /// Requests a signature using the flags implied by the key blob type.
     ///
     /// The first SSH string in `key_blob` must be exactly `ssh-ed25519`,
-    /// `ssh-rsa`, or `ecdsa-sha2-nistp256`. Ed25519 and ECDSA use flag 0
+    /// `ssh-rsa`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, or
+    /// `ecdsa-sha2-nistp521`. Ed25519 and ECDSA use flag 0
     /// because their signature format identifier is the key type name; RSA
     /// requests SHA-256 with flag 2. The data is sent unchanged; this client
     /// does not hash it.

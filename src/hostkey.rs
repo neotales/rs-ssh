@@ -1,7 +1,10 @@
 //! Host-key blobs, signing, signature verification, and trust decisions.
 //!
 //! This module implements the `ssh-ed25519` wire formats defined by RFC 8709
-//! and the transport adapters for RSA SHA-2 and ECDSA P-256 host keys.
+//! and the transport adapters for RSA SHA-2 host keys and ECDSA P-256,
+//! P-384, and P-521 host keys. [`HostPublicKey`] also carries callback
+//! verified security-key blobs, structurally parsed certificates, and, with
+//! the `mldsa` feature, pure ML-DSA and composite keys.
 //! Cryptographic signature verification and application trust policy are kept
 //! separate: [`verify_host_key_signature`] proves possession of a private key,
 //! while [`verify_and_trust_host_key`] additionally requires an explicit

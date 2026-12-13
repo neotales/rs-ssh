@@ -27,6 +27,17 @@
 //! `SSH_MSG_USERAUTH_SUCCESS`, ahead of anything the client asked for. A
 //! multiplexer that treats that as fatal cannot open a channel against a
 //! current OpenSSH at all.
+//!
+//! # Owned driver obligations
+//!
+//! [`OwnedChannelDriver`] serializes outbound work one packet at a time. An
+//! admitted EOF, window adjustment, or failure reply blocks later
+//! admissions until its packet completes. Events that require a reply enter
+//! a bounded FIFO behind the active packet, and release stays blocked while
+//! any obligation is outstanding. [`OwnedChannelDriver::admit_eof`] admits
+//! an outbound EOF without changing channel state yet. Dropping the returned
+//! ID does not cancel the EOF. [`OwnedChannelDriver::drive_eof`] completes
+//! it, and [`OwnedChannelDriver::read_while_eof`] reads behind it.
 
 use std::collections::VecDeque;
 use std::fmt;
