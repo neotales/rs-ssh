@@ -93,6 +93,23 @@ fn standalone_zlib_matches_independent_readers_and_rejects_trailing_data() {
 }
 
 #[test]
+fn standalone_zlib_round_trips_large_compressible_payloads() {
+    for length in [16 * 1_024, 64 * 1_024, 256 * 1_024] {
+        let payload = vec![b'z'; length];
+        let compressed = compress_payload(&payload).expect("compressible payload compresses");
+        assert!(
+            compressed.len() < payload.len(),
+            "length {length} should compress"
+        );
+        assert_eq!(
+            decompress_payload(&compressed).expect("large payload decompresses"),
+            payload,
+            "length {length}"
+        );
+    }
+}
+
+#[test]
 fn streaming_decode_bounds_each_packet_and_rejects_finished_or_malformed_streams() {
     use neotales_ssh::compression::{DecompressionStream, MAX_COMPRESSED_PAYLOAD};
     let mut oracle = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());

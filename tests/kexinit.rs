@@ -563,21 +563,19 @@ fn decode_rejects_wrong_type_and_trailing_data() -> Result<(), Error> {
 }
 
 #[test]
-fn decode_rejects_invalid_boolean_and_non_utf8_name() {
-    let mut invalid_boolean = Writer::new();
-    invalid_boolean.write_byte(SSH_MSG_KEXINIT);
+fn decode_accepts_nonzero_boolean_and_rejects_non_utf8_name() {
+    let mut noncanonical_boolean = Writer::new();
+    noncanonical_boolean.write_byte(SSH_MSG_KEXINIT);
     for byte in 0u8..16 {
-        invalid_boolean.write_byte(byte);
+        noncanonical_boolean.write_byte(byte);
     }
     for _ in 0..10 {
-        invalid_boolean.write_uint32(0);
+        noncanonical_boolean.write_uint32(0);
     }
-    invalid_boolean.write_byte(2);
-    invalid_boolean.write_uint32(0);
-    assert_eq!(
-        KexInit::decode(invalid_boolean.as_bytes()),
-        Err(Error::InvalidBoolean)
-    );
+    noncanonical_boolean.write_byte(2);
+    noncanonical_boolean.write_uint32(0);
+    let decoded = KexInit::decode(noncanonical_boolean.as_bytes()).expect("nonzero is true");
+    assert!(decoded.first_kex_packet_follows);
 
     let mut invalid_name = Writer::new();
     invalid_name.write_byte(SSH_MSG_KEXINIT);
@@ -825,6 +823,76 @@ fn chacha_negotiation_does_not_require_mac_algorithms() {
         disjoint_client.negotiate(&disjoint_server),
         Err(NegotiationError::NoCommonAlgorithm)
     );
+}
+
+#[test]
+fn client_and_server_config_defaults_match_the_kexinit_constructors() -> Result<(), Error> {
+    use neotales_ssh::{ClientConfig, ServerConfig, hostkey::Ed25519Signer};
+
+    // The real handshake proposal and the codec constructor encode to the same
+    // wire message, so their ordering cannot drift.
+    assert_eq!(
+        ClientConfig::new().kexinit().encode()?,
+        KexInit::client_defaults([0; 16]).encode()?
+    );
+
+    let server = ServerConfig::new(Ed25519Signer::from_seed(&mut [6; 32]));
+    let mut expected = KexInit::server_defaults([0; 16]);
+    // A default server holds only its primary Ed25519 key.
+    expected.server_host_key_algorithms = vec![HOST_KEY_SSH_ED25519.to_owned()];
+    assert_eq!(server.kexinit().encode()?, expected.encode()?);
+    Ok(())
+}
+
+#[test]
+fn aead_negotiation_does_not_require_shared_mac_algorithms() {
+    // RFC 5647 section 5.1: an AEAD cipher authenticates the packet itself, so
+    // disjoint standalone MAC lists must not prevent the handshake.
+    for cipher in [AES128_GCM_OPENSSH, AES256_GCM_OPENSSH] {
+        let mut client = KexInit::client_defaults([1; 16]);
+        let mut server = KexInit::server_defaults([2; 16]);
+        client.encryption_algorithms_client_to_server = vec![cipher.to_owned()];
+        client.encryption_algorithms_server_to_client = vec![cipher.to_owned()];
+        server.encryption_algorithms_client_to_server = vec![cipher.to_owned()];
+        server.encryption_algorithms_server_to_client = vec![cipher.to_owned()];
+        client.mac_algorithms_client_to_server = vec![HMAC_SHA2_256.to_owned()];
+        client.mac_algorithms_server_to_client = vec![HMAC_SHA2_256.to_owned()];
+        server.mac_algorithms_client_to_server = vec![HMAC_SHA2_512.to_owned()];
+        server.mac_algorithms_server_to_client = vec![HMAC_SHA2_512.to_owned()];
+
+        let negotiated = client
+            .negotiate(&server)
+            .expect("AEAD does not require a shared MAC");
+        assert_eq!(negotiated.cipher_client_to_server, cipher);
+        assert_eq!(negotiated.cipher_server_to_client, cipher);
+        assert_eq!(negotiated.mac_client_to_server, "");
+        assert_eq!(negotiated.mac_server_to_client, "");
+
+        // Empty MAC lists are equally valid.
+        client.mac_algorithms_client_to_server.clear();
+        client.mac_algorithms_server_to_client.clear();
+        server.mac_algorithms_client_to_server.clear();
+        server.mac_algorithms_server_to_client.clear();
+        let negotiated = client
+            .negotiate(&server)
+            .expect("AEAD accepts empty MAC lists");
+        assert_eq!(negotiated.mac_client_to_server, "");
+        assert_eq!(negotiated.mac_server_to_client, "");
+
+        // A non-AEAD cipher still requires a shared MAC.
+        for names in [
+            &mut client.encryption_algorithms_client_to_server,
+            &mut client.encryption_algorithms_server_to_client,
+            &mut server.encryption_algorithms_client_to_server,
+            &mut server.encryption_algorithms_server_to_client,
+        ] {
+            *names = vec![AES128_CTR.to_owned()];
+        }
+        assert_eq!(
+            client.negotiate(&server),
+            Err(NegotiationError::NoCommonAlgorithm)
+        );
+    }
 }
 
 #[test]

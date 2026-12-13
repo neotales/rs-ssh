@@ -12,6 +12,7 @@ pub(crate) fn supported(name: &str) -> bool {
     matches!(
         name,
         "curve25519-sha256"
+            | "curve25519-sha256@libssh.org"
             | "ecdh-sha2-nistp256"
             | "diffie-hellman-group16-sha512"
             | "mlkem768x25519-sha256"
@@ -100,6 +101,7 @@ impl Client {
             name => {
                 let mechanism: Box<dyn KeyExchange> = match name {
                     "curve25519-sha256" => Box::new(Curve25519::standard()),
+                    "curve25519-sha256@libssh.org" => Box::new(Curve25519::libssh()),
                     "ecdh-sha2-nistp256" => Box::new(EcdhP256::new()),
                     _ => return Err(KexError::AlgorithmMismatch),
                 };
@@ -250,6 +252,9 @@ pub(crate) fn server_step<E: From<KexError>>(
     match t.algorithm {
         "curve25519-sha256" => {
             baseline(Curve25519::standard(), t, host, payload, sid, lengths, sign)
+        }
+        "curve25519-sha256@libssh.org" => {
+            baseline(Curve25519::libssh(), t, host, payload, sid, lengths, sign)
         }
         "ecdh-sha2-nistp256" => baseline(EcdhP256::new(), t, host, payload, sid, lengths, sign),
         _ => Err(KexError::AlgorithmMismatch.into()),

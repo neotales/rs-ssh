@@ -18,12 +18,10 @@ use crate::kex::{
     KexContext, KexError, KexReply, KeyExchange, ServerKex, SharedSecret, derive_keys,
 };
 use crate::msg::kexinit::{
-    AES128_CTR, AES128_GCM_OPENSSH, AES256_CTR, AES256_GCM_OPENSSH, COMPRESSION_NONE,
-    CURVE25519_SHA256, CURVE25519_SHA256_LIBSSH, ECDH_SHA2_NISTP256, HMAC_SHA2_256,
-    HMAC_SHA2_256_ETM_OPENSSH, HMAC_SHA2_512, HMAC_SHA2_512_ETM_OPENSSH, HOST_KEY_SSH_ED25519,
-    KEX_DIFFIE_HELLMAN_GROUP16_SHA512, KEX_MLKEM768X25519_SHA256, KEX_STRICT_S_V00_OPENSSH,
-    KexInit, NegotiationError, SSH_MSG_KEXINIT, SUPPORTED_HOST_KEY_ALGORITHMS,
-    SUPPORTED_MAC_ALGORITHMS, kex_guess_matches,
+    AES128_CTR, AES128_GCM_OPENSSH, AES256_CTR, AES256_GCM_OPENSSH, CURVE25519_SHA256,
+    CURVE25519_SHA256_LIBSSH, ECDH_SHA2_NISTP256, HOST_KEY_SSH_ED25519,
+    KEX_DIFFIE_HELLMAN_GROUP16_SHA512, KEX_MLKEM768X25519_SHA256, KexInit, NegotiationError,
+    SSH_MSG_KEXINIT, SUPPORTED_HOST_KEY_ALGORITHMS, SUPPORTED_MAC_ALGORITHMS, kex_guess_matches,
 };
 use crate::sequence::{
     Direction, PacketDisposition, RekeyPhase, SSH_MSG_KEX_METHOD_FIRST, SSH_MSG_KEX_METHOD_LAST,
@@ -31,8 +29,7 @@ use crate::sequence::{
 };
 use crate::transport::{
     ProtectedReadBuffer, ProtectedWriteBuffer, TransportError, random_unprotected_padding,
-    read_peer_identification, read_protected_packet_buffered, read_unprotected_packet,
-    write_identification, write_protected_packet_buffered,
+    read_peer_identification, read_protected_packet_buffered, write_protected_packet_buffered,
 };
 use neotales_ssh::compression::CompressionAlgorithm;
 
@@ -55,7 +52,7 @@ const SHA512_INTEGRITY_LENGTH: usize = 64;
 const PLAIN_PACKET_BLOCK_SIZE: usize = 8;
 
 /// The default server identification written by [`ServerConfig::new`].
-pub const DEFAULT_SERVER_IDENTIFICATION: &str = "SSH-2.0-neotales-ssh_0.1";
+pub const DEFAULT_SERVER_IDENTIFICATION: &str = "SSH-2.0-neotales_ssh_0.1";
 
 /// An alias for [`DEFAULT_SERVER_IDENTIFICATION`].
 pub const SERVER_IDENTIFICATION: &str = DEFAULT_SERVER_IDENTIFICATION;
@@ -684,15 +681,21 @@ impl ServerConfig {
 
     /// Starts an incremental server handshake over `stream`.
     ///
-    /// This method reads the client identification, writes the server
-    /// identification, and sends the server KEXINIT. The returned handshake
-    /// can be advanced by a caller that owns a nonblocking or in-memory
-    /// stream; [`Self::connect`] is the blocking convenience operation.
+    /// This method reads the client identification (a blocking operation: the
+    /// client version line must be available), then queues the server
+    /// identification and KEXINIT. Those writes are owned by the returned
+    /// handshake, so a `WouldBlock` while writing them is not an error: the
+    /// remaining bytes stay queued and [`ServerHandshake::advance`] flushes
+    /// them. Every packet driven by `advance` preserves partial reads and
+    /// partial writes across `WouldBlock`.
+    ///
+    /// [`Self::connect`] is the blocking convenience operation.
     ///
     /// # Errors
     ///
     /// Returns a bounded [`HandshakeError`] for invalid configuration,
-    /// identification, framing, or I/O failures.
+    /// identification, framing, or an I/O failure other than a retryable
+    /// `WouldBlock` while writing the banner or KEXINIT.
     pub fn start<S>(&self, stream: S) -> Result<ServerHandshake<'_, S>, HandshakeError>
     where
         S: Read + Write,
@@ -780,6 +783,10 @@ pub struct ServerHandshake<'a, S> {
     completion: Option<KexCompletion>,
     selected_signer: Option<Arc<HostSigner>>,
     host_algorithm: String,
+    read_buffer: PlainReadBuffer,
+    /// Unprotected bytes queued for the stream, in wire order.
+    outbound: Vec<u8>,
+    outbound_written: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -794,6 +801,100 @@ enum AdvanceResult {
     Progress,
     WouldBlock,
     Complete,
+}
+
+/// Owned prefix of an unprotected SSH packet read.
+///
+/// The buffer outlives one `advance` call so a nonblocking stream can return
+/// `WouldBlock` after any prefix of the length field or body. The next call
+/// resumes the same packet without losing bytes or re-reading a length.
+#[derive(Default)]
+struct PlainReadBuffer {
+    bytes: Vec<u8>,
+    filled: usize,
+    expected_length: Option<usize>,
+}
+
+impl PlainReadBuffer {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.filled = 0;
+        self.expected_length = None;
+    }
+
+    fn fill_to(&mut self, stream: &mut impl Read, target: usize) -> Result<(), HandshakeError> {
+        if target < self.filled || self.filled > self.bytes.len() {
+            self.clear();
+            return Err(TransportError::InvalidMessage.into());
+        }
+        if self.bytes.len() < target {
+            self.bytes.resize(target, 0);
+        }
+        while self.filled < target {
+            match stream.read(&mut self.bytes[self.filled..target]) {
+                Ok(0) => {
+                    self.clear();
+                    return Err(TransportError::Truncated.into());
+                }
+                Ok(count) => {
+                    self.filled = self
+                        .filled
+                        .checked_add(count)
+                        .ok_or(HandshakeError::Transport(TransportError::InvalidMessage))?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_packet(&mut self, stream: &mut impl Read) -> Result<Vec<u8>, HandshakeError> {
+        if self.filled < 4 {
+            self.fill_to(stream, 4)?;
+        }
+        if self.expected_length.is_none() {
+            let prefix = self
+                .bytes
+                .get(..4)
+                .ok_or(HandshakeError::Transport(TransportError::Truncated))?;
+            let length: [u8; 4] = prefix
+                .try_into()
+                .map_err(|_error| HandshakeError::Transport(TransportError::Truncated))?;
+            let packet_length = usize::try_from(u32::from_be_bytes(length))
+                .map_err(|_error| HandshakeError::Transport(TransportError::InvalidMessage))?;
+            let content_length = packet_length
+                .checked_sub(1)
+                .ok_or(HandshakeError::Transport(TransportError::InvalidMessage))?;
+            if content_length > neotales_ssh::MAX_PACKET_CONTENT {
+                self.clear();
+                return Err(HandshakeError::Transport(TransportError::Wire(
+                    WireError::LimitExceeded,
+                )));
+            }
+            let total_length = packet_length
+                .checked_add(4)
+                .ok_or(HandshakeError::Transport(TransportError::InvalidMessage))?;
+            self.expected_length = Some(total_length);
+        }
+        let total_length = self
+            .expected_length
+            .ok_or(HandshakeError::Transport(TransportError::InvalidMessage))?;
+        if total_length % PLAIN_PACKET_BLOCK_SIZE != 0 {
+            self.clear();
+            return Err(TransportError::InvalidMessage.into());
+        }
+        self.fill_to(stream, total_length)?;
+        let packet = neotales_ssh::decode_packet(
+            self.bytes
+                .get(..total_length)
+                .ok_or(HandshakeError::Transport(TransportError::Truncated))?,
+            PLAIN_PACKET_BLOCK_SIZE,
+        )
+        .map_err(HandshakeError::from)?;
+        self.clear();
+        Ok(packet.payload)
+    }
 }
 
 impl<S> fmt::Debug for ServerHandshake<'_, S> {
@@ -814,8 +915,11 @@ where
 {
     fn start(config: &'a ServerConfig, mut stream: S) -> Result<Self, HandshakeError> {
         validate_config(config)?;
+        // Blocking identification read: `start` requires the client's version
+        // line to be available. Every packet-driven step after this point uses
+        // the transport-owned read and write buffers below, so `advance`
+        // resumes partial progress across `WouldBlock`.
         let client_version = read_peer_identification(&mut stream)?;
-        write_identification(&mut stream, &config.server_version)?;
         let mut server_kexinit = config.kexinit.clone();
         server_kexinit
             .server_host_key_algorithms
@@ -847,9 +951,69 @@ where
             modern_hash: None,
             selected_signer: None,
             host_algorithm: String::new(),
+            read_buffer: PlainReadBuffer::default(),
+            outbound: Vec::new(),
+            outbound_written: 0,
         };
+        let mut banner = config.server_version.as_bytes().to_vec();
+        banner.extend_from_slice(b"\r\n");
+        handshake.outbound.extend_from_slice(&banner);
         handshake.write_plain_packet(&server_kexinit_payload, SSH_MSG_KEXINIT)?;
-        Ok(handshake)
+        match handshake.flush_outbound() {
+            Ok(()) => Ok(handshake),
+            // The bytes, including the banner, remain queued: `advance` flushes
+            // them before it reads or writes anything else.
+            Err(HandshakeError::Transport(TransportError::Io(error)))
+                if error.kind() == io::ErrorKind::WouldBlock =>
+            {
+                Ok(handshake)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Writes any queued unprotected bytes, preserving a partial write.
+    fn flush_outbound(&mut self) -> Result<(), HandshakeError> {
+        while self.outbound_written < self.outbound.len() {
+            let start = self.outbound_written;
+            let remaining = self
+                .outbound
+                .len()
+                .checked_sub(start)
+                .ok_or(HandshakeError::Transport(TransportError::InvalidMessage))?;
+            match self.stream.write(&self.outbound[start..]) {
+                Ok(0) => {
+                    return Err(TransportError::Io(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "SSH server handshake write made no progress",
+                    ))
+                    .into());
+                }
+                Ok(count) if count > remaining => {
+                    return Err(TransportError::InvalidMessage.into());
+                }
+                Ok(count) => {
+                    self.outbound_written = self
+                        .outbound_written
+                        .checked_add(count)
+                        .ok_or(HandshakeError::Transport(TransportError::InvalidMessage))?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !self.outbound.is_empty() {
+            loop {
+                match self.stream.flush() {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            self.outbound.clear();
+            self.outbound_written = 0;
+        }
+        Ok(())
     }
 
     /// Advances the handshake by one protocol phase when input is available.
@@ -857,6 +1021,9 @@ where
     /// `Ok(true)` means that the handshake made progress, including successful
     /// completion. `Ok(false)` means that the underlying stream returned
     /// `WouldBlock`; the handshake remains usable and can be advanced again.
+    /// The unprotected read buffer, outbound queue, and the packet length
+    /// expected by the current read are retained, so a stream may deliver any
+    /// prefix of a packet or accept any prefix of a write.
     ///
     /// # Errors
     ///
@@ -873,6 +1040,17 @@ where
         if self.phase == ServerHandshakePhase::Complete {
             return Ok(AdvanceResult::Complete);
         }
+        // Finish any unprotected write left behind by `start` or the previous
+        // phase before reading or queueing more bytes.
+        match self.flush_outbound() {
+            Ok(()) => {}
+            Err(HandshakeError::Transport(TransportError::Io(error)))
+                if error.kind() == io::ErrorKind::WouldBlock =>
+            {
+                return Ok(AdvanceResult::WouldBlock);
+            }
+            Err(error) => return Err(error),
+        }
         let result = match self.phase {
             ServerHandshakePhase::ClientKexInit => self.accept_client_kexinit(),
             ServerHandshakePhase::ClientKex => self.accept_client_kex(),
@@ -880,8 +1058,22 @@ where
             ServerHandshakePhase::Complete => Ok(()),
         };
         match result {
-            Ok(()) if self.phase == ServerHandshakePhase::Complete => Ok(AdvanceResult::Complete),
-            Ok(()) => Ok(AdvanceResult::Progress),
+            Ok(()) => {
+                match self.flush_outbound() {
+                    Ok(()) => {}
+                    Err(HandshakeError::Transport(TransportError::Io(error)))
+                        if error.kind() == io::ErrorKind::WouldBlock =>
+                    {
+                        return Ok(AdvanceResult::WouldBlock);
+                    }
+                    Err(error) => return Err(error),
+                }
+                if self.phase == ServerHandshakePhase::Complete {
+                    Ok(AdvanceResult::Complete)
+                } else {
+                    Ok(AdvanceResult::Progress)
+                }
+            }
             Err(HandshakeError::Transport(TransportError::Io(error)))
                 if error.kind() == io::ErrorKind::WouldBlock =>
             {
@@ -911,6 +1103,9 @@ where
     /// [`Self::advance`] reports completion.
     pub fn into_transport(self) -> Result<ServerTransport<S>, HandshakeError> {
         if !self.is_complete() {
+            return Err(HandshakeError::InvalidConfiguration);
+        }
+        if !self.outbound.is_empty() {
             return Err(HandshakeError::InvalidConfiguration);
         }
         let session_id = if let Some(hash) = self.modern_hash.as_ref() {
@@ -987,7 +1182,7 @@ where
     }
 
     fn accept_client_kexinit(&mut self) -> Result<(), HandshakeError> {
-        let payload = self.read_handshake_packet(false)?;
+        let payload = self.read_handshake_packet()?;
         if payload.first() != Some(&SSH_MSG_KEXINIT) {
             return Err(TransportError::UnexpectedMessage.into());
         }
@@ -1080,12 +1275,10 @@ where
             .as_ref()
             .ok_or(HandshakeError::InvalidConfiguration)?
             .first_kex_packet_follows;
-        let payload = if guessed && !self.client_guess_is_correct {
-            self.read_handshake_packet(true)?;
-            self.read_handshake_packet(false)?
-        } else {
-            self.read_handshake_packet(false)?
-        };
+        if guessed && !self.client_guess_is_correct {
+            self.discard_optimistic_guess()?;
+        }
+        let payload = self.read_handshake_packet()?;
         if payload.first() != Some(&SSH_MSG_KEX_ECDH_INIT) {
             return Err(TransportError::UnexpectedMessage.into());
         }
@@ -1271,13 +1464,13 @@ where
             .as_ref()
             .is_some_and(|state| state.discard_guess)
         {
-            self.read_handshake_packet(true)?;
+            self.discard_optimistic_guess()?;
             self.modern
                 .as_mut()
                 .ok_or(HandshakeError::InvalidConfiguration)?
                 .discard_guess = false;
         }
-        let payload = self.read_handshake_packet(false)?;
+        let payload = self.read_handshake_packet()?;
         let step = self
             .modern
             .as_mut()
@@ -1341,7 +1534,7 @@ where
     }
 
     fn accept_client_newkeys(&mut self) -> Result<(), HandshakeError> {
-        let payload = self.read_handshake_packet(false)?;
+        let payload = self.read_handshake_packet()?;
         if payload != [SSH_MSG_NEWKEYS] {
             return Err(TransportError::InvalidMessage.into());
         }
@@ -1368,34 +1561,28 @@ where
         let packet = build_packet(payload, PLAIN_PACKET_BLOCK_SIZE, |target| {
             target.copy_from_slice(&padding);
         })?;
-        self.stream.write_all(&packet)?;
+        // The complete packet is queued before its sequence number is
+        // committed, and `flush_outbound` preserves a partial write. No read
+        // happens until the queue drains, so committing here is safe.
         self.sequence.observe_outbound(expected_type)?;
         self.sequence.commit_outbound()?;
+        self.outbound.extend_from_slice(&packet);
         Ok(())
     }
 
-    fn read_handshake_packet(&mut self, guessed: bool) -> Result<Vec<u8>, HandshakeError> {
+    fn read_handshake_packet(&mut self) -> Result<Vec<u8>, HandshakeError> {
         loop {
             if self.sequence.inbound_sequence() == u32::MAX {
                 return Err(SequenceError::CounterExhausted.into());
             }
-            let payload = read_unprotected_packet(&mut self.stream)?;
+            let payload = self.read_buffer.read_packet(&mut self.stream)?;
             let message_type = payload
                 .first()
                 .copied()
                 .ok_or(TransportError::InvalidMessage)?;
-            let disposition = if guessed {
-                self.sequence.classify_guessed_inbound(message_type)?
-            } else {
-                self.sequence.classify_inbound(message_type)?
-            };
-            match disposition {
+            match self.sequence.classify_inbound(message_type)? {
                 PacketDisposition::Ignorable => {
-                    if guessed {
-                        self.sequence.observe_guessed_inbound(message_type)?;
-                    } else {
-                        self.sequence.observe_inbound(message_type)?;
-                    }
+                    self.sequence.observe_inbound(message_type)?;
                     self.sequence.commit_inbound()?;
                 }
                 PacketDisposition::Disconnect => {
@@ -1407,6 +1594,47 @@ where
                 PacketDisposition::KexInit
                 | PacketDisposition::KexMethod
                 | PacketDisposition::NewKeys => return Ok(payload),
+            }
+        }
+    }
+
+    /// Discards exactly one non-ignorable packet after a wrong optimistic KEX
+    /// guess.
+    ///
+    /// RFC 4253 section 7.1 requires the guessed packet to be silently
+    /// ignored. Ignorable packets before it are ordinary traffic and must not
+    /// consume the single discard; this also avoids the old behaviour that
+    /// failed on an `SSH_MSG_IGNORE` or discarded several packets.
+    fn discard_optimistic_guess(&mut self) -> Result<(), HandshakeError> {
+        loop {
+            if self.sequence.inbound_sequence() == u32::MAX {
+                return Err(SequenceError::CounterExhausted.into());
+            }
+            let payload = self.read_buffer.read_packet(&mut self.stream)?;
+            let message_type = payload
+                .first()
+                .copied()
+                .ok_or(TransportError::InvalidMessage)?;
+            match self.sequence.classify_inbound(message_type)? {
+                PacketDisposition::Ignorable => {
+                    self.sequence.observe_inbound(message_type)?;
+                    self.sequence.commit_inbound()?;
+                }
+                PacketDisposition::Disconnect => {
+                    return Err(TransportError::PeerDisconnected.into());
+                }
+                PacketDisposition::Fatal => {
+                    return Err(TransportError::UnexpectedMessage.into());
+                }
+                PacketDisposition::KexInit
+                | PacketDisposition::KexMethod
+                | PacketDisposition::NewKeys => {
+                    // Consume the sequence number without advancing the KEX
+                    // method policy: this packet is the discarded guess, not
+                    // the real method.
+                    self.sequence.commit_inbound()?;
+                    return Ok(());
+                }
             }
         }
     }
@@ -3152,11 +3380,11 @@ impl ProtectionPlan {
         let write_compression =
             CompressionAlgorithm::from_name(&algorithms.compression_server_to_client)
                 .ok_or(HandshakeError::UnsupportedAlgorithm)?;
-        if (!is_chacha_cipher(&algorithms.cipher_client_to_server)
+        if (!crate::msg::kexinit::is_aead_cipher(&algorithms.cipher_client_to_server)
             && !SUPPORTED_MAC_ALGORITHMS.contains(&algorithms.mac_client_to_server.as_str())
             && !crate::msg::kexinit::LEGACY_MACS
                 .contains(&algorithms.mac_client_to_server.as_str()))
-            || (!is_chacha_cipher(&algorithms.cipher_server_to_client)
+            || (!crate::msg::kexinit::is_aead_cipher(&algorithms.cipher_server_to_client)
                 && !SUPPORTED_MAC_ALGORITHMS.contains(&algorithms.mac_server_to_client.as_str())
                 && !crate::msg::kexinit::LEGACY_MACS
                     .contains(&algorithms.mac_server_to_client.as_str()))
@@ -3201,55 +3429,11 @@ fn is_authentication_message(message: u8) -> bool {
 }
 
 fn supported_server_kexinit(cookie: [u8; 16]) -> KexInit {
-    KexInit::from_lists(
-        cookie,
-        vec![
-            KEX_MLKEM768X25519_SHA256.to_owned(),
-            crate::kex::mlkem_nist::MLKEM1024_NISTP384_NAME.to_owned(),
-            crate::kex::mlkem_nist::MLKEM768_NISTP256_NAME.to_owned(),
-            CURVE25519_SHA256.to_owned(),
-            CURVE25519_SHA256_LIBSSH.to_owned(),
-            ECDH_SHA2_NISTP256.to_owned(),
-            KEX_DIFFIE_HELLMAN_GROUP16_SHA512.to_owned(),
-            crate::kex::modern::P384.to_owned(),
-            crate::kex::modern::P521.to_owned(),
-            crate::kex::modern::GEX.to_owned(),
-            KEX_STRICT_S_V00_OPENSSH.to_owned(),
-        ],
-        vec![HOST_KEY_SSH_ED25519.to_owned()],
-        vec![
-            CHACHA20_POLY1305_OPENSSH_NAME.to_owned(),
-            AES128_CTR.to_owned(),
-            AES256_CTR.to_owned(),
-            AES128_GCM_OPENSSH.to_owned(),
-            AES256_GCM_OPENSSH.to_owned(),
-        ],
-        vec![
-            CHACHA20_POLY1305_OPENSSH_NAME.to_owned(),
-            AES128_CTR.to_owned(),
-            AES256_CTR.to_owned(),
-            AES128_GCM_OPENSSH.to_owned(),
-            AES256_GCM_OPENSSH.to_owned(),
-        ],
-        vec![
-            HMAC_SHA2_256.to_owned(),
-            HMAC_SHA2_512.to_owned(),
-            HMAC_SHA2_256_ETM_OPENSSH.to_owned(),
-            HMAC_SHA2_512_ETM_OPENSSH.to_owned(),
-        ],
-        vec![
-            HMAC_SHA2_256.to_owned(),
-            HMAC_SHA2_512.to_owned(),
-            HMAC_SHA2_256_ETM_OPENSSH.to_owned(),
-            HMAC_SHA2_512_ETM_OPENSSH.to_owned(),
-        ],
-        vec![COMPRESSION_NONE.to_owned()],
-        vec![COMPRESSION_NONE.to_owned()],
-        Vec::new(),
-        Vec::new(),
-        false,
-        0,
-    )
+    let mut proposal = KexInit::server_defaults(cookie);
+    // A default server holds only its primary Ed25519 signer; the other
+    // algorithm names are added by the matching `with_*_host_key` calls.
+    proposal.server_host_key_algorithms = vec![HOST_KEY_SSH_ED25519.to_owned()];
+    proposal
 }
 
 fn mechanism_for(name: &str) -> Result<BoxedKeyExchange, HandshakeError> {
@@ -3262,15 +3446,8 @@ fn mechanism_for(name: &str) -> Result<BoxedKeyExchange, HandshakeError> {
     }
 }
 
-fn is_chacha_cipher(cipher: &str) -> bool {
-    cipher == CHACHA20_POLY1305_OPENSSH_NAME
-}
-
 fn suite_for(cipher: &str, mac: &str) -> Result<PacketSuite, HandshakeError> {
-    if matches!(
-        cipher,
-        AES128_GCM_OPENSSH | AES256_GCM_OPENSSH | CHACHA20_POLY1305_OPENSSH_NAME
-    ) {
+    if crate::msg::kexinit::is_aead_cipher(cipher) {
         return Ok(PacketSuite::new(cipher, None)?);
     }
     // Initial proposals were policy-gated; rekeys retain that exact local template.

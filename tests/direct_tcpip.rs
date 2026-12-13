@@ -196,7 +196,7 @@ fn blocking_server_config_runs_every_handshake_phase() -> Result<(), Box<dyn std
     let ephemeral = mechanism.generate_ephemeral()?;
     let init = mechanism.encode_init_message(&ephemeral)?;
     let mut input = Vec::new();
-    input.extend_from_slice(b"SSH-2.0-neotales-ssh_0.1\r\n");
+    input.extend_from_slice(b"SSH-2.0-neotales_ssh_0.1\r\n");
     let payloads = vec![client_kexinit.encode()?, init, vec![21]];
     for payload in payloads {
         input.extend_from_slice(&build_packet_default(&payload, |padding| {
@@ -212,7 +212,7 @@ fn blocking_server_config_runs_every_handshake_phase() -> Result<(), Box<dyn std
     assert_eq!(transport.inbound_sequence(), 0);
     assert_eq!(transport.outbound_sequence(), 0);
     drop(transport);
-    assert!(stream.output.starts_with(b"SSH-2.0-neotales-ssh_0.1\r\n"));
+    assert!(stream.output.starts_with(b"SSH-2.0-neotales_ssh_0.1\r\n"));
     Ok(())
 }
 
@@ -221,7 +221,7 @@ fn server_identification_is_bounded_and_sent_after_the_client_banner()
 -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig::new(signer(18));
     let mut legal_input = b"legal pre-banner\r\n".to_vec();
-    legal_input.extend_from_slice(b"SSH-2.0-neotales-ssh_0.1\r\n");
+    legal_input.extend_from_slice(b"SSH-2.0-neotales_ssh_0.1\r\n");
     let mut legal_stream = BlockingStream {
         input: Cursor::new(legal_input),
         output: Vec::new(),
@@ -232,7 +232,7 @@ fn server_identification_is_bounded_and_sent_after_the_client_banner()
     assert!(
         legal_stream
             .output
-            .starts_with(b"SSH-2.0-neotales-ssh_0.1\r\n")
+            .starts_with(b"SSH-2.0-neotales_ssh_0.1\r\n")
     );
 
     let mut oversized = Vec::new();
@@ -289,10 +289,10 @@ fn default_server_proposal_matches_the_supported_client_lists() {
             names,
             &[
                 ENCRYPTION_CHACHA20_POLY1305_OPENSSH,
-                AES128_CTR,
-                AES256_CTR,
-                AES128_GCM_OPENSSH,
                 AES256_GCM_OPENSSH,
+                AES128_GCM_OPENSSH,
+                AES256_CTR,
+                AES128_CTR,
             ]
             .map(str::to_owned)
         );
@@ -305,10 +305,10 @@ fn default_server_proposal_matches_the_supported_client_lists() {
         assert_eq!(
             names,
             &[
-                HMAC_SHA2_256,
-                HMAC_SHA2_512,
-                HMAC_SHA2_256_ETM_OPENSSH,
                 HMAC_SHA2_512_ETM_OPENSSH,
+                HMAC_SHA2_256_ETM_OPENSSH,
+                HMAC_SHA2_512,
+                HMAC_SHA2_256,
             ]
             .map(str::to_owned)
         );
@@ -1165,7 +1165,8 @@ fn password_attempt_limit_fails_closed() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
-fn invalid_service_and_boolean_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
+fn invalid_service_fails_closed_and_nonzero_boolean_is_true()
+-> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig::new(signer(214));
     let policy = ServerAuthPolicy::new(2)?.with_password_callback(|_| true);
     let (mut client, driver) = connect_auth_pair(&config, policy)?;
@@ -1198,7 +1199,13 @@ fn invalid_service_and_boolean_fail_closed() -> Result<(), Box<dyn std::error::E
     );
     let server = driver.take_server().ok_or("server transport was lost")?;
     assert!(!server.is_authenticated());
-    assert!(matches!(driver.take_error(), Some(AuthError::Wire(_))));
+    // RFC 4251 section 5: any nonzero byte is true. The packet is therefore a
+    // well-formed password-change request, which this fixture rejects at the
+    // protocol level rather than as a wire-format boolean error.
+    assert!(matches!(
+        driver.take_error(),
+        Some(AuthError::InvalidRequest)
+    ));
     Ok(())
 }
 

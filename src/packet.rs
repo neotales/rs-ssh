@@ -410,7 +410,10 @@ pub fn parse_packet(input: &[u8], block_size: usize) -> Result<Packet, Error> {
 }
 
 fn validate_block_size(block_size: usize) -> Result<(), Error> {
-    if block_size == 0 || block_size > u8::MAX as usize + 1 {
+    // RFC 4253 section 6 aligns every packet to at least eight bytes, and the
+    // padding length is at least four, so a smaller nominal block size cannot
+    // produce a valid packet.
+    if !(DEFAULT_BLOCK_SIZE..=u8::MAX as usize + 1).contains(&block_size) {
         return Err(Error::InvalidBlockSize);
     }
     Ok(())
@@ -515,6 +518,16 @@ mod tests {
             build_packet(b"payload", 0, |padding| padding.fill(0)),
             Err(Error::InvalidBlockSize)
         );
+        for block_size in 1..DEFAULT_BLOCK_SIZE {
+            assert_eq!(
+                build_packet(b"payload", block_size, |padding| padding.fill(0)),
+                Err(Error::InvalidBlockSize)
+            );
+            assert_eq!(
+                decode_packet(&[0; 8], block_size),
+                Err(Error::InvalidBlockSize)
+            );
+        }
         assert_eq!(
             build_packet(&vec![0; MAX_PACKET_CONTENT], 8, |padding| padding.fill(0)),
             Err(Error::LimitExceeded)

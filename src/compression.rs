@@ -256,51 +256,48 @@ pub fn decompress_payload(payload: &[u8]) -> Result<Vec<u8>, CompressionError> {
         });
     }
 
-    let initial_capacity = payload.len().min(8 * 1_024);
     let mut output = Vec::new();
     output
-        .try_reserve(initial_capacity)
+        .try_reserve(payload.len().min(8 * 1_024))
         .map_err(|_error| CompressionError::LimitExceeded)?;
     let mut decompressor = Decompress::new(true);
-    let mut previous_in = 0_u64;
-    let mut previous_out = 0_u64;
+    let mut chunk = [0_u8; 8 * 1_024];
+    let mut offset = 0_usize;
 
     loop {
-        let offset = usize::try_from(decompressor.total_in())
+        let before_in = decompressor.total_in();
+        let before_out = decompressor.total_out();
+        // Inflate incrementally. `Finish` with a fixed output buffer would ask
+        // for the end of the stream while the buffer is still smaller than the
+        // payload, so a large but well-formed payload could fail; `None` lets
+        // the loop grow `output` until the stream reports `StreamEnd`.
+        let status = decompressor
+            .decompress(&payload[offset..], &mut chunk, FlushDecompress::None)
             .map_err(|_error| CompressionError::InvalidStream)?;
-        if offset > payload.len() {
-            return Err(CompressionError::InvalidStream);
-        }
-        if output.len() >= MAX_COMPRESSED_PAYLOAD {
+        let consumed = usize::try_from(decompressor.total_in() - before_in)
+            .map_err(|_error| CompressionError::InvalidStream)?;
+        let produced = usize::try_from(decompressor.total_out() - before_out)
+            .map_err(|_error| CompressionError::InvalidStream)?;
+        offset = offset
+            .checked_add(consumed)
+            .filter(|offset| *offset <= payload.len())
+            .ok_or(CompressionError::InvalidStream)?;
+        if output.len().saturating_add(produced) > MAX_COMPRESSED_PAYLOAD {
             return Err(CompressionError::LimitExceeded);
         }
-        let target = output
-            .len()
-            .saturating_add(8 * 1_024)
-            .min(MAX_COMPRESSED_PAYLOAD);
-        let additional = target.saturating_sub(output.len());
-        output
-            .try_reserve(additional)
-            .map_err(|_error| CompressionError::LimitExceeded)?;
-
-        let status = decompressor
-            .decompress_vec(&payload[offset..], &mut output, FlushDecompress::Finish)
-            .map_err(|_error| CompressionError::InvalidStream)?;
+        output.extend_from_slice(&chunk[..produced]);
         if status == Status::StreamEnd {
-            let consumed = usize::try_from(decompressor.total_in())
-                .map_err(|_error| CompressionError::InvalidStream)?;
-            if consumed != payload.len() || output.len() > MAX_COMPRESSED_PAYLOAD {
+            // The finished stream must consume every input byte; trailing data
+            // is a malformed payload rather than a second stream.
+            if offset != payload.len() {
                 return Err(CompressionError::InvalidStream);
             }
             return Ok(output);
         }
-        let current_in = decompressor.total_in();
-        let current_out = decompressor.total_out();
-        if current_in == previous_in && current_out == previous_out && status == Status::BufError {
+        if consumed == 0 && produced == 0 {
+            // No progress and no end marker: a truncated or malformed stream.
             return Err(CompressionError::InvalidStream);
         }
-        previous_in = current_in;
-        previous_out = current_out;
     }
 }
 

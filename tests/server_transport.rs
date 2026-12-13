@@ -44,7 +44,7 @@ mod client;
 #[path = "../src/server/mod.rs"]
 mod server;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io::{self, Cursor, Read, Write};
@@ -1505,7 +1505,7 @@ fn server_initial_kex_rejects_application_data_and_strict_ignores()
             let mechanism = Curve25519::standard();
             let ephemeral = mechanism.generate_ephemeral()?;
             let init = mechanism.encode_init_message(&ephemeral)?;
-            let mut input = b"SSH-2.0-neotales-ssh_0.1\r\n".to_vec();
+            let mut input = b"SSH-2.0-neotales_ssh_0.1\r\n".to_vec();
             for payload in [client_kexinit.encode()?, injected, init, vec![21]] {
                 input.extend_from_slice(&build_packet_default(&payload, |padding| {
                     padding.fill(0xa5);
@@ -1564,7 +1564,7 @@ fn server_strict_kex_rejects_ignorable_packets_before_kexinit()
         let mechanism = Curve25519::standard();
         let ephemeral = mechanism.generate_ephemeral()?;
         let init = mechanism.encode_init_message(&ephemeral)?;
-        let mut input = b"SSH-2.0-neotales-ssh_0.1\r\n".to_vec();
+        let mut input = b"SSH-2.0-neotales_ssh_0.1\r\n".to_vec();
         for payload in [injected, client_kexinit.encode()?, init, vec![21]] {
             input.extend_from_slice(&build_packet_default(&payload, |padding| {
                 padding.fill(0xa5);
@@ -1922,7 +1922,7 @@ fn blocking_server_config_runs_every_handshake_phase() -> Result<(), Box<dyn std
     let ephemeral = mechanism.generate_ephemeral()?;
     let init = mechanism.encode_init_message(&ephemeral)?;
     let mut input = Vec::new();
-    input.extend_from_slice(b"SSH-2.0-neotales-ssh_0.1\r\n");
+    input.extend_from_slice(b"SSH-2.0-neotales_ssh_0.1\r\n");
     let payloads = vec![client_kexinit.encode()?, init, vec![21]];
     for payload in payloads {
         input.extend_from_slice(&build_packet_default(&payload, |padding| {
@@ -1938,7 +1938,117 @@ fn blocking_server_config_runs_every_handshake_phase() -> Result<(), Box<dyn std
     assert_eq!(transport.inbound_sequence(), 0);
     assert_eq!(transport.outbound_sequence(), 0);
     drop(transport);
-    assert!(stream.output.starts_with(b"SSH-2.0-neotales-ssh_0.1\r\n"));
+    assert!(stream.output.starts_with(b"SSH-2.0-neotales_ssh_0.1\r\n"));
+    Ok(())
+}
+
+#[test]
+fn initial_wrong_guess_discards_exactly_one_packet_after_ignorable()
+-> Result<(), Box<dyn std::error::Error>> {
+    // RFC 4253 section 7: an IGNORE packet before the optimistic guess is
+    // ordinary ignorable traffic, and exactly one non-ignorable packet (the
+    // wrong guess) is discarded, not a loop and not several packets.
+    let signer = signer(18);
+    let config = ServerConfig::new(signer);
+    let mut server_proposal = config.kexinit().clone();
+    server_proposal.kex_algorithms = vec![KEX_MLKEM768X25519_SHA256.to_owned()];
+    let config = config.with_kexinit(server_proposal);
+
+    let mut client_kexinit = proposal(CURVE25519_SHA256, AES128_CTR, HMAC_SHA2_256, false);
+    client_kexinit.kex_algorithms = vec![
+        CURVE25519_SHA256.to_owned(),
+        KEX_MLKEM768X25519_SHA256.to_owned(),
+    ];
+    client_kexinit.first_kex_packet_follows = true;
+    client_kexinit.cookie = [0x5a; 16];
+
+    let client_kex = MlKemClientKex::from_seeds(&[0x21; 64], &[0x22; 32]);
+    let mut input = b"SSH-2.0-neotales_ssh_0.1\r\n".to_vec();
+    for payload in [
+        client_kexinit.encode()?,
+        vec![2, 0, 0, 0, 0],
+        // The wrong optimistic packet: a method number but not a valid init.
+        vec![30, 1, 2, 3],
+        client_kex.init_message()?,
+        vec![21],
+    ] {
+        input.extend_from_slice(&build_packet_default(&payload, |padding| {
+            padding.fill(0xa5);
+        })?);
+    }
+    let mut stream = BlockingStream {
+        input: Cursor::new(input),
+        output: Vec::new(),
+    };
+    let transport = config.connect(&mut stream)?;
+    assert!(transport.is_established());
+    // KEXINIT, IGNORE, the discarded guess, the real method and NEWKEYS.
+    assert_eq!(transport.inbound_sequence(), 5);
+    Ok(())
+}
+
+#[test]
+fn fragmented_would_block_reads_and_writes_preserve_every_byte()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = signer(19);
+    let config = ServerConfig::new(signer);
+    let client_kexinit = proposal(KEX_MLKEM768X25519_SHA256, AES128_CTR, HMAC_SHA2_256, false);
+    let client_kex = MlKemClientKex::from_seeds(&[0x31; 64], &[0x32; 32]);
+    let mut input = b"SSH-2.0-neotales_ssh_0.1\r\n".to_vec();
+    for payload in [
+        client_kexinit.encode()?,
+        client_kex.init_message()?,
+        vec![21],
+    ] {
+        input.extend_from_slice(&build_packet_default(&payload, |padding| {
+            padding.fill(0x5a);
+        })?);
+    }
+    let output = Rc::new(RefCell::new(Vec::new()));
+    let block_reads = Rc::new(Cell::new(false));
+    let block_writes = Rc::new(Cell::new(true));
+    let stream = FragmentingIo {
+        input: Cursor::new(input),
+        output: Rc::clone(&output),
+        block_reads: Rc::clone(&block_reads),
+        block_writes: Rc::clone(&block_writes),
+        read_toggle: false,
+        write_toggle: false,
+    };
+
+    // `start` blocks only on the client identification; its banner and KEXINIT
+    // writes are allowed to stop part-way and are resumed by `advance`.
+    let mut handshake = config.start(stream)?;
+    block_reads.set(true);
+    for _ in 0..100_000 {
+        if handshake.advance()? && handshake.is_complete() {
+            break;
+        }
+    }
+    assert!(handshake.is_complete());
+    let transport = handshake.into_transport()?;
+    assert!(transport.is_established());
+
+    let output = output.borrow().clone();
+    assert!(output.starts_with(b"SSH-2.0-neotales_ssh_0.1\r\n"));
+    let mut offset = output
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or("missing identification")?
+        + 1;
+    let mut types = Vec::new();
+    while offset + 6 <= output.len() {
+        let length = usize::try_from(u32::from_be_bytes(
+            output[offset..offset + 4]
+                .try_into()
+                .map_err(|_error| "packet length")?,
+        ))?;
+        types.push(output[offset + 5]);
+        offset = offset
+            .checked_add(length + 4)
+            .ok_or("packet length overflow")?;
+    }
+    assert_eq!(types, [20, 31, 21]);
     Ok(())
 }
 
@@ -1947,7 +2057,7 @@ fn server_identification_is_bounded_and_sent_after_the_client_banner()
 -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig::new(signer(18));
     let mut legal_input = b"legal pre-banner\r\n".to_vec();
-    legal_input.extend_from_slice(b"SSH-2.0-neotales-ssh_0.1\r\n");
+    legal_input.extend_from_slice(b"SSH-2.0-neotales_ssh_0.1\r\n");
     let mut legal_stream = BlockingStream {
         input: Cursor::new(legal_input),
         output: Vec::new(),
@@ -1958,7 +2068,7 @@ fn server_identification_is_bounded_and_sent_after_the_client_banner()
     assert!(
         legal_stream
             .output
-            .starts_with(b"SSH-2.0-neotales-ssh_0.1\r\n")
+            .starts_with(b"SSH-2.0-neotales_ssh_0.1\r\n")
     );
 
     let mut oversized = Vec::new();
@@ -2015,10 +2125,10 @@ fn default_server_proposal_matches_the_supported_client_lists() {
             names,
             &[
                 ENCRYPTION_CHACHA20_POLY1305_OPENSSH,
-                AES128_CTR,
-                AES256_CTR,
-                AES128_GCM_OPENSSH,
                 AES256_GCM_OPENSSH,
+                AES128_GCM_OPENSSH,
+                AES256_CTR,
+                AES128_CTR,
             ]
             .map(str::to_owned)
         );
@@ -2031,10 +2141,10 @@ fn default_server_proposal_matches_the_supported_client_lists() {
         assert_eq!(
             names,
             &[
-                HMAC_SHA2_256,
-                HMAC_SHA2_512,
-                HMAC_SHA2_256_ETM_OPENSSH,
                 HMAC_SHA2_512_ETM_OPENSSH,
+                HMAC_SHA2_256_ETM_OPENSSH,
+                HMAC_SHA2_512,
+                HMAC_SHA2_256,
             ]
             .map(str::to_owned)
         );
@@ -2168,6 +2278,35 @@ fn chacha_handshake_allows_disjoint_mac_lists() -> Result<(), Box<dyn std::error
 
     let client_config = ClientConfig::with_kexinit(client_proposal);
     run_echo(&config, &client_config, &expected_key, true)
+}
+
+#[test]
+fn aes_gcm_handshake_allows_disjoint_mac_lists() -> Result<(), Box<dyn std::error::Error>> {
+    for cipher in [AES128_GCM_OPENSSH, AES256_GCM_OPENSSH] {
+        let signer = signer(18);
+        let expected_key = *signer.public_key();
+        let server_config = ServerConfig::new(signer);
+        let mut server_proposal = server_config.kexinit().clone();
+        server_proposal.mac_algorithms_client_to_server = vec![HMAC_SHA2_512.to_owned()];
+        server_proposal.mac_algorithms_server_to_client = vec![HMAC_SHA2_512.to_owned()];
+        let config = server_config.with_kexinit(server_proposal.clone());
+
+        let mut client_proposal = proposal(CURVE25519_SHA256, cipher, HMAC_SHA2_256, true);
+        client_proposal.encryption_algorithms_server_to_client = vec![cipher.to_owned()];
+        client_proposal.mac_algorithms_client_to_server = vec![HMAC_SHA2_256.to_owned()];
+        client_proposal.mac_algorithms_server_to_client = vec![HMAC_SHA2_256.to_owned()];
+        let negotiated = client_proposal
+            .negotiate(&server_proposal)
+            .expect("AEAD ignores disjoint MAC lists");
+        assert_eq!(negotiated.cipher_client_to_server, cipher);
+        assert_eq!(negotiated.cipher_server_to_client, cipher);
+        assert_eq!(negotiated.mac_client_to_server, "");
+        assert_eq!(negotiated.mac_server_to_client, "");
+
+        let client_config = ClientConfig::with_kexinit(client_proposal);
+        run_echo(&config, &client_config, &expected_key, true)?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -2528,9 +2667,9 @@ fn complete_raw_initial_with_gates<'a>(
         })) as Driver<'a>
     };
     client_stream.set_driver(driver);
-    client_stream.write_all(b"SSH-2.0-neotales-ssh_0.1\r\n")?;
+    client_stream.write_all(b"SSH-2.0-neotales_ssh_0.1\r\n")?;
     let server_version = transport::read_peer_identification(&mut client_stream)?;
-    let client_version = "SSH-2.0-neotales-ssh_0.1".to_owned();
+    let client_version = "SSH-2.0-neotales_ssh_0.1".to_owned();
     let mut peer = RawPeer {
         stream: client_stream,
         sequence: SequenceState::new(),
@@ -3027,6 +3166,60 @@ impl Write for Stream<'_> {
         if count == bytes.len() {
             self.drive();
         }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A stream that delivers one byte per call and can alternate `WouldBlock`
+/// before either a read or a write.
+struct FragmentingIo {
+    input: Cursor<Vec<u8>>,
+    output: Rc<RefCell<Vec<u8>>>,
+    block_reads: Rc<Cell<bool>>,
+    block_writes: Rc<Cell<bool>>,
+    read_toggle: bool,
+    write_toggle: bool,
+}
+
+impl Read for FragmentingIo {
+    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        if target.is_empty() {
+            return Ok(0);
+        }
+        if self.block_reads.get() {
+            self.read_toggle = !self.read_toggle;
+            if self.read_toggle {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "fragmented read would block",
+                ));
+            }
+        }
+        let count = target.len().min(1);
+        self.input.read(&mut target[..count])
+    }
+}
+
+impl Write for FragmentingIo {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if self.block_writes.get() {
+            self.write_toggle = !self.write_toggle;
+            if self.write_toggle {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "fragmented write would block",
+                ));
+            }
+        }
+        let count = bytes.len().min(1);
+        self.output.borrow_mut().extend_from_slice(&bytes[..count]);
         Ok(count)
     }
 

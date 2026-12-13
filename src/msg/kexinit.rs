@@ -699,11 +699,13 @@ pub struct NegotiatedAlgorithms {
     pub cipher_client_to_server: String,
     /// The selected server-to-client cipher.
     pub cipher_server_to_client: String,
-    /// The selected client-to-server MAC, or an empty string when `ChaCha`
-    /// selected the direction and MAC negotiation is not applicable.
+    /// The selected client-to-server MAC, or an empty string when the
+    /// negotiated cipher is an AEAD mode and separate MAC negotiation does not
+    /// apply.
     pub mac_client_to_server: String,
-    /// The selected server-to-client MAC, or an empty string when `ChaCha`
-    /// selected the direction and MAC negotiation is not applicable.
+    /// The selected server-to-client MAC, or an empty string when the
+    /// negotiated cipher is an AEAD mode and separate MAC negotiation does not
+    /// apply.
     pub mac_server_to_client: String,
     /// The selected client-to-server compression algorithm.
     pub compression_client_to_server: String,
@@ -1031,7 +1033,7 @@ impl KexInit {
     ///
     /// Returns [`NegotiationError::NoCommonAlgorithm`] when any required
     /// algorithm category has no mutually supported name. MAC lists are not
-    /// required for a direction that selects `chacha20-poly1305@openssh.com`.
+    /// required for a direction that selects an AEAD cipher.
     pub fn negotiate(&self, server: &Self) -> Result<NegotiatedAlgorithms, NegotiationError> {
         self.negotiate_with(server)
     }
@@ -1042,7 +1044,7 @@ impl KexInit {
     ///
     /// Returns [`NegotiationError::NoCommonAlgorithm`] when any required
     /// algorithm category has no mutually supported name. MAC lists are not
-    /// required for a direction that selects `chacha20-poly1305@openssh.com`.
+    /// required for a direction that selects an AEAD cipher.
     pub fn negotiate_with(&self, server: &Self) -> Result<NegotiatedAlgorithms, NegotiationError> {
         let kex = negotiate_kex_algorithm(&self.kex_algorithms, &server.kex_algorithms)?;
         let host_key = negotiate_algorithm(
@@ -1150,10 +1152,26 @@ fn negotiate_mac_for_cipher(
     client: &[String],
     server: &[String],
 ) -> Result<String, NegotiationError> {
-    if cipher == ENCRYPTION_CHACHA20_POLY1305_OPENSSH {
+    if is_aead_cipher(cipher) {
         return Ok(String::new());
     }
     negotiate_algorithm(client, server)
+}
+
+/// Reports whether a cipher name is an authenticated-encryption mode.
+///
+/// RFC 5647 section 5.1 and OpenSSH negotiate integrity inside the AEAD cipher,
+/// so a separate MAC algorithm is neither negotiated nor derived for
+/// `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`, or
+/// `chacha20-poly1305@openssh.com`.
+#[must_use]
+pub(crate) fn is_aead_cipher(name: &str) -> bool {
+    matches!(
+        name,
+        ENCRYPTION_AES128_GCM_OPENSSH
+            | ENCRYPTION_AES256_GCM_OPENSSH
+            | ENCRYPTION_CHACHA20_POLY1305_OPENSSH
+    )
 }
 
 /// Selects the first client algorithm that also occurs in the server list.

@@ -32,11 +32,11 @@ pub(crate) const SSH_MSG_DISCONNECT: u8 = 1;
 /// The SSH message number for `SSH_MSG_IGNORE`.
 pub(crate) const SSH_MSG_IGNORE: u8 = 2;
 
-/// The SSH message number for `SSH_MSG_DEBUG`.
-pub(crate) const SSH_MSG_DEBUG: u8 = 3;
+/// The SSH message number for `SSH_MSG_UNIMPLEMENTED`, RFC 4253 section 12.
+pub(crate) const SSH_MSG_UNIMPLEMENTED: u8 = 3;
 
-/// The SSH message number for `SSH_MSG_UNIMPLEMENTED`.
-pub(crate) const SSH_MSG_UNIMPLEMENTED: u8 = 4;
+/// The SSH message number for `SSH_MSG_DEBUG`, RFC 4253 section 12.
+pub(crate) const SSH_MSG_DEBUG: u8 = 4;
 
 /// The SSH message number for `SSH_MSG_KEXINIT`.
 pub(crate) const SSH_MSG_KEXINIT: u8 = 20;

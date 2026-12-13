@@ -330,7 +330,7 @@ fn two_hops_keep_credentials_separate_and_jump_transport_owned()
         "the destination password appeared in decrypted jump channel data"
     );
     assert!(
-        nested_packets.starts_with(b"SSH-2.0-neotales-ssh_0.1\r\n"),
+        nested_packets.starts_with(b"SSH-2.0-neotales_ssh_0.1\r\n"),
         "the direct-tcpip payload was not the destination SSH stream"
     );
     assert!(!driver.jump_dropped());

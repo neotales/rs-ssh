@@ -4007,16 +4007,10 @@ where
             }
             match self.authenticate_method(method)? {
                 MethodOutcome::Success => {
-                    self.transport.authenticated = true;
-                    for protector in [
-                        &mut self.transport.read_protector,
-                        &mut self.transport.write_protector,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        protector.activate_compression();
-                    }
+                    // RFC 8308 section 2.4: the second server extension
+                    // opportunity is immediately before USERAUTH_SUCCESS, so
+                    // authentication closes the extension window.
+                    self.transport.mark_authenticated();
                     return Ok(ClientAuthSuccess {
                         method: method.kind(),
                     });

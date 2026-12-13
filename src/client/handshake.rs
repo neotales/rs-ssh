@@ -28,7 +28,10 @@ use crate::transport::{ClientRekeyState, ClientTransport, RekeyProtection, Trans
 use neotales_ssh::compression::CompressionAlgorithm;
 
 /// The exact client identification software string, without its CR LF.
-pub const CLIENT_IDENTIFICATION: &str = "SSH-2.0-neotales-ssh_0.1";
+///
+/// RFC 4253 section 4.2 forbids a hyphen inside `softwareversion`, so the
+/// crate name uses an underscore and only the `SSH-2.0-` prefix contains one.
+pub const CLIENT_IDENTIFICATION: &str = "SSH-2.0-neotales_ssh_0.1";
 
 const SSH_MSG_KEX_ECDH_INIT: u8 = 30;
 const SSH_MSG_KEX_ECDH_REPLY: u8 = 31;
@@ -173,7 +176,7 @@ impl ClientConfig {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            kexinit: supported_client_kexinit([0; 16]),
+            kexinit: KexInit::client_defaults([0; 16]),
             security_key_verifier: None,
             legacy_algorithms: false,
             delayed_compression: false,
@@ -333,14 +336,15 @@ impl ClientConfig {
     /// Performs the complete synchronous client handshake over `stream`.
     ///
     /// The callback is mandatory and is invoked only after strict Ed25519
-    /// signature verification succeeds. A callback error or panic rejects the
-    /// host key before NEWKEYS is sent.
+    /// signature verification succeeds. Because this callback can only verify
+    /// an Ed25519 key, the proposal offered here is narrowed to `ssh-ed25519`;
+    /// use [`Self::connect_with_host_keys`] for the full host-key proposal.
+    /// A callback error or panic rejects the host key before NEWKEYS is sent.
     ///
     /// # Errors
     ///
     /// Returns a bounded [`HandshakeError`] for identification, I/O, proposal,
     /// key-exchange, host-key, derivation, protection, or sequence failures.
-    #[allow(clippy::too_many_lines)]
     pub fn connect<S, F, E>(
         &self,
         stream: S,
@@ -350,7 +354,10 @@ impl ClientConfig {
         S: std::io::Read + std::io::Write,
         F: FnOnce(&Ed25519PublicKey) -> Result<(), E>,
     {
-        self.connect_with_host_keys(stream, |key| match key {
+        let mut narrowed = self.clone();
+        narrowed.kexinit.server_host_key_algorithms =
+            vec![crate::msg::kexinit::HOST_KEY_SSH_ED25519.to_owned()];
+        narrowed.connect_with_host_keys(stream, |key| match key {
             HostPublicKey::Ed25519(key) => trust_callback(key).map_err(|_| ()),
             _ => Err(()),
         })
@@ -1067,9 +1074,29 @@ where
                 self.accept_peer_kex_method(&payload, sequence)?;
             }
             SSH_MSG_NEWKEYS => self.accept_peer_newkeys(&payload, sequence)?,
+            _ if message_type >= 50 && self.rekey_in_flight_allowed() => {
+                // RFC 4253 section 7.1: application data sent before the
+                // peer's KEXINIT arrives first and must be processed. Retain it
+                // with its sequence committed; `read_payload` returns it in
+                // arrival order after the exchange completes.
+                self.sequence.commit_inbound()?;
+                if let Err(error) = self.retain_rekey_in_flight(payload) {
+                    self.abort_rekey();
+                    return Err(error.into());
+                }
+            }
             _ => return Err(TransportError::UnexpectedMessage.into()),
         }
         Ok(true)
+    }
+
+    /// Reports whether the peer's KEXINIT has not been recorded yet, which is
+    /// the RFC 4253 section 7.1 in-flight application-data window for a
+    /// client-initiated rekey.
+    fn rekey_in_flight_allowed(&self) -> bool {
+        self.rekey
+            .as_ref()
+            .is_some_and(|state| state.peer_kexinit.is_none())
     }
 
     fn accept_peer_kexinit(&mut self, payload: &[u8], sequence: u32) -> Result<(), HandshakeError> {
@@ -1466,6 +1493,7 @@ where
     fn abort_rekey(&mut self) {
         self.rekey = None;
         self.write_buffer.abort();
+        self.rekey_in_flight.clear();
         self.established = false;
         if !self.sequence.rekey_is_terminal() {
             let _ = self.sequence.fail_rekey();
@@ -1570,11 +1598,11 @@ impl ProtectionPlan {
         let read_compression =
             CompressionAlgorithm::from_name(&algorithms.compression_server_to_client)
                 .ok_or(HandshakeError::UnsupportedAlgorithm)?;
-        if (!is_chacha_cipher(&algorithms.cipher_client_to_server)
+        if (!crate::msg::kexinit::is_aead_cipher(&algorithms.cipher_client_to_server)
             && !SUPPORTED_MAC_ALGORITHMS.contains(&algorithms.mac_client_to_server.as_str())
             && !crate::msg::kexinit::LEGACY_MACS
                 .contains(&algorithms.mac_client_to_server.as_str()))
-            || (!is_chacha_cipher(&algorithms.cipher_server_to_client)
+            || (!crate::msg::kexinit::is_aead_cipher(&algorithms.cipher_server_to_client)
                 && !SUPPORTED_MAC_ALGORITHMS.contains(&algorithms.mac_server_to_client.as_str())
                 && !crate::msg::kexinit::LEGACY_MACS
                     .contains(&algorithms.mac_server_to_client.as_str()))
@@ -1661,61 +1689,6 @@ impl ProtectionPlan {
     }
 }
 
-fn supported_client_kexinit(cookie: [u8; 16]) -> KexInit {
-    KexInit::from_lists(
-        cookie,
-        vec![
-            KEX_MLKEM768X25519_SHA256.to_owned(),
-            crate::kex::mlkem_nist::MLKEM1024_NISTP384_NAME.to_owned(),
-            crate::kex::mlkem_nist::MLKEM768_NISTP256_NAME.to_owned(),
-            CURVE25519_SHA256.to_owned(),
-            CURVE25519_SHA256_LIBSSH.to_owned(),
-            ECDH_SHA2_NISTP256.to_owned(),
-            KEX_DIFFIE_HELLMAN_GROUP16_SHA512.to_owned(),
-            crate::kex::modern::P384.to_owned(),
-            crate::kex::modern::P521.to_owned(),
-            crate::kex::modern::GEX.to_owned(),
-            KEX_STRICT_C_V00_OPENSSH.to_owned(),
-        ],
-        crate::msg::kexinit::DEFAULT_HOST_KEY_ALGORITHMS
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect(),
-        vec![
-            CHACHA20_POLY1305_OPENSSH_NAME.to_owned(),
-            AES128_CTR.to_owned(),
-            AES256_CTR.to_owned(),
-            AES128_GCM_OPENSSH.to_owned(),
-            AES256_GCM_OPENSSH.to_owned(),
-        ],
-        vec![
-            CHACHA20_POLY1305_OPENSSH_NAME.to_owned(),
-            AES128_CTR.to_owned(),
-            AES256_CTR.to_owned(),
-            AES128_GCM_OPENSSH.to_owned(),
-            AES256_GCM_OPENSSH.to_owned(),
-        ],
-        vec![
-            HMAC_SHA2_256.to_owned(),
-            HMAC_SHA2_512.to_owned(),
-            HMAC_SHA2_256_ETM_OPENSSH.to_owned(),
-            HMAC_SHA2_512_ETM_OPENSSH.to_owned(),
-        ],
-        vec![
-            HMAC_SHA2_256.to_owned(),
-            HMAC_SHA2_512.to_owned(),
-            HMAC_SHA2_256_ETM_OPENSSH.to_owned(),
-            HMAC_SHA2_512_ETM_OPENSSH.to_owned(),
-        ],
-        vec![COMPRESSION_NONE.to_owned()],
-        vec![COMPRESSION_NONE.to_owned()],
-        Vec::new(),
-        Vec::new(),
-        false,
-        0,
-    )
-}
-
 fn mechanism_for(name: &str) -> Result<Box<dyn KeyExchange>, HandshakeError> {
     match name {
         CURVE25519_SHA256 => Ok(Box::new(Curve25519::standard())),
@@ -1726,17 +1699,13 @@ fn mechanism_for(name: &str) -> Result<Box<dyn KeyExchange>, HandshakeError> {
     }
 }
 
-fn is_chacha_cipher(cipher: &str) -> bool {
-    cipher == CHACHA20_POLY1305_OPENSSH_NAME
-}
-
 fn suite_for(cipher: &str, mac: &str) -> Result<PacketSuite, HandshakeError> {
     if matches!(
         cipher,
         AES128_GCM_OPENSSH | AES256_GCM_OPENSSH | CHACHA20_POLY1305_OPENSSH_NAME
     ) {
-        // OpenSSH authenticated-encryption suites still require a mutually
-        // negotiated MAC name-list, but do not derive or consume E/F keys.
+        // AEAD ciphers authenticate the packet themselves; no independent MAC
+        // and no E/F key material are derived.
         return Ok(PacketSuite::new(cipher, None)?);
     }
     // Initial proposals were policy-gated; rekeys retain that exact local template.

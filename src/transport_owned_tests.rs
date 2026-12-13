@@ -473,3 +473,93 @@ fn cbc_eam_invalid_length_and_bad_mac_fail_identically_and_poison() {
         TransportError::PacketProtection(PacketProtectionError::AuthenticationFailed)
     ));
 }
+
+struct FlushGateWriter {
+    bytes: Vec<u8>,
+    flushes: usize,
+    block_next_flush: bool,
+}
+
+impl Write for FlushGateWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        if self.block_next_flush {
+            self.block_next_flush = false;
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    }
+}
+
+fn flush_test_protector() -> PacketProtector {
+    let suite = PacketSuite::new("chacha20-poly1305@openssh.com", None).expect("suite");
+    PacketProtector::new(suite, PacketKeyMaterial::new(&[0; 8], &[7; 64], None)).expect("protector")
+}
+
+#[test]
+fn protected_write_flushes_a_bufwriter_at_the_packet_boundary() {
+    let mut protector = flush_test_protector();
+    let mut buffer = ProtectedWriteBuffer::default();
+    let inner = FlushGateWriter {
+        bytes: Vec::new(),
+        flushes: 0,
+        block_next_flush: false,
+    };
+    let mut writer = std::io::BufWriter::with_capacity(1024, inner);
+    write_protected_packet_buffered(
+        &mut writer,
+        &mut buffer,
+        &mut protector,
+        0,
+        &[50, 1, 2],
+        None,
+    )
+    .expect("packet write");
+    assert_eq!(
+        writer.get_ref().flushes,
+        1,
+        "the packet boundary must flush the BufWriter"
+    );
+    assert_ne!(writer.get_ref().bytes.len(), 0);
+    buffer.acknowledge(0).expect("acknowledge");
+}
+
+#[test]
+fn would_block_on_flush_is_retryable_without_rewriting_the_packet() {
+    let mut protector = flush_test_protector();
+    let mut buffer = ProtectedWriteBuffer::default();
+    let mut writer = FlushGateWriter {
+        bytes: Vec::new(),
+        flushes: 0,
+        block_next_flush: true,
+    };
+    assert!(matches!(
+        write_protected_packet_buffered(
+            &mut writer,
+            &mut buffer,
+            &mut protector,
+            0,
+            &[50, 9, 8],
+            None
+        ),
+        Err(TransportError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+    ));
+    let written = writer.bytes.len();
+    write_protected_packet_buffered(
+        &mut writer,
+        &mut buffer,
+        &mut protector,
+        0,
+        &[50, 9, 8],
+        None,
+    )
+    .expect("retry flush");
+    assert_eq!(writer.bytes.len(), written, "the packet is not rewritten");
+    assert_eq!(writer.flushes, 2, "the retry repeats only the flush");
+    buffer.acknowledge(0).expect("acknowledge");
+}

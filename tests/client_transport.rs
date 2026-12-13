@@ -70,7 +70,7 @@ const SERVER_VERSION: &str = "SSH-2.0-neotales-ssh-test-peer";
 const PRE_BANNER: &[u8] = b"legal pre-banner\r\n\r\n";
 const CLIENT_PAYLOAD: &[u8] = &[80, b'c', b'l', b'i', b'e', b'n', b't'];
 const PEER_PAYLOAD: &[u8] = &[81, b'p', b'e', b'e', b'r'];
-const SSH_MSG_DEBUG: u8 = 3;
+const SSH_MSG_DEBUG: u8 = 4;
 const SSH_MSG_NEWKEYS: u8 = 21;
 const SSH_MSG_KEX_ECDH_INIT: u8 = 30;
 
@@ -523,6 +523,66 @@ fn chacha_handshake_allows_empty_mac_lists() -> Result<(), Box<dyn std::error::E
     assert_eq!(peer.read_client_payload()?, CLIENT_PAYLOAD);
     peer.write_client_payload(PEER_PAYLOAD, false)?;
     assert_eq!(transport.read_payload()?, PEER_PAYLOAD);
+    Ok(())
+}
+
+#[test]
+fn aes_gcm_handshake_allows_empty_mac_lists() -> Result<(), Box<dyn std::error::Error>> {
+    let mut seed = 96_u8;
+    for cipher in [AES128_GCM_OPENSSH, AES256_GCM_OPENSSH] {
+        let mut client_proposal = proposal(
+            CURVE25519_SHA256,
+            cipher,
+            cipher,
+            HMAC_SHA2_256,
+            HMAC_SHA2_256,
+            true,
+        );
+        client_proposal.mac_algorithms_client_to_server.clear();
+        client_proposal.mac_algorithms_server_to_client.clear();
+        let (mut peer, _default_config) = custom_peer_and_config(
+            client_proposal.clone(),
+            CURVE25519_SHA256,
+            seed,
+            PRE_BANNER,
+            None,
+        )?;
+        seed = seed.wrapping_add(1);
+        let config = ClientConfig::with_kexinit(client_proposal);
+        let mut transport =
+            config.connect(peer.client_stream.clone(), |_key| Ok::<(), Infallible>(()))?;
+        peer.accept_client_newkeys()?;
+
+        let negotiated = peer.state.borrow().negotiated.clone();
+        assert_eq!(negotiated.cipher_client_to_server, cipher);
+        assert_eq!(negotiated.cipher_server_to_client, cipher);
+        assert_eq!(negotiated.mac_client_to_server, "");
+        assert_eq!(negotiated.mac_server_to_client, "");
+        transport.write_payload(CLIENT_PAYLOAD)?;
+        assert_eq!(peer.read_client_payload()?, CLIENT_PAYLOAD);
+        peer.write_client_payload(PEER_PAYLOAD, false)?;
+        assert_eq!(transport.read_payload()?, PEER_PAYLOAD);
+    }
+    Ok(())
+}
+
+#[test]
+fn client_accepts_ssh_1_99_and_rejects_older_identification()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut compatible = Cursor::new(b"SSH-1.99-OpenSSH_3.9\r\n".to_vec());
+    assert_eq!(
+        transport::read_peer_identification(&mut compatible)?,
+        "SSH-1.99-OpenSSH_3.9"
+    );
+
+    let mut old = Cursor::new(b"SSH-1.5-OpenSSH_1.2\r\n".to_vec());
+    assert!(matches!(
+        transport::read_peer_identification(&mut old),
+        Err(TransportError::Identification(
+            IdentificationError::InvalidVersion
+        ))
+    ));
+    assert_eq!(CLIENT_IDENTIFICATION, "SSH-2.0-neotales_ssh_0.1");
     Ok(())
 }
 
@@ -1176,6 +1236,70 @@ fn default_proposal_advertises_only_implemented_mechanisms_and_required_categori
         kexinit
             .mac_algorithms_server_to_client
             .contains(&HMAC_SHA2_256.to_owned())
+    );
+}
+
+#[test]
+fn ed25519_only_connect_narrows_the_host_key_proposal() {
+    struct CaptureIo {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+    impl Read for CaptureIo {
+        fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+            self.input.read(target)
+        }
+    }
+    impl Write for CaptureIo {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let server_banner = || Cursor::new(b"SSH-2.0-test-server\r\n".to_vec());
+    let mut narrowed = CaptureIo {
+        input: server_banner(),
+        output: Vec::new(),
+    };
+    // The fixture has no server KEXINIT, so the handshake ends after the client
+    // proposal has been written; only the captured bytes matter here.
+    assert!(
+        ClientConfig::new()
+            .connect(&mut narrowed, |_key| Ok::<(), Infallible>(()))
+            .is_err()
+    );
+    let mut remaining = narrowed.output.as_slice();
+    take_identification(&mut remaining).expect("client identification");
+    let kexinit = KexInit::decode(&take_plain_payload(&mut remaining).expect("client KEXINIT"))
+        .expect("KEXINIT");
+    assert_eq!(kexinit.server_host_key_algorithms, [HOST_KEY_SSH_ED25519]);
+
+    let mut general = CaptureIo {
+        input: server_banner(),
+        output: Vec::new(),
+    };
+    assert!(
+        ClientConfig::new()
+            .connect_with_host_keys(&mut general, |_key| Ok::<(), Infallible>(()))
+            .is_err()
+    );
+    let mut remaining = general.output.as_slice();
+    take_identification(&mut remaining).expect("client identification");
+    let kexinit = KexInit::decode(&take_plain_payload(&mut remaining).expect("client KEXINIT"))
+        .expect("KEXINIT");
+    assert!(
+        kexinit
+            .server_host_key_algorithms
+            .contains(&"rsa-sha2-256".to_owned())
+    );
+    assert!(
+        kexinit
+            .server_host_key_algorithms
+            .contains(&"ecdsa-sha2-nistp256".to_owned())
     );
 }
 

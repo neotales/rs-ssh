@@ -192,21 +192,20 @@ impl<'a> Reader<'a> {
         self.read_byte()
     }
 
-    /// Reads a strict SSH boolean.
+    /// Reads an SSH boolean.
+    ///
+    /// RFC 4251 section 5 defines the value zero as false and any other byte
+    /// value as true.  Values in `2..=255` are therefore accepted as true
+    /// rather than rejected.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Truncated`] when no byte remains and
-    /// [`Error::InvalidBoolean`] for values other than `0` and `1`.
+    /// Returns [`Error::Truncated`] when no byte remains.
     pub fn read_boolean(&mut self) -> Result<bool, Error> {
-        match self.read_byte()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Error::InvalidBoolean),
-        }
+        Ok(self.read_byte()? != 0)
     }
 
-    /// Reads a strict SSH boolean; this is an alias for [`Self::read_boolean`].
+    /// Reads an SSH boolean; this is an alias for [`Self::read_boolean`].
     ///
     /// # Errors
     ///
@@ -335,7 +334,8 @@ impl<'a> Reader<'a> {
     /// redundant positive sign-extension byte.
     ///
     /// Negative values retain their complete two's-complement bytes.  Zero is
-    /// returned as the single byte `0x00`.
+    /// returned as an empty slice: RFC 4251 section 5 encodes it as a
+    /// zero-length string.
     ///
     /// # Errors
     ///
@@ -544,8 +544,9 @@ impl Writer {
     /// Appends a canonical RFC 4251 mpint.
     ///
     /// Byte inputs are interpreted as signed two's-complement values and
-    /// normalized to their shortest representation.  Integer inputs are
-    /// supported through [`IntoMpint`].
+    /// normalized to their shortest representation.  Per RFC 4251 section 5,
+    /// the value zero is encoded as a zero-length string (`00 00 00 00`).
+    /// Integer inputs are supported through [`IntoMpint`].
     ///
     /// # Errors
     ///
@@ -688,12 +689,11 @@ pub fn encode_boolean(value: bool) -> Vec<u8> {
     vec![u8::from(value)]
 }
 
-/// Decodes a strict SSH boolean from the first input byte.
+/// Decodes an SSH boolean from the first input byte.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Truncated`] for empty input and [`Error::InvalidBoolean`]
-/// for any value other than `0` or `1`.
+/// Returns [`Error::Truncated`] for empty input.
 pub fn decode_boolean(input: &[u8]) -> Result<bool, Error> {
     Reader::new(input).read_boolean()
 }
@@ -802,7 +802,7 @@ pub fn decode_name_list(input: &[u8]) -> Result<Vec<String>, Error> {
 
 fn canonical_mpint(value: &[u8]) -> Vec<u8> {
     if value.is_empty() {
-        return vec![0];
+        return Vec::new();
     }
 
     let mut start = 0;
@@ -816,20 +816,23 @@ fn canonical_mpint(value: &[u8]) -> Vec<u8> {
         }
     }
 
-    let mut canonical = match value.get(start..) {
+    match value.get(start..) {
+        // RFC 4251 section 5: zero is the empty string, not a single zero byte.
+        Some(bytes) if bytes.iter().all(|byte| *byte == 0) => Vec::new(),
         Some(bytes) => bytes.to_vec(),
-        None => vec![0],
-    };
-    if canonical.is_empty() {
-        canonical.push(0);
+        None => Vec::new(),
     }
-    canonical
 }
 
 fn validate_mpint(value: &[u8]) -> Result<(), Error> {
     let Some(first) = value.first().copied() else {
         return Ok(());
     };
+    // RFC 4251 section 5 encodes zero as a zero-length string, so a single
+    // zero byte is not the canonical representation.
+    if value == [0] {
+        return Err(Error::InvalidMpint);
+    }
     let Some(second) = value.get(1).copied() else {
         return Ok(());
     };
@@ -882,9 +885,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_strict_booleans() {
-        let mut reader = Reader::new(&[2]);
-        assert_eq!(reader.read_boolean(), Err(Error::InvalidBoolean));
+    fn accepts_any_nonzero_byte_as_true() {
+        for byte in [0_u8, 1, 2, 127, 255] {
+            let bytes = [byte];
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(reader.read_boolean(), Ok(byte != 0));
+        }
+        assert_eq!(Reader::new(&[]).read_boolean(), Err(Error::Truncated));
     }
 
     #[test]
@@ -934,7 +941,7 @@ mod tests {
     #[test]
     fn encodes_canonical_signed_mpints() -> Result<(), Error> {
         let cases: [(i128, &[u8]); 7] = [
-            (0, &[0]),
+            (0, &[]),
             (1, &[1]),
             (127, &[127]),
             (128, &[0, 128]),
@@ -951,18 +958,48 @@ mod tests {
     }
 
     #[test]
+    fn rfc4251_section_5_mpint_fixtures() -> Result<(), Error> {
+        // Zero is a zero-length string, not a single zero byte.
+        assert_eq!(encode_mpint(0_i32)?, [0, 0, 0, 0]);
+        let mut writer = Writer::new();
+        writer.write_mpint(0_u64)?;
+        assert_eq!(writer.as_slice(), [0, 0, 0, 0]);
+
+        // A positive value whose high bit is set gains one leading zero byte.
+        let positive: u64 = 0x9a37_8f9b_2e9f_bf22;
+        let encoded = encode_mpint(positive)?;
+        assert_eq!(&encoded[..4], [0, 0, 0, 9]);
+        assert_eq!(encoded[4], 0);
+        assert_eq!(&encoded[5..], positive.to_be_bytes());
+
+        // Zero decodes from the canonical empty string and a lone zero byte is
+        // rejected as non-canonical.
+        assert_eq!(Reader::new(&[0, 0, 0, 0]).read_mpint()?, []);
+        assert_eq!(
+            Reader::new(&[0, 0, 0, 1, 0]).read_mpint(),
+            Err(Error::InvalidMpint)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn normalizes_nonminimal_mpints_when_encoding() -> Result<(), Error> {
         let encoded = encode_mpint([0, 0, 1].as_slice())?;
         assert_eq!(encoded, [0, 0, 0, 1, 1]);
         let encoded = encode_mpint([255, 255, 127].as_slice())?;
         assert_eq!(encoded, [0, 0, 0, 2, 255, 127]);
+        assert_eq!(encode_mpint([0, 0, 0].as_slice())?, [0, 0, 0, 0]);
         Ok(())
     }
 
     #[test]
     fn accepts_rfc_zero_and_rejects_nonminimal_mpints() -> Result<(), Error> {
         assert_eq!(Reader::new(&[0, 0, 0, 0]).read_mpint()?, []);
-        for encoded in [vec![0, 0, 0, 2, 0, 1], vec![0, 0, 0, 2, 255, 128]] {
+        for encoded in [
+            vec![0, 0, 0, 1, 0],
+            vec![0, 0, 0, 2, 0, 1],
+            vec![0, 0, 0, 2, 255, 128],
+        ] {
             assert_eq!(Reader::new(&encoded).read_mpint(), Err(Error::InvalidMpint));
         }
         Ok(())

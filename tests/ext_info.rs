@@ -9,6 +9,39 @@
 #[path = "../src/msg/ext_info.rs"]
 mod ext_info;
 
+#[path = "../src/msg/mod.rs"]
+mod msg;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../src/kex/mod.rs"]
+mod kex;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../src/cipher.rs"]
+mod cipher;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../src/sequence.rs"]
+mod sequence;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../src/hostkey.rs"]
+mod hostkey;
+
+#[path = "../src/security_key.rs"]
+#[allow(dead_code)]
+mod security_key;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../src/transport.rs"]
+mod transport;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../src/client/mod.rs"]
+mod client;
+
+use std::io::{self, Cursor, Read, Write};
+
 use ext_info::{
     ExtInfo, Extension, RSA_SHA2_256, RSA_SHA2_512, SERVER_SIG_ALGS, SSH_MSG_EXT_INFO, SSH_RSA,
     preferred_rsa_signature,
@@ -208,5 +241,120 @@ fn payload_and_extension_count_limits_are_enforced() -> Result<(), Error> {
         &vec![0_u8; MAX_PACKET_CONTENT],
     )?])?;
     assert_eq!(too_large.encode().err(), Some(Error::LimitExceeded));
+    Ok(())
+}
+
+/// A byte stream used only to seed a `ClientTransport` with pre-built packets.
+struct Io {
+    input: Cursor<Vec<u8>>,
+    output: Vec<u8>,
+}
+
+impl Read for Io {
+    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        self.input.read(target)
+    }
+}
+
+impl Write for Io {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.output.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn server_sig_algs_extension(names: &[&str]) -> Vec<u8> {
+    neotales_ssh::ext_info::ExtInfo::new(vec![
+        neotales_ssh::ext_info::Extension::from_server_sig_algs(names).expect("names"),
+    ])
+    .expect("message")
+    .encode()
+    .expect("encode")
+}
+
+/// Builds an established client transport whose inbound stream contains sealed
+/// packets in the given order.
+fn sealed_transport(payloads: &[Vec<u8>]) -> Result<transport::ClientTransport<Io>, String> {
+    let suite = cipher::PacketSuite::new("chacha20-poly1305@openssh.com", None)
+        .map_err(|error| error.to_string())?;
+    let key = [0x5a_u8; 64];
+    let material = || cipher::PacketKeyMaterial::new(&[0_u8; 8], &key, None);
+    let mut sealer =
+        cipher::PacketProtector::new(suite, material()).map_err(|error| error.to_string())?;
+    let mut input = b"SSH-2.0-test\r\n".to_vec();
+    for (index, payload) in payloads.iter().enumerate() {
+        let sequence = u32::try_from(index).map_err(|error| error.to_string())?;
+        let padding =
+            transport::random_padding(payload.len(), suite).map_err(|error| error.to_string())?;
+        let packet = sealer
+            .seal(sequence, payload, &padding)
+            .map_err(|error| error.to_string())?;
+        input.extend_from_slice(&packet);
+    }
+    let (mut transport, _peer) = transport::ClientTransport::start(
+        Io {
+            input: Cursor::new(input),
+            output: Vec::new(),
+        },
+        "SSH-2.0-test",
+    )
+    .map_err(|error| error.to_string())?;
+    transport.read_protector =
+        Some(cipher::PacketProtector::new(suite, material()).map_err(|error| error.to_string())?);
+    transport.write_protector =
+        Some(cipher::PacketProtector::new(suite, material()).map_err(|error| error.to_string())?);
+    transport.established = true;
+    transport.ext_info = transport::ExtensionState::Awaiting;
+    Ok(transport)
+}
+
+#[test]
+fn second_ext_info_replaces_the_first_and_is_delivered_before_userauth_success()
+-> Result<(), Box<dyn std::error::Error>> {
+    let first = server_sig_algs_extension(&["rsa-sha2-256"]);
+    let second = server_sig_algs_extension(&["rsa-sha2-512"]);
+    let before = vec![50_u8, 1, 2];
+    let after = vec![50_u8, 3, 4];
+    let mut transport = sealed_transport(&[first, before.clone(), second, after.clone()])?;
+
+    assert_eq!(transport.read_payload()?, before);
+    assert_eq!(
+        transport.server_signature_algorithms(),
+        Some(["rsa-sha2-256".to_owned()].as_slice())
+    );
+    assert_eq!(transport.read_payload()?, after);
+    assert_eq!(
+        transport.server_signature_algorithms(),
+        Some(["rsa-sha2-512".to_owned()].as_slice())
+    );
+    Ok(())
+}
+
+#[test]
+fn a_third_ext_info_before_authentication_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let first = server_sig_algs_extension(&["rsa-sha2-256"]);
+    let second = server_sig_algs_extension(&["rsa-sha2-512"]);
+    let third = server_sig_algs_extension(&["ssh-ed25519"]);
+    let mut transport = sealed_transport(&[first, second, third])?;
+    assert!(matches!(
+        transport.read_payload(),
+        Err(transport::TransportError::UnexpectedMessage)
+    ));
+    Ok(())
+}
+
+#[test]
+fn post_authentication_ext_info_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let first = server_sig_algs_extension(&["rsa-sha2-256"]);
+    let mut transport = sealed_transport(&[first])?;
+    transport.mark_authenticated();
+    assert!(matches!(
+        transport.read_payload(),
+        Err(transport::TransportError::UnexpectedMessage)
+    ));
     Ok(())
 }

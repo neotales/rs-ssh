@@ -241,6 +241,10 @@ struct Peer {
     server_rekey_kexinit_sent: bool,
     server_rekey_kexinit_payload: Option<Vec<u8>>,
     send_application_after_rekey: bool,
+    /// Application packets the peer sent before its KEXINIT but after this
+    /// side sent the client's rekey request. The fixture queues them before
+    /// the server KEXINIT to exercise RFC 4253 section 7.1.
+    in_flight_before_rekey_kexinit: Vec<Vec<u8>>,
 }
 
 impl Peer {
@@ -287,6 +291,7 @@ impl Peer {
             server_rekey_kexinit_sent: false,
             server_rekey_kexinit_payload: None,
             send_application_after_rekey: false,
+            in_flight_before_rekey_kexinit: Vec::new(),
         }));
         let stream = Stream {
             input: server_bytes,
@@ -579,6 +584,13 @@ impl Peer {
         if self.malformed_rekey_kexinit {
             self.send_protected_packet(&[SSH_MSG_KEXINIT], SSH_MSG_KEXINIT)?;
         } else if !self.server_rekey_kexinit_sent {
+            // RFC 4253 section 7.1: application data sent before this side's
+            // KEXINIT is on the wire first. The client must retain it and
+            // deliver it in arrival order after the exchange.
+            let in_flight = std::mem::take(&mut self.in_flight_before_rekey_kexinit);
+            for payload in in_flight {
+                self.send_application(&payload)?;
+            }
             self.send_protected_packet(&server_payload, SSH_MSG_KEXINIT)?;
             self.server_rekey_kexinit_sent = true;
             self.server_rekey_kexinit_payload = Some(server_payload);
@@ -882,6 +894,36 @@ fn client_rekey_uses_hybrid_old_keys_until_newkeys_and_preserves_session_id()
         Some(CLIENT_PAYLOAD.to_vec())
     );
 
+    peer.borrow_mut().send_application(PEER_PAYLOAD)?;
+    assert_eq!(transport.read_payload()?, PEER_PAYLOAD);
+    Ok(())
+}
+
+#[test]
+fn client_initiated_rekey_retains_in_flight_server_application_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (peer, stream) = Peer::new()?;
+    let expected_key = *peer.borrow().signer.public_key();
+    let config = ClientConfig::with_kexinit(proposal([0x11; 16], false));
+    let mut transport = config.connect(stream, |key| {
+        assert_eq!(key, &expected_key);
+        Ok::<(), Infallible>(())
+    })?;
+    peer.borrow_mut().drive();
+
+    // The peer sent these before it received the client's KEXINIT, so they
+    // precede its own KEXINIT on the wire.
+    let in_flight = vec![vec![80, b'a', 1], vec![81, b'b', 2], vec![90, b'c', 3]];
+    peer.borrow_mut().in_flight_before_rekey_kexinit = in_flight.clone();
+
+    transport.rekey()?;
+    assert!(transport.is_established());
+    assert!(transport.rekey_complete());
+    for payload in in_flight {
+        assert_eq!(transport.read_payload()?, payload);
+    }
+
+    // The queue is empty again, so ordinary traffic continues in order.
     peer.borrow_mut().send_application(PEER_PAYLOAD)?;
     assert_eq!(transport.read_payload()?, PEER_PAYLOAD);
     Ok(())

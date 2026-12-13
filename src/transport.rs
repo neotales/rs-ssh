@@ -50,6 +50,8 @@ const SHA256_KEY_LENGTH: usize = 32;
 const SHA512_KEY_LENGTH: usize = 64;
 const VERSION_PREFIX: &[u8] = b"SSH-2.0-";
 const SSH_LINE_PREFIX: &[u8] = b"SSH-";
+/// RFC 4253 section 5.1: clients must accept `SSH-1.99-` as protocol 2.0.
+const COMPATIBLE_VERSION_PREFIX: &[u8] = b"SSH-1.99-";
 
 /// A bounded failure while exchanging an SSH identification line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,7 +62,7 @@ pub enum IdentificationError {
     PreBannerTooLong,
     /// The stream ended before an SSH version line arrived.
     MissingVersion,
-    /// A line began with `SSH-` but was not an SSH 2.0 version.
+    /// A line began with `SSH-` but was not a compatible SSH version.
     InvalidVersion,
 }
 
@@ -70,7 +72,7 @@ impl fmt::Display for IdentificationError {
             Self::LineTooLong => "SSH identification line exceeds 255 bytes",
             Self::PreBannerTooLong => "SSH identification pre-banner exceeds 8192 bytes",
             Self::MissingVersion => "SSH peer did not send an identification version",
-            Self::InvalidVersion => "SSH peer identification is not SSH-2.0",
+            Self::InvalidVersion => "SSH peer identification is not SSH-2.0 or SSH-1.99",
         })
     }
 }
@@ -297,7 +299,10 @@ struct PendingProtectedWrite {
     suite: PacketSuite,
     compression: CompressionAlgorithm,
     message_type: Option<u8>,
+    /// Every packet byte has been accepted by the stream.
     flushed: bool,
+    /// The stream has been flushed after the final packet byte.
+    synced: bool,
 }
 
 impl ProtectedWriteBuffer {
@@ -356,6 +361,7 @@ impl ProtectedWriteBuffer {
             compression: protector.compression(),
             message_type,
             flushed: false,
+            synced: false,
         });
         Ok(())
     }
@@ -368,61 +374,75 @@ impl ProtectedWriteBuffer {
             self.poisoned = true;
             return Err(TransportError::InvalidMessage);
         };
-        let (result, retryable) =
-            if pending.bytes.is_empty() || pending.written > pending.bytes.len() {
-                (Err(TransportError::InvalidMessage), false)
-            } else if pending.flushed {
-                (Ok(()), true)
-            } else {
-                loop {
-                    if pending.written >= pending.bytes.len() {
-                        pending.flushed = true;
-                        break (Ok(()), true);
-                    }
-                    let start = pending.written;
-                    let Some(remaining) = pending.bytes.len().checked_sub(start) else {
-                        break (Err(TransportError::InvalidMessage), false);
-                    };
-                    match stream.write(&pending.bytes[start..]) {
-                        Ok(0) => {
-                            break (
-                                Err(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    "SSH protected packet write made no progress",
-                                )
-                                .into()),
-                                false,
-                            );
-                        }
-                        Ok(count) if count > remaining => {
-                            break (Err(TransportError::InvalidMessage), false);
-                        }
-                        Ok(count) => {
-                            pending.written = match pending.written.checked_add(count) {
-                                Some(written) => written,
-                                None => break (Err(TransportError::InvalidMessage), false),
-                            };
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            break (Err(error.into()), true);
-                        }
-                        Err(error) => break (Err(error.into()), false),
-                    }
-                }
-            };
-        if !retryable {
+        if pending.bytes.is_empty() || pending.written > pending.bytes.len() {
             self.poisoned = true;
+            return Err(TransportError::InvalidMessage);
         }
-        result
+        while !pending.flushed {
+            let start = pending.written;
+            let Some(remaining) = pending.bytes.len().checked_sub(start) else {
+                self.poisoned = true;
+                return Err(TransportError::InvalidMessage);
+            };
+            if remaining == 0 {
+                pending.flushed = true;
+                break;
+            }
+            match stream.write(&pending.bytes[start..]) {
+                Ok(0) => {
+                    self.poisoned = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "SSH protected packet write made no progress",
+                    )
+                    .into());
+                }
+                Ok(count) if count > remaining => {
+                    self.poisoned = true;
+                    return Err(TransportError::InvalidMessage);
+                }
+                Ok(count) => {
+                    let Some(written) = pending.written.checked_add(count) else {
+                        self.poisoned = true;
+                        return Err(TransportError::InvalidMessage);
+                    };
+                    pending.written = written;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(error.into());
+                }
+                Err(error) => {
+                    self.poisoned = true;
+                    return Err(error.into());
+                }
+            }
+        }
+        // Flush at the packet boundary so a buffered stream (for example
+        // `BufWriter`) publishes the complete packet before the caller moves
+        // on. A `WouldBlock` here is retryable: only the flush is repeated, the
+        // packet bytes are not written again.
+        while !pending.synced {
+            match stream.flush() {
+                Ok(()) => pending.synced = true,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(error.into());
+                }
+                Err(error) => {
+                    self.poisoned = true;
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn acknowledge(&mut self, sequence: u32) -> Result<(), TransportError> {
         let valid = !self.poisoned
-            && self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.sequence == sequence && pending.flushed);
+            && self.pending.as_ref().is_some_and(|pending| {
+                pending.sequence == sequence && pending.flushed && pending.synced
+            });
         if !valid {
             self.poisoned = true;
             return Err(TransportError::InvalidMessage);
@@ -766,10 +786,25 @@ fn validate_eam_packet_length(
 }
 
 pub(crate) enum ExtensionState {
+    /// The client did not advertise `ext-info-c`, so `SSH_MSG_EXT_INFO` is
+    /// rejected.
     Disabled,
+    /// RFC 8308 section 2.4 still permits a server `SSH_MSG_EXT_INFO`: the
+    /// first opportunity after NEWKEYS or the second immediately before
+    /// `SSH_MSG_USERAUTH_SUCCESS`.
     Awaiting,
+    /// Both opportunities are exhausted or authentication has completed, so a
+    /// further `SSH_MSG_EXT_INFO` is unsolicited and rejected.
     Complete,
 }
+
+/// RFC 8308 section 2.4 permits at most two server `SSH_MSG_EXT_INFO`
+/// messages: one after the first NEWKEYS and one before `USERAUTH_SUCCESS`.
+pub(crate) const MAX_EXT_INFO_OPPORTUNITIES: u8 = 2;
+
+/// Bounds inbound application packets retained while a client-initiated rekey
+/// awaits the server's KEXINIT (RFC 4253 section 7.1).
+pub(crate) const REKEY_IN_FLIGHT_LIMIT: usize = 8;
 
 const OBLIGATION_CAPACITY: usize = 8;
 /// Opaque identity of one FIFO entry, independent of any sealed packet.
@@ -847,6 +882,8 @@ pub struct ClientTransport<S> {
     pub(crate) verified_server_host_key: Option<VerifiedServerHostKey>,
     server_sig_algs: Option<Vec<String>>,
     pub(crate) ext_info: ExtensionState,
+    /// Number of RFC 8308 `SSH_MSG_EXT_INFO` messages accepted so far.
+    ext_info_received: u8,
     pending_transport_reply: Option<Vec<u8>>,
     owned_obligations: ObligationQueue,
     /// Capacity reserved for the one read context, including across `WouldBlock`.
@@ -871,6 +908,14 @@ pub struct ClientTransport<S> {
     /// packet was active. Its inbound sequence number is already committed, so
     /// the deferred rekey must observe it without committing again.
     pub(crate) retained_peer_kexinit: Option<Vec<u8>>,
+    /// Application packets that arrived before the peer's KEXINIT during a
+    /// client-initiated rekey (RFC 4253 section 7.1), in arrival order.
+    ///
+    /// Their sequence numbers are committed when retained. They are returned by
+    /// the next ordinary read after the exchange finishes. The queue is
+    /// bounded so a peer that withholds its KEXINIT cannot grow transport
+    /// memory without limit.
+    pub(crate) rekey_in_flight: VecDeque<PlaintextBytes>,
 }
 
 impl<S> fmt::Debug for ClientTransport<S> {
@@ -900,6 +945,7 @@ where
         local_version: &str,
     ) -> Result<(Self, String), TransportError> {
         write_identification(&mut stream, local_version)?;
+        stream.flush()?;
         let peer_version = read_peer_identification(&mut stream)?;
         Ok((
             Self {
@@ -910,6 +956,7 @@ where
                 verified_server_host_key: None,
                 server_sig_algs: None,
                 ext_info: ExtensionState::Disabled,
+                ext_info_received: 0,
                 pending_transport_reply: None,
                 owned_obligations: ObligationQueue::default(),
                 owned_read_reserved: false,
@@ -929,6 +976,7 @@ where
                 rekey_proposal: None,
                 rekey: None,
                 retained_peer_kexinit: None,
+                rekey_in_flight: VecDeque::new(),
             },
             peer_version,
         ))
@@ -964,6 +1012,55 @@ where
     #[must_use]
     pub const fn is_established(&self) -> bool {
         self.established
+    }
+
+    /// Marks the transport authenticated and closes the RFC 8308 extension
+    /// window, activating any negotiated delayed compression.
+    ///
+    /// The second server `SSH_MSG_EXT_INFO` opportunity is immediately before
+    /// `SSH_MSG_USERAUTH_SUCCESS`; after that message no further server
+    /// extensions are permitted.
+    pub(crate) fn mark_authenticated(&mut self) {
+        if self.established {
+            self.authenticated = true;
+            self.ext_info = ExtensionState::Complete;
+            for protector in [&mut self.read_protector, &mut self.write_protector]
+                .into_iter()
+                .flatten()
+            {
+                protector.activate_compression();
+            }
+        }
+    }
+
+    /// Retains one in-flight application packet read before a peer KEXINIT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::LimitExceeded`] when the bounded queue is full.
+    pub(crate) fn retain_rekey_in_flight(
+        &mut self,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        if self.rekey_in_flight.len() >= REKEY_IN_FLIGHT_LIMIT {
+            return Err(TransportError::Wire(Error::LimitExceeded));
+        }
+        self.rekey_in_flight
+            .push_back(PlaintextBytes::new(PlaintextSlot::RetainedInbound, payload));
+        Ok(())
+    }
+
+    /// Returns the next retained in-flight application payload, if any.
+    ///
+    /// The retained copy is wiped when dropped; the caller receives an owned
+    /// copy so arrival order is preserved without exposing the buffer.
+    pub(crate) fn take_rekey_in_flight(&mut self) -> Option<Vec<u8>> {
+        let payload = self.rekey_in_flight.pop_front()?;
+        Some(payload.as_slice().to_vec())
+    }
+
+    pub(crate) fn has_rekey_in_flight(&self) -> bool {
+        !self.rekey_in_flight.is_empty()
     }
 
     /// Returns whether OpenSSH strict-KEX was negotiated.
@@ -1638,6 +1735,9 @@ where
         while self.deferred_owned_pong {
             self.drive_deferred_pong()?;
         }
+        if let Some(payload) = self.take_rekey_in_flight() {
+            return Ok(payload);
+        }
         loop {
             if let Some(reply) = self.pending_transport_reply.take()
                 && let Err(error) = self.write_payload(&reply)
@@ -1646,6 +1746,9 @@ where
                     self.pending_transport_reply = Some(reply);
                 }
                 return Err(error);
+            }
+            if let Some(payload) = self.take_rekey_in_flight() {
+                return Ok(payload);
             }
             let (payload, sequence) = self.read_protected_packet()?;
             if payload.first() == Some(&neotales_ssh::keepalive::SSH_MSG_PING) {
@@ -1657,7 +1760,6 @@ where
                     return Err(self.fail_protected_write(TransportError::InvalidMessage));
                 };
                 self.sequence.commit_inbound()?;
-                self.ext_info = ExtensionState::Complete;
                 if self.authenticated {
                     self.pending_transport_reply =
                         Some(neotales_ssh::keepalive::TransportPing::Pong(data).encode()?);
@@ -1665,20 +1767,17 @@ where
                 continue;
             }
             if payload.first() == Some(&neotales_ssh::ext_info::SSH_MSG_EXT_INFO) {
-                if !matches!(self.ext_info, ExtensionState::Awaiting) {
-                    return Err(self.fail_protected_write(TransportError::UnexpectedMessage));
+                if let Err(error) = self.accept_ext_info(&payload) {
+                    return Err(self.fail_protected_write(error));
                 }
-                let info = match neotales_ssh::ext_info::ExtInfo::decode(&payload) {
-                    Ok(info) => info,
-                    Err(error) => return Err(self.fail_protected_write(error.into())),
-                };
-                self.server_sig_algs = info.server_sig_algs().map(<[String]>::to_vec);
-                self.ext_info = ExtensionState::Complete;
                 self.sequence.commit_inbound()?;
                 continue;
             }
-            self.ext_info = ExtensionState::Complete;
             if payload.first() == Some(&crate::msg::kexinit::SSH_MSG_KEXINIT) {
+                // A rekey closes the RFC 8308 extension window: a server's
+                // extensions are tied to the first NEWKEYS and to the
+                // authentication boundary that is now behind us.
+                self.ext_info = ExtensionState::Complete;
                 self.dispatch_peer_rekey(&payload, sequence)?;
                 while self.rekey.is_some() {
                     self.advance_rekey()?;
@@ -1688,6 +1787,27 @@ where
             self.sequence.commit_inbound()?;
             return Ok(payload);
         }
+    }
+
+    /// Parses an RFC 8308 `SSH_MSG_EXT_INFO` from an allowed opportunity.
+    ///
+    /// The second message replaces the first, as the RFC requires. The window
+    /// is closed by authentication, by a rekey, or by accepting the two
+    /// permitted messages.
+    fn accept_ext_info(&mut self, payload: &[u8]) -> Result<(), TransportError> {
+        if self.authenticated
+            || !matches!(self.ext_info, ExtensionState::Awaiting)
+            || self.ext_info_received >= MAX_EXT_INFO_OPPORTUNITIES
+        {
+            return Err(TransportError::UnexpectedMessage);
+        }
+        let info = neotales_ssh::ext_info::ExtInfo::decode(payload)?;
+        self.server_sig_algs = info.server_sig_algs().map(<[String]>::to_vec);
+        self.ext_info_received = self.ext_info_received.saturating_add(1);
+        if self.ext_info_received >= MAX_EXT_INFO_OPPORTUNITIES {
+            self.ext_info = ExtensionState::Complete;
+        }
+        Ok(())
     }
 
     /// Writes one protected packet without committing its sequence number.
@@ -1825,6 +1945,7 @@ where
             target.copy_from_slice(&padding);
         })?;
         self.stream.write_all(&packet)?;
+        self.stream.flush()?;
         self.sequence.observe_outbound(expected_type)?;
         self.sequence.commit_outbound()?;
         Ok(())
@@ -1922,6 +2043,7 @@ where
         self.write_protector = None;
         self.rekey = None;
         self.retained_peer_kexinit = None;
+        self.rekey_in_flight.clear();
         self.established = false;
         error
     }
@@ -2031,7 +2153,7 @@ pub(crate) fn read_peer_identification(stream: &mut impl Read) -> Result<String,
         }
         line.push(terminator);
 
-        if line.starts_with(VERSION_PREFIX) {
+        if line.starts_with(VERSION_PREFIX) || line.starts_with(COMPATIBLE_VERSION_PREFIX) {
             let version =
                 line.get(..line.len().saturating_sub(2))
                     .ok_or(TransportError::Identification(

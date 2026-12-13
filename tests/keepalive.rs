@@ -128,16 +128,16 @@ fn decoder_rejects_truncation_wrong_type_and_invalid_boolean() -> Result<(), Box
         Some(WireError::InvalidPacket)
     );
 
-    let mut invalid_boolean = wire_ping(true, b"payload")?;
+    let mut noncanonical_boolean = wire_ping(true, b"payload")?;
     let boolean_offset = 1 + 4 + PING_REQUEST.len();
-    let invalid_byte = invalid_boolean
+    let boolean_byte = noncanonical_boolean
         .get_mut(boolean_offset)
         .ok_or(WireError::InvalidPacket)?;
-    *invalid_byte = 2;
-    assert_eq!(
-        decode_global_request(&invalid_boolean).err(),
-        Some(WireError::InvalidBoolean)
-    );
+    *boolean_byte = 2;
+    let decoded = decode_global_request(&noncanonical_boolean)?;
+    assert_eq!(decoded.kind(), GlobalRequestKind::Ping);
+    assert!(decoded.want_reply());
+    assert_eq!(decoded.ping_payload(), Some(b"payload".as_slice()));
     Ok(())
 }
 
