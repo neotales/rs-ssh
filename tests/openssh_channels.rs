@@ -49,7 +49,7 @@
 //! **A missing prerequisite is a failure, not a skip.** The error names the
 //! program, every location that was searched, and the package that provides it.
 //! These lanes are evidence for the interoperability claim in
-//! `docs/support-matrix.md`, so a lane that turned itself green because it never
+//! `docs/compatibility.md`, so a lane that turned itself green because it never
 //! started a peer would make that claim unfalsifiable.
 //!
 //! These live lanes run on Linux, macOS, and Windows. The OS-specific tool
@@ -60,12 +60,8 @@
 mod openssh_tools;
 
 use std::fs;
-#[cfg(target_os = "linux")]
-use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -77,470 +73,8 @@ use neotales_ssh::openssh_key::OpenSshPrivateKey;
 use neotales_ssh::transport::ClientTransport;
 
 struct OpenSshServer {
-    #[cfg(not(target_os = "linux"))]
     _child: openssh_tools::temp_dir::ChildGuard,
-    #[cfg(target_os = "linux")]
-    _docker: DockerFixture,
     _directory: openssh_tools::temp_dir::TempDir,
-}
-
-#[cfg(target_os = "linux")]
-struct DockerFixture {
-    container: String,
-    image: String,
-    owner: String,
-    container_id: Option<String>,
-    image_id: Option<String>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for DockerFixture {
-    fn drop(&mut self) {
-        let failures = self.cleanup();
-        if failures.is_empty() {
-            return;
-        }
-        let message = format!("Docker fixture cleanup failed: {}", failures.join("; "));
-        if std::thread::panicking() {
-            eprintln!("{message}");
-        } else {
-            panic!("{message}");
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl DockerFixture {
-    fn cleanup(&mut self) -> Vec<String> {
-        let mut failures = Vec::new();
-        let artifacts = [
-            (
-                "container",
-                self.container.as_str(),
-                self.container_id.as_ref(),
-                false,
-            ),
-            ("image", self.image.as_str(), self.image_id.as_ref(), true),
-        ];
-        for (kind, name, expected_id, is_image) in artifacts {
-            match inspect_owned_id(kind, name, &self.owner) {
-                Ok(None) => {}
-                Ok(Some(id)) => {
-                    if expected_id.is_some_and(|expected| expected != &id) {
-                        failures.push(format!(
-                            "refusing to remove {kind} {name}: inspected ID changed"
-                        ));
-                        continue;
-                    }
-                    let mut args = if is_image {
-                        vec!["image".to_owned(), "rm".to_owned()]
-                    } else {
-                        vec!["rm".to_owned(), "--force".to_owned()]
-                    };
-                    args.push(id);
-                    match docker(&args) {
-                        Ok(output) if output.status.success() => {}
-                        Ok(output) => failures.push(format!(
-                            "docker {} failed: {}",
-                            args.first().map_or("command", String::as_str),
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        )),
-                        Err(error) => failures.push(error.to_string()),
-                    }
-                }
-                Err(error) => failures.push(error.to_string()),
-            }
-        }
-        failures
-    }
-}
-
-#[cfg(target_os = "linux")]
-const DOCKER_OWNER_LABEL: &str = "io.neotales.openssh-channel.owner";
-
-#[cfg(target_os = "linux")]
-fn docker(args: &[String]) -> Result<std::process::Output, Box<dyn std::error::Error>> {
-    Ok(Command::new("docker").args(args).output()?)
-}
-
-#[cfg(target_os = "linux")]
-fn parse_inspected_owned_id(
-    kind: &str,
-    owner: &str,
-    inspected: &str,
-) -> Result<String, &'static str> {
-    let expected_id = match kind {
-        "container" => (64, false),
-        "image" => (64, true),
-        _ => return Err("unsupported Docker object type"),
-    };
-    let record = inspected
-        .strip_suffix('\n')
-        .ok_or("Docker inspect record must end with exactly one newline")?;
-    if record.contains(['\n', '\r']) {
-        return Err("Docker inspect returned multiple or malformed records");
-    }
-    let mut fields = record.split('\t');
-    let id = fields.next().ok_or("Docker inspect record has no ID")?;
-    let label = fields
-        .next()
-        .ok_or("Docker inspect record has no owner label")?;
-    if fields.next().is_some() {
-        return Err("Docker inspect record has extra fields");
-    }
-
-    let id_hex = if expected_id.1 {
-        id.strip_prefix("sha256:")
-            .ok_or("Docker image ID is not a sha256 digest")?
-    } else {
-        id
-    };
-    if id_hex.len() != expected_id.0 || !id_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("Docker inspect returned a malformed ID");
-    }
-    if label != owner {
-        return Err("Docker ownership label mismatch or missing label");
-    }
-    Ok(id.to_owned())
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod docker_inspect_parser_tests {
-    use super::parse_inspected_owned_id;
-
-    const OWNER: &str = "0123456789abcdef0123456789abcdef";
-    const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const IMAGE_ID: &str =
-        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-    #[test]
-    fn parses_valid_container_and_image_records() {
-        assert_eq!(
-            parse_inspected_owned_id("container", OWNER, &format!("{CONTAINER_ID}\t{OWNER}\n")),
-            Ok(CONTAINER_ID.to_owned())
-        );
-        assert_eq!(
-            parse_inspected_owned_id("image", OWNER, &format!("{IMAGE_ID}\t{OWNER}\n")),
-            Ok(IMAGE_ID.to_owned())
-        );
-    }
-
-    #[test]
-    fn rejects_mismatched_and_missing_labels() {
-        assert!(
-            parse_inspected_owned_id(
-                "container",
-                OWNER,
-                &format!("{CONTAINER_ID}\tother-owner\n")
-            )
-            .is_err()
-        );
-        assert!(
-            parse_inspected_owned_id("container", OWNER, &format!("{CONTAINER_ID}\t\n")).is_err()
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_ids() {
-        assert!(
-            parse_inspected_owned_id("container", OWNER, &format!("short\t{OWNER}\n")).is_err()
-        );
-        assert!(
-            parse_inspected_owned_id(
-                "container",
-                OWNER,
-                &format!("{}g\t{OWNER}\n", &CONTAINER_ID[..63])
-            )
-            .is_err()
-        );
-        assert!(
-            parse_inspected_owned_id("image", OWNER, &format!("{}\t{OWNER}\n", &IMAGE_ID[7..]))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn rejects_multiple_or_malformed_records_and_extra_fields() {
-        assert!(
-            parse_inspected_owned_id(
-                "container",
-                OWNER,
-                &format!("{CONTAINER_ID}\t{OWNER}\n{CONTAINER_ID}\t{OWNER}\n")
-            )
-            .is_err()
-        );
-        assert!(
-            parse_inspected_owned_id("container", OWNER, &format!("{CONTAINER_ID}\t{OWNER}\n\n"))
-                .is_err()
-        );
-        assert!(
-            parse_inspected_owned_id(
-                "container",
-                OWNER,
-                &format!("{CONTAINER_ID}\t{OWNER}\textra\n")
-            )
-            .is_err()
-        );
-        assert!(
-            parse_inspected_owned_id("container", OWNER, &format!("{CONTAINER_ID}\t{OWNER}\r\n"))
-                .is_err()
-        );
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn random_owner_token() -> Result<String, Box<dyn std::error::Error>> {
-    use std::io::Read;
-
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut bytes = [0_u8; 16];
-    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let mut token = String::with_capacity(32);
-    for byte in bytes {
-        token.push(char::from(HEX[usize::from(byte >> 4)]));
-        token.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    Ok(token)
-}
-
-#[cfg(target_os = "linux")]
-fn inspect_owned_id(
-    kind: &str,
-    name: &str,
-    owner: &str,
-) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let output = docker(&[
-        "inspect".to_owned(),
-        "--type".to_owned(),
-        kind.to_owned(),
-        format!(
-            "--format={{{{.Id}}}}{{{{\"\\t\"}}}}{{{{index .Config.Labels \"{DOCKER_OWNER_LABEL}\"}}}}"
-        ),
-        name.to_owned(),
-    ])?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let missing = match kind {
-            "image" => stderr.contains("No such image:") || stderr.contains("No such object:"),
-            "container" => {
-                stderr.contains("No such container:") || stderr.contains("No such object:")
-            }
-            _ => false,
-        };
-        if missing {
-            return Ok(None);
-        }
-        return Err(format!("could not inspect Docker {kind} {name}: {stderr}").into());
-    }
-    let inspected = String::from_utf8(output.stdout)?;
-    parse_inspected_owned_id(kind, owner, &inspected)
-        .map(Some)
-        .map_err(|error| {
-            format!("Docker returned invalid ID/owner data for {kind} {name}: {error}").into()
-        })
-}
-
-#[cfg(target_os = "linux")]
-fn ensure_absent(kind: &str, name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let output = docker(&[
-        "inspect".to_owned(),
-        "--type".to_owned(),
-        kind.to_owned(),
-        name.to_owned(),
-    ])?;
-    if output.status.success() {
-        return Err(format!("refusing pre-existing Docker {kind} collision: {name}").into());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let missing = match kind {
-        "image" => stderr.contains("No such image:") || stderr.contains("No such object:"),
-        "container" => stderr.contains("No such container:") || stderr.contains("No such object:"),
-        _ => false,
-    };
-    if !missing {
-        return Err(format!("could not check Docker {kind} collision for {name}: {stderr}").into());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn checked_docker(args: &[String]) -> Result<std::process::Output, Box<dyn std::error::Error>> {
-    let output = docker(args)?;
-    if !output.status.success() {
-        return Err(format!(
-            "docker {} failed: {}",
-            args.first().map_or("command", String::as_str),
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-    Ok(output)
-}
-
-#[cfg(target_os = "linux")]
-fn mapped_loopback_port(container: &str) -> Result<u16, Box<dyn std::error::Error>> {
-    let output = checked_docker(&["port".to_owned(), container.to_owned(), "22/tcp".to_owned()])?;
-    let mapping = String::from_utf8(output.stdout)?;
-    let address: SocketAddr = mapping
-        .trim()
-        .parse()
-        .map_err(|error| format!("invalid Docker SSH port mapping {mapping:?}: {error}"))?;
-    if !address.ip().is_loopback() || address.port() == 0 {
-        return Err(format!("Docker SSH port is not a nonzero loopback mapping: {address}").into());
-    }
-    Ok(address.port())
-}
-
-#[cfg(target_os = "linux")]
-fn fixture_directory() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if !manifest.is_absolute() {
-        return Err("CARGO_MANIFEST_DIR must be absolute for the Docker bind mount".into());
-    }
-    let workspace = manifest.join("workspace");
-    fs::create_dir_all(&workspace)?;
-    if !workspace.is_dir() {
-        return Err("CARGO_MANIFEST_DIR/workspace is not a directory".into());
-    }
-    Ok(workspace)
-}
-
-#[cfg(target_os = "linux")]
-fn docker_fixture(
-    public_key: &Path,
-) -> Result<(DockerFixture, u16, Ed25519PublicKey), Box<dyn std::error::Error>> {
-    let owner = random_owner_token()?;
-    let image = format!("neotales-ssh-channel-fixture-debian:test-{owner}");
-    let container = format!("neotales-ssh-channel-{owner}");
-    ensure_absent("image", &image)?;
-    ensure_absent("container", &container)?;
-    let mut fixture = DockerFixture {
-        container,
-        image,
-        owner,
-        container_id: None,
-        image_id: None,
-    };
-
-    build_and_run_fixture(&mut fixture, public_key)?;
-    let port = mapped_loopback_port(&fixture.container)?;
-    let host_key = fixture_host_key(&fixture.container)?;
-    await_pinned_handshake(port, host_key)?;
-    Ok((fixture, port, host_key))
-}
-
-#[cfg(target_os = "linux")]
-fn build_and_run_fixture(
-    fixture: &mut DockerFixture,
-    public_key: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../eng/ci/openssh-channel-fixture-debian")
-        .canonicalize()?;
-    if public_key.to_string_lossy().contains(',') {
-        return Err("Docker bind-mount source path cannot contain a comma".into());
-    }
-    checked_docker(&[
-        "build".to_owned(),
-        "--label".to_owned(),
-        format!("{DOCKER_OWNER_LABEL}={}", fixture.owner),
-        "--tag".to_owned(),
-        fixture.image.clone(),
-        fixture_path.to_string_lossy().into_owned(),
-    ])?;
-    fixture.image_id = inspect_owned_id("image", &fixture.image, &fixture.owner)?;
-    if fixture.image_id.is_none() {
-        return Err("Docker build succeeded but the owned image could not be inspected".into());
-    }
-    checked_docker(&[
-        "run".to_owned(),
-        "--detach".to_owned(),
-        "--name".to_owned(),
-        fixture.container.clone(),
-        "--label".to_owned(),
-        format!("{DOCKER_OWNER_LABEL}={}", fixture.owner),
-        "--publish".to_owned(),
-        "127.0.0.1::22/tcp".to_owned(),
-        "--mount".to_owned(),
-        format!(
-            "type=bind,src={},dst=/run/openssh-channel-fixture/authorized_keys,readonly",
-            public_key.display()
-        ),
-        fixture.image.clone(),
-    ])?;
-    fixture.container_id = inspect_owned_id("container", &fixture.container, &fixture.owner)?;
-    if fixture.container_id.is_none() {
-        return Err("Docker run succeeded but the owned container could not be inspected".into());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn fixture_host_key(container: &str) -> Result<Ed25519PublicKey, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let key_args = [
-        "exec".to_owned(),
-        container.to_owned(),
-        "ssh-keygen".to_owned(),
-        "-y".to_owned(),
-        "-f".to_owned(),
-        "/etc/ssh/ssh_host_ed25519_key".to_owned(),
-    ];
-    loop {
-        let output = docker(&key_args)?;
-        if output.status.success() {
-            return ed25519_public_key(std::str::from_utf8(&output.stdout)?);
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "Docker OpenSSH fixture host key was unavailable within 15 seconds: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )
-            .into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn await_pinned_handshake(
-    port: u16,
-    host_key: Ed25519PublicKey,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut last_readiness_error = String::from("connection was refused");
-    loop {
-        let probe =
-            TcpStream::connect_timeout(&address, Duration::from_millis(250)).and_then(|stream| {
-                stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-                Ok(stream)
-            });
-        if let Ok(stream) = probe {
-            let mut mismatched_key = false;
-            match ClientConfig::new().connect(stream, |key| {
-                if *key == host_key {
-                    Ok(())
-                } else {
-                    mismatched_key = true;
-                    Err("server Ed25519 host key did not match the Docker-pinned key")
-                }
-            }) {
-                Ok(_transport) => break,
-                Err(error) if mismatched_key => return Err(error.into()),
-                Err(error) => last_readiness_error = error.to_string(),
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "Docker OpenSSH fixture did not complete a pinned SSH handshake within 15 seconds: {last_readiness_error}"
-                )
-                .into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Ok(())
 }
 
 fn ed25519_public_key(text: &str) -> Result<Ed25519PublicKey, Box<dyn std::error::Error>> {
@@ -605,8 +139,14 @@ fn ed25519_seed(key: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>> {
 /// How long a lane waits for a peer that has gone quiet before failing.
 const LANE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Start a throwaway `sshd` and complete a real public-key authentication.
-#[cfg(not(target_os = "linux"))]
+/// Start a throwaway loopback `sshd` and complete a real public-key
+/// authentication.
+///
+/// This native helper runs on Linux, macOS, and Windows alike, matching the
+/// loopback fixtures in `openssh_interop.rs`, `openssh_identities.rs`, and
+/// `e2e/tests/peers.rs`: `UsePAM no`, `StrictModes no`, and an explicit
+/// `AuthorizedKeysFile` let a non-root `sshd` accept public-key authentication
+/// and run `exec` commands cleanly.
 fn start_authenticated_server()
 -> Result<(OpenSshServer, ClientTransport<TcpStream>), Box<dyn std::error::Error>> {
     let directory = openssh_tools::temp_dir::TempDir::new("neotales-channels")
@@ -697,39 +237,6 @@ fn start_authenticated_server()
     }
 }
 
-/// Linux uses the repository's disposable Docker OpenSSH fixture; other hosts
-/// retain their existing locally spawned `sshd` setup above.
-#[cfg(target_os = "linux")]
-fn start_authenticated_server()
--> Result<(OpenSshServer, ClientTransport<TcpStream>), Box<dyn std::error::Error>> {
-    let directory =
-        openssh_tools::temp_dir::TempDir::new_in(&fixture_directory()?, "neotales-channels")
-            .map_err(|error| format!("could not create OpenSSH channel test directory: {error}"))?;
-    let user_key = directory.join("id_ed25519");
-    let generated = Command::new(openssh_tools::ssh_keygen()?)
-        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-        .arg(&user_key)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    if !generated.status.success() {
-        return Err("ssh-keygen could not create a temporary key".into());
-    }
-    let (docker, port, host_key) = docker_fixture(&user_key.with_extension("pub"))?;
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))?;
-    stream.set_read_timeout(Some(LANE_DEADLINE))?;
-    stream.set_write_timeout(Some(LANE_DEADLINE))?;
-    let transport = authenticated_transport(stream, &user_key, "channeltest", host_key)?;
-    Ok((
-        OpenSshServer {
-            _docker: docker,
-            _directory: directory,
-        },
-        transport,
-    ))
-}
-
 fn authenticated_transport(
     stream: TcpStream,
     user_key: &Path,
@@ -811,10 +318,10 @@ fn close_session(
 /// are decoded by hand rather than by this crate's parser, so the assertion is
 /// about the wire and not about the implementation under test.
 #[test]
-#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools or Docker skip"]
+#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools skip"]
 fn the_first_payload_after_authentication_is_the_hostkeys_global_request()
 -> Result<(), Box<dyn std::error::Error>> {
-    if !openssh_tools::e2e_enabled(false, true) {
+    if !openssh_tools::e2e_enabled(false, false) {
         return Ok(());
     }
     let (_server, transport) = start_authenticated_server()?;
@@ -855,10 +362,10 @@ fn the_first_payload_after_authentication_is_the_hostkeys_global_request()
 /// All of it is connection-level and has to be tolerated, or no channel can be
 /// opened at all.
 #[test]
-#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools or Docker skip"]
+#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools skip"]
 fn a_session_channel_opens_against_a_current_openssh_server()
 -> Result<(), Box<dyn std::error::Error>> {
-    if !openssh_tools::e2e_enabled(false, true) {
+    if !openssh_tools::e2e_enabled(false, false) {
         return Ok(());
     }
     let (_server, transport) = start_authenticated_server()?;
@@ -880,10 +387,10 @@ fn a_session_channel_opens_against_a_current_openssh_server()
 /// packet-cipher exercise in the client-to-server direction, and it interleaves
 /// them with a real channel open so the mid-stream case is covered.
 #[test]
-#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools or Docker skip"]
+#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools skip"]
 fn ignored_packets_around_a_real_channel_open_are_tolerated()
 -> Result<(), Box<dyn std::error::Error>> {
-    if !openssh_tools::e2e_enabled(false, true) {
+    if !openssh_tools::e2e_enabled(false, false) {
         return Ok(());
     }
     let (_server, mut transport) = start_authenticated_server()?;
@@ -910,11 +417,11 @@ fn ignored_packets_around_a_real_channel_open_are_tolerated()
 /// that is what makes this a parity check rather than a change detector, since a
 /// multiplexer that minted its own remote numbers would pass a weaker form.
 #[test]
-#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools or Docker skip"]
+#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools skip"]
 fn three_sequential_channels_and_a_fourth_after_a_close_all_work()
 -> Result<(), Box<dyn std::error::Error>> {
     const ROUNDS: usize = 4;
-    if !openssh_tools::e2e_enabled(false, true) {
+    if !openssh_tools::e2e_enabled(false, false) {
         return Ok(());
     }
     let (_server, transport) = start_authenticated_server()?;
@@ -974,11 +481,11 @@ fn three_sequential_channels_and_a_fourth_after_a_close_all_work()
 /// what the peer may still send us, and conflating the two is the mistake this
 /// lane exists to catch.
 #[test]
-#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools or Docker skip"]
+#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools skip"]
 fn a_channel_survives_our_close_until_the_peers_close_arrives()
 -> Result<(), Box<dyn std::error::Error>> {
     use neotales_ssh::session::{ClientSessions, SessionEvent};
-    if !openssh_tools::e2e_enabled(false, true) {
+    if !openssh_tools::e2e_enabled(false, false) {
         return Ok(());
     }
     let (_server, transport) = start_authenticated_server()?;
@@ -1082,10 +589,10 @@ fn a_channel_survives_our_close_until_the_peers_close_arrives()
 /// before the first. A peer is entitled to send them at any point, and a client
 /// that treats one as fatal is one a server can break.
 #[test]
-#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools or Docker skip"]
+#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools skip"]
 fn ignored_packets_between_two_channels_do_not_break_the_connection()
 -> Result<(), Box<dyn std::error::Error>> {
-    if !openssh_tools::e2e_enabled(false, true) {
+    if !openssh_tools::e2e_enabled(false, false) {
         return Ok(());
     }
     let (_server, transport) = start_authenticated_server()?;
@@ -1131,10 +638,10 @@ fn ignored_packets_between_two_channels_do_not_break_the_connection()
 /// requests RFC 4254 §6.10 defines as arriving after EOF, and both are
 /// delivered to the caller.
 #[test]
-#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools or Docker skip"]
+#[ignore = "live OpenSSH channel lane: NEOTALES_SSH_E2E=1; missing tools skip"]
 fn exit_status_after_peer_eof_is_delivered() -> Result<(), Box<dyn std::error::Error>> {
     use neotales_ssh::session::{ClientSessions, SessionEvent};
-    if !openssh_tools::e2e_enabled(false, true) {
+    if !openssh_tools::e2e_enabled(false, false) {
         return Ok(());
     }
     let (_server, transport) = start_authenticated_server()?;

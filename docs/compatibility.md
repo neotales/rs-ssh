@@ -173,9 +173,53 @@ live-peer evidence.
 
 ## Live and in-process evidence
 
+### Fresh Linux run — OpenSSH 10.6p2, Docker 29.10.1
+
+Recorded on Linux x86_64 against the system `OpenSSH_10.6p2, OpenSSL 4.1.1`
+and Docker `29.10.1`, with Rust `1.100.0`. The testcontainers peer is
+`lscr.io/linuxserver/openssh-server:latest@sha256:161e0b670b31d9539ca1718bc5943e981779331b4e1c9d32e8929d7652a1f22f`
+(see [`e2e/README.md`](../e2e/README.md) for the pinned digest and fixture
+lifecycle). These lanes are opt-in; without the gate they skip at runtime,
+and a skip is not evidence of interoperability:
+
+```sh
+# Opt-in real peers in the separate package (Docker required here).
+NEOTALES_SSH_E2E=1 NEOTALES_SSH_E2E_REQUIRE_DOCKER=1 cargo +1.100.0 test -p neotales-ssh-e2e --all-features
+# Opt-in native OpenSSH lanes in this package (needs sshd, ssh-keygen,
+# and on Unix ssh-agent and ssh-add).
+NEOTALES_SSH_E2E=1 cargo +1.100.0 test -p neotales-ssh --all-features -- --ignored
+```
+
+Results from that run:
+
+- `neotales-ssh-e2e` — **7 passed, 0 failed**: `native_openssh` and
+  `testcontainers_openssh` (pinned host-key acceptance/rejection and
+  authorized/unauthorized public-key authentication against the native
+  `sshd` and the digest-pinned container); `reverse_openssh_client_ed25519`
+  and `reverse_openssh_client_ecdsa` (system `ssh` client against this
+  crate's server, asserting stdout, stderr, and exit statuses 0 and 7);
+  `native_openssh_client_rekey` (client-initiated rekey with
+  `curve25519-sha256`, `curve25519-sha256@libssh.org`, and
+  `mlkem768x25519-sha256`, with `exec` before and after the rekey on the
+  same connection); `native_openssh_server_rekey_limit` (server-initiated
+  rekey under `RekeyLimit 64K`); and `native_openssh_delayed_compression`
+  (delayed `zlib@openssh.com` against a live `sshd`).
+- `neotales-ssh -- --ignored` — **22 passed, 0 failed** across the ignored
+  lanes in this package: `dh_group16` (2), `openssh_channels` (7),
+  `openssh_identities` (4), `openssh_interop` (5),
+  `openssh_server_sig_algs` (3), and `transfer_lifecycle` (1).
+
+The seven `openssh_channels` lanes in that count use the native loopback
+`sshd` helper on Linux, macOS, and Windows. The former Linux-only Docker
+fixture that pointed at a deleted monorepo path has been removed.
+
+### Historical runs at `765e715` — not re-run on this Linux host
+
 The table below is historical. It was recorded in the rust-libraries
 monorepo at commit `765e715`. This repository's pipeline did not produce
-those runs, and they do not cover mechanisms added after that commit.
+those runs, and they do not cover mechanisms added after that commit. The
+macOS and Windows rows were not re-run locally on this Linux host; the
+macOS and Windows lanes run on the GitHub Actions `ci.yml` runners.
 
 | Platform | OpenSSH peer | Live lanes |
 | --- | --- | --- |
@@ -183,36 +227,31 @@ those runs, and they do not cover mechanisms added after that commit.
 | macOS 13.7.8 x86_64 | OpenSSH 9.0p1 | 16 |
 | Windows Server 2025 x86_64 | Windows OpenSSH | 13 applicable |
 
-The Windows count excludes three Unix-agent lanes. The historical Windows
-runs cover direct ECDSA-key authentication. They do not cover the Windows
-named-pipe agent connector, which has no recorded native run here. The five
-packet and handshake lanes include AES-GCM, AES-CTR with encrypt-then-MAC,
-ChaCha20-Poly1305, and the ML-KEM hybrid key exchange. Seven channel lanes
-exercise real channel traffic. Identity lanes exercise ECDSA and Ed25519
-keys and, on Unix, a real `ssh-agent`.
+The historical Windows count excludes three Unix-agent lanes. The
+historical Windows runs cover direct ECDSA-key authentication. They do not
+cover the Windows named-pipe agent connector with a live `ssh-agent` pipe:
+that connector has unit and cross-platform path-validation tests
+(`tests/agent_pipe.rs`), and a live pipe run requires a Windows runner.
+The five historical packet and handshake lanes include AES-GCM, AES-CTR
+with encrypt-then-MAC, ChaCha20-Poly1305, and the ML-KEM hybrid key
+exchange. Seven historical channel lanes exercise real channel traffic.
+Identity lanes exercise ECDSA and Ed25519 keys and, on Unix, a real
+`ssh-agent`.
 
-Current live evidence comes from the unpublished `neotales-ssh-e2e` package.
-See [`e2e/README.md`](../e2e/README.md) for its peers, image digest, and
-fixture lifecycle. The 0.1.0 live run results will be recorded in this
-section when that run lands.
-
-```sh
-# Opt-in real peers in the separate package.
-NEOTALES_SSH_E2E=1 cargo test -p neotales-ssh-e2e
-# Opt-in native OpenSSH lanes in this package (needs sshd, ssh-keygen,
-# and on Unix ssh-agent and ssh-add).
-NEOTALES_SSH_E2E=1 cargo test -p neotales-ssh -- --ignored
-```
-
-Without the gate both lanes skip at runtime. A skip is not evidence of
-interoperability. Missing Docker skips the container peer locally. The
-lightweight tool-discovery tests stay in the normal run.
+Missing Docker skips the container peer locally unless
+`NEOTALES_SSH_E2E_REQUIRE_DOCKER=1` is set. The lightweight tool-discovery
+tests stay in the normal run.
 
 ## Not verified or not claimed
 
-- Reverse interoperability is not verified. No live test here shows a system
-  OpenSSH client connecting to this crate's server.
-- Compression against a live OpenSSH peer is not verified here.
+- Reverse interoperability and delayed compression are verified only by the
+  fresh Linux lanes listed above (`reverse_openssh_client_ed25519`,
+  `reverse_openssh_client_ecdsa`, and
+  `native_openssh_delayed_compression`); broader claims beyond those lanes
+  are not made here. Immediate `zlib` against a live OpenSSH peer is not
+  verified here.
+- The Windows named-pipe agent connector has no recorded live `ssh-agent`
+  pipe run here; it requires a Windows runner (see above).
 - Other SSH implementations and versions are not implied by the OpenSSH runs
   above.
 - Rooted filesystem adapters check canonical paths before opening on
