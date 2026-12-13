@@ -184,11 +184,11 @@ impl KeyExchange for Curve25519 {
         if !shared.was_contributory() {
             return Err(KexError::NonContributorySecret);
         }
-        let raw = shared.to_bytes();
-        if all_zero(&raw) {
+        let raw = Zeroizing::new(shared.to_bytes());
+        if all_zero(raw.as_slice()) {
             return Err(KexError::NonContributorySecret);
         }
-        SharedSecret::from_raw(&raw)
+        SharedSecret::from_raw(raw.as_slice())
     }
 }
 

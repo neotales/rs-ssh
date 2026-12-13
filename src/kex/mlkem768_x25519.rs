@@ -51,8 +51,8 @@ fn combined_secret(mlkem_secret: &[u8], x25519_secret: &[u8]) -> Result<SharedSe
     let mut material = Zeroizing::new(Vec::with_capacity(64));
     material.extend_from_slice(mlkem_secret);
     material.extend_from_slice(x25519_secret);
-    let digest: [u8; 32] = Sha256::digest(&*material).into();
-    SharedSecret::from_raw_string(&digest)
+    let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(&*material)));
+    SharedSecret::from_raw_string(digest.as_slice())
 }
 
 fn exchange_hash(
@@ -250,7 +250,7 @@ impl ServerKex {
         let mut encapsulation_randomness = Zeroizing::new([0_u8; 32]);
         getrandom::fill(encapsulation_randomness.as_mut())
             .map_err(|_error| KexError::EntropyFailure)?;
-        let randomness = ml_kem::B32::from(*encapsulation_randomness);
+        let randomness = Zeroizing::new(ml_kem::B32::from(*encapsulation_randomness));
         let (ciphertext, mlkem_secret) = ek.encapsulate_deterministic(&randomness);
         let mlkem_secret = Zeroizing::new(mlkem_secret);
         let server_x25519 = PublicKey::from(&x25519_secret);

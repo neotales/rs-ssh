@@ -69,9 +69,11 @@ impl EcdhP256 {
     pub(crate) fn from_private_bytes(private: [u8; 32]) -> Result<EphemeralKey, KexError> {
         // The parse both validates the scalar and produces the secret the
         // mechanism stores, so the validated bytes are never written down
-        // anywhere this crate then has to wipe.
-        let secret =
-            p256::SecretKey::from_slice(&private).map_err(|_error| KexError::InvalidPublicKey)?;
+        // anywhere this crate then has to wipe. The copied parameter is
+        // zeroized on return.
+        let private = Zeroizing::new(private);
+        let secret = p256::SecretKey::from_slice(private.as_slice())
+            .map_err(|_error| KexError::InvalidPublicKey)?;
         Ok(EphemeralKey::from_material(KEX_ECDH_SHA2_NISTP256, secret))
     }
 }
@@ -154,7 +156,7 @@ impl KeyExchange for EcdhP256 {
         // unlike `SecretKey` that copy has no destructor of its own, so it is
         // wrapped here rather than left on the stack.
         let scalar = Zeroizing::new(private.to_nonzero_scalar());
-        let shared = (peer.to_projective() * scalar.as_ref()).to_affine();
+        let shared = Zeroizing::new((peer.to_projective() * scalar.as_ref()).to_affine());
         if bool::from(shared.is_identity()) {
             return Err(KexError::NonContributorySecret);
         }

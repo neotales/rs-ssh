@@ -7,7 +7,7 @@ use crate::msg::kexinit::KexInit;
 use neotales_ssh::{Reader, Writer};
 use p384::elliptic_curve::{point::AffineCoordinates, sec1::ToSec1Point};
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) const P384: &str = "ecdh-sha2-nistp384";
 pub(crate) const P521: &str = "ecdh-sha2-nistp521";
@@ -557,6 +557,9 @@ pub(crate) fn derive(
             output.extend_from_slice(&block);
             input.truncate(prefix);
             input.extend_from_slice(&output);
+        }
+        if output.len() > length {
+            output[length..].zeroize();
         }
         output.truncate(length);
         Ok(output)

@@ -111,6 +111,35 @@ fn rekey_requires_sequence_headroom_before_it_starts() {
 }
 
 #[test]
+fn enabling_strict_kex_rejects_pre_kexinit_traffic_and_poisons_the_state() {
+    // A packet received before the peer's KEXINIT makes strict KEX impossible.
+    let mut received = SequenceState::new();
+    assert_eq!(received.commit_inbound(), Ok(0));
+    assert_eq!(
+        received.set_strict_kex(true),
+        Err(SequenceError::StrictViolation)
+    );
+    assert!(received.is_terminal());
+    assert_eq!(received.set_strict_kex(false), Err(SequenceError::Terminal));
+
+    // Sending exactly the initial KEXINIT is still valid strict KEX.
+    let mut kexinit_only = SequenceState::new();
+    assert_eq!(kexinit_only.commit_outbound(), Ok(0));
+    assert_eq!(kexinit_only.set_strict_kex(true), Ok(()));
+    assert!(kexinit_only.strict_kex());
+
+    // Sending anything beyond the initial KEXINIT also fails closed.
+    let mut sent_more = SequenceState::new();
+    assert_eq!(sent_more.commit_outbound(), Ok(0));
+    assert_eq!(sent_more.commit_outbound(), Ok(1));
+    assert_eq!(
+        sent_more.set_strict_kex(true),
+        Err(SequenceError::StrictViolation)
+    );
+    assert!(sent_more.is_terminal());
+}
+
+#[test]
 fn strict_initial_kex_has_the_required_order_and_resets_once() {
     let mut state = SequenceState::with_strict_kex(true);
 

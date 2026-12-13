@@ -316,18 +316,29 @@ impl CompositeSigner {
     /// Builds an `ssh-mldsa87-p384` signer from a 32-byte ML-DSA-87 seed and a
     /// big-endian 48-byte P-384 scalar, wiping inputs.
     ///
+    /// Both secret inputs are zeroized on every return path, including when the
+    /// P-384 scalar is invalid.
+    ///
     /// # Errors
     /// Returns [`HostKeyError::InvalidPublicKey`] if the P-384 scalar is zero or >= group order.
     pub fn from_mldsa87_p384_secrets(
         mldsa_seed: &mut [u8; 32],
         p384_scalar: &mut [u8; P384_SCALAR_LEN],
     ) -> Result<Self, HostKeyError> {
+        let result = Self::build_mldsa87_p384(mldsa_seed, p384_scalar);
+        mldsa_seed.zeroize();
+        p384_scalar.zeroize();
+        result
+    }
+
+    fn build_mldsa87_p384(
+        mldsa_seed: &[u8; 32],
+        p384_scalar: &[u8; P384_SCALAR_LEN],
+    ) -> Result<Self, HostKeyError> {
         let p384 = P384SigningKey::from_slice(p384_scalar.as_slice())
             .map_err(|_| HostKeyError::InvalidPublicKey)?;
-        p384_scalar.zeroize();
 
         let mldsa_seed_copy = Zeroizing::new(ml_dsa::Seed::from(*mldsa_seed));
-        mldsa_seed.zeroize();
         let mldsa = ExpandedSigningKey::<MlDsa87>::from_seed(&mldsa_seed_copy);
 
         let p384_point = p384.verifying_key().to_sec1_point(false);
@@ -454,8 +465,11 @@ fn validate_public_field(
             let _ = validate_mldsa_vk::<MlDsa44>(mldsa_bytes)?;
             let ed_arr = <[u8; ED25519_KEY_LEN]>::try_from(ed_bytes)
                 .map_err(|_| HostKeyError::InvalidFieldLength)?;
-            let _ = Ed25519VerifyingKey::from_bytes(&ed_arr)
+            let ed_vk = Ed25519VerifyingKey::from_bytes(&ed_arr)
                 .map_err(|_| HostKeyError::InvalidPublicKey)?;
+            if ed_vk.is_weak() {
+                return Err(HostKeyError::InvalidPublicKey);
+            }
             Ok(())
         }
         CompositeAlgorithm::MlDsa87P384 => {
@@ -504,6 +518,9 @@ fn verify_mldsa44_ed25519(
         <[u8; ED25519_KEY_LEN]>::try_from(ed_pub).map_err(|_| HostKeyError::InvalidPublicKey)?;
     let ed_vk =
         Ed25519VerifyingKey::from_bytes(&ed_pk_arr).map_err(|_| HostKeyError::InvalidPublicKey)?;
+    if ed_vk.is_weak() {
+        return Err(HostKeyError::InvalidPublicKey);
+    }
     let ed_sig_arr = <[u8; ED25519_SIG_LEN]>::try_from(ed_sig_bytes)
         .map_err(|_| HostKeyError::InvalidSignature)?;
     let ed_sig = ed25519_dalek::Signature::from_bytes(&ed_sig_arr);
@@ -587,6 +604,36 @@ fn read_positive_scalar<const N: usize>(reader: &mut Reader<'_>) -> Result<[u8; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mldsa87_p384_invalid_scalar_wipes_both_secrets() {
+        let mut mldsa_seed = [0x5a; 32];
+        let mut p384_scalar = [0_u8; P384_SCALAR_LEN];
+        assert!(
+            CompositeSigner::from_mldsa87_p384_secrets(&mut mldsa_seed, &mut p384_scalar).is_err()
+        );
+        assert_eq!(mldsa_seed, [0_u8; 32]);
+        assert_eq!(p384_scalar, [0_u8; P384_SCALAR_LEN]);
+    }
+
+    #[test]
+    fn composite_public_field_rejects_a_weak_ed25519_component() {
+        let signer = CompositeSigner::generate(CompositeAlgorithm::MlDsa44Ed25519)
+            .expect("generate composite key");
+        let mut public_field = signer.public_key().public_field().to_vec();
+        let mut identity = [0_u8; ED25519_KEY_LEN];
+        identity[0] = 1;
+        let start = public_field.len() - ED25519_KEY_LEN;
+        public_field[start..].copy_from_slice(&identity);
+        assert_eq!(
+            CompositePublicKey::from_public_field(
+                CompositeAlgorithm::MlDsa44Ed25519,
+                &public_field
+            )
+            .err(),
+            Some(HostKeyError::InvalidPublicKey)
+        );
+    }
 
     #[test]
     fn mldsa44_ed25519_round_trip_and_half_tampering_reject() {

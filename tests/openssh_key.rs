@@ -161,19 +161,19 @@ fn rsa_component_limits_apply_to_plaintext_and_encrypted_containers() -> Result<
 }
 
 #[test]
-fn rsa_component_limit_accepts_boundary_and_refuses_one_more_byte() -> Result<(), Box<dyn Error>> {
-    // Structurally consistent small factors exercise the parser's limit, not
-    // cryptographic strength; the normal RSA round-trip test uses real primes.
+fn rsa_component_limit_refuses_more_than_1024_bytes() -> Result<(), Box<dyn Error>> {
+    // A structurally consistent fixture needs real RSA components now that
+    // private-key validation is complete. This test only exercises the
+    // pre-arithmetic wire-size bound, so the payload is synthetic and must be
+    // rejected once a component exceeds 1024 bytes.
     for encrypted in [false, true] {
-        let fixture = synthetic_rsa_fixture(Some(2), None, 1024, encrypted)?;
-        let mut passphrase = PASSPHRASE.to_vec();
-        assert!(parse_openssh_private_key(&fixture, &mut passphrase).is_ok());
         let fixture = synthetic_rsa_fixture(Some(2), None, 1025, encrypted)?;
         let mut passphrase = PASSPHRASE.to_vec();
         assert_eq!(
             parse_openssh_private_key(&fixture, &mut passphrase).err(),
             Some(OpenSshKeyError::InvalidPrivateKey)
         );
+        assert!(passphrase.iter().all(|byte| *byte == 0));
     }
     Ok(())
 }
@@ -351,6 +351,125 @@ fn accepts_a_valid_ecdsa_scalar_with_its_canonical_short_mpint_encoding()
     assert_eq!(parsed.ecdsa_secret(), Some(&scalar));
     assert_eq!(parsed.public_blob(), public_blob);
     Ok(())
+}
+
+#[test]
+fn rsa_private_key_crt_components_are_fully_validated() -> Result<(), Box<dyn Error>> {
+    use rsa::traits::PrivateKeyParts;
+
+    let key = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        2048,
+    )?;
+    let d = key.d().to_be_bytes_trimmed_vartime();
+    let iqmp = key
+        .crt_coefficient()
+        .ok_or("missing CRT coefficient")?
+        .to_be_bytes_trimmed_vartime();
+    let p = key.primes()[0].as_ref().to_be_bytes_trimmed_vartime();
+    let q = key.primes()[1].as_ref().to_be_bytes_trimmed_vartime();
+
+    let valid = rsa_private_container(&key, &d, &iqmp, &p, &q)?;
+    let mut passphrase = Vec::new();
+    let parsed = parse_openssh_private_key(&valid, &mut passphrase)?;
+    assert!(parsed.rsa_components().is_some());
+    let mut passphrase = Vec::new();
+    let imported = neotales_ssh::private_key::import_openssh(&valid, &mut passphrase)?;
+    assert_eq!(imported.public_key_blob()?, rsa_public_blob_for(&key)?);
+
+    let signer = neotales_ssh::rsa_hostkey::RsaHostSigner::from_private_key(key.clone())?;
+    let signature = signer.sign_sha256(b"exchange-hash")?;
+    neotales_ssh::rsa_hostkey::verify_host_key_signature(
+        signer.public_key(),
+        &signature,
+        b"exchange-hash",
+    )?;
+
+    let mut corrupted_d = d.to_vec();
+    *corrupted_d.last_mut().ok_or("empty d")? ^= 1;
+    assert_eq!(
+        rsa_parse_error(&rsa_private_container(&key, &corrupted_d, &iqmp, &p, &q)?),
+        Some(OpenSshKeyError::InvalidPrivateKey)
+    );
+
+    let mut corrupted_iqmp = iqmp.to_vec();
+    corrupted_iqmp[0] ^= 1;
+    assert_eq!(
+        rsa_parse_error(&rsa_private_container(&key, &d, &corrupted_iqmp, &p, &q)?),
+        Some(OpenSshKeyError::InvalidPrivateKey)
+    );
+
+    assert_eq!(
+        rsa_parse_error(&rsa_private_container(&key, &d, &iqmp, &[1], &q)?),
+        Some(OpenSshKeyError::InvalidPrivateKey)
+    );
+
+    let small = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?;
+    let small_d = small.d().to_be_bytes_trimmed_vartime();
+    let small_iqmp = small
+        .crt_coefficient()
+        .ok_or("missing CRT coefficient")?
+        .to_be_bytes_trimmed_vartime();
+    let small_p = small.primes()[0].as_ref().to_be_bytes_trimmed_vartime();
+    let small_q = small.primes()[1].as_ref().to_be_bytes_trimmed_vartime();
+    assert_eq!(
+        rsa_parse_error(&rsa_private_container(
+            &small,
+            &small_d,
+            &small_iqmp,
+            &small_p,
+            &small_q
+        )?),
+        Some(OpenSshKeyError::InvalidPrivateKey)
+    );
+    Ok(())
+}
+
+fn rsa_public_blob_for(key: &rsa::PrivateKey) -> Result<Vec<u8>, Box<dyn Error>> {
+    use rsa::traits::PublicKeyParts;
+    let mut public = Writer::new();
+    public.write_string("ssh-rsa")?;
+    positive_mpint(&mut public, &key.e_bytes())?;
+    positive_mpint(&mut public, &key.n_bytes())?;
+    Ok(public.into_bytes())
+}
+
+fn rsa_private_container(
+    key: &rsa::PrivateKey,
+    d: &[u8],
+    iqmp: &[u8],
+    p: &[u8],
+    q: &[u8],
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    use rsa::traits::PublicKeyParts;
+    let mut private = Writer::new();
+    private.write_u32(17);
+    private.write_u32(17);
+    private.write_string("ssh-rsa")?;
+    positive_mpint(&mut private, &key.n_bytes())?;
+    positive_mpint(&mut private, &key.e_bytes())?;
+    positive_mpint(&mut private, d)?;
+    positive_mpint(&mut private, iqmp)?;
+    positive_mpint(&mut private, p)?;
+    positive_mpint(&mut private, q)?;
+    private.write_string(COMMENT)?;
+    let section = pad_private_section(private.into_bytes(), NONE_BLOCK_SIZE);
+    container(
+        b"none",
+        b"none",
+        &[],
+        1,
+        &rsa_public_blob_for(key)?,
+        &section,
+    )
+}
+
+fn rsa_parse_error(fixture: &[u8]) -> Option<OpenSshKeyError> {
+    let mut passphrase = Vec::new();
+    parse_openssh_private_key(fixture, &mut passphrase).err()
 }
 
 fn plaintext_fixture(seed: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error>> {

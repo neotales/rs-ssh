@@ -21,6 +21,15 @@ use sha2::Digest;
 /// The RFC 4253 RSA public-key blob type.
 pub const SSH_RSA: &str = "ssh-rsa";
 
+/// The smallest RSA modulus this module accepts, in bits.
+///
+/// `SEC-C2` of the security audit: a 1024-bit modulus is below the modern
+/// minimum and is not accepted for host-key verification or signing.
+pub const MIN_RSA_MODULUS_BITS: usize = 2048;
+
+/// The largest RSA modulus this module accepts, in bits.
+pub const MAX_RSA_MODULUS_BITS: usize = 8192;
+
 /// The RSA signature algorithm using SHA-256.
 pub const SSH_RSA_SHA2_256: &str = "rsa-sha2-256";
 
@@ -218,8 +227,12 @@ impl RsaPublicKey {
             return Err(RsaHostKeyError::InvalidPublicKey);
         }
 
-        let key = rsa::PublicKey::new(rsa_uint_from_be(modulus)?, rsa_uint_from_be(exponent)?)
-            .map_err(|_error| RsaHostKeyError::InvalidPublicKey)?;
+        let key = rsa::PublicKey::new_with_size_limits(
+            rsa_uint_from_be(modulus)?,
+            rsa_uint_from_be(exponent)?,
+            MIN_RSA_MODULUS_BITS..=MAX_RSA_MODULUS_BITS,
+        )
+        .map_err(|_error| RsaHostKeyError::InvalidPublicKey)?;
         Ok(Self {
             key,
             blob: blob.to_vec(),
@@ -234,8 +247,12 @@ impl RsaPublicKey {
     /// form a valid RSA public key or cannot be encoded in the SSH wire
     /// format.
     pub fn from_public_key(key: &rsa::PublicKey) -> Result<Self, RsaHostKeyError> {
-        let key = rsa::PublicKey::new(key.n().as_ref().clone(), key.e().clone())
-            .map_err(|_error| RsaHostKeyError::InvalidPublicKey)?;
+        let key = rsa::PublicKey::new_with_size_limits(
+            key.n().as_ref().clone(),
+            key.e().clone(),
+            MIN_RSA_MODULUS_BITS..=MAX_RSA_MODULUS_BITS,
+        )
+        .map_err(|_error| RsaHostKeyError::InvalidPublicKey)?;
         let blob = encode_public_blob(&key)?;
         Ok(Self { key, blob })
     }
@@ -337,6 +354,7 @@ impl RsaHostSigner {
         A: TryInto<RsaHostKeyAlgorithm>,
     {
         let algorithm = parse_algorithm(algorithm)?;
+        check_modulus_size(key.n().as_ref())?;
         let public_key = RsaPublicKey::from_public_key(&key.to_public_key())?;
         Ok(Self {
             key,
@@ -730,6 +748,16 @@ where
 
 fn is_positive_mpint(value: &[u8]) -> bool {
     value.first().is_some_and(|byte| byte & 0x80 == 0)
+}
+
+fn check_modulus_size(modulus: &rsa::BoxedUint) -> Result<(), RsaHostKeyError> {
+    let bits = usize::try_from(modulus.bit_width_vartime())
+        .map_err(|_| RsaHostKeyError::InvalidPublicKey)?;
+    if (MIN_RSA_MODULUS_BITS..=MAX_RSA_MODULUS_BITS).contains(&bits) {
+        Ok(())
+    } else {
+        Err(RsaHostKeyError::InvalidPublicKey)
+    }
 }
 
 fn encode_positive_mpint(writer: &mut Writer, value: &[u8]) -> Result<(), WireError> {

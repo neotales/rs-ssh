@@ -2090,16 +2090,29 @@ impl SequenceState {
 
     /// Changes the strict-mode decision before the initial KEX completes.
     ///
+    /// When enabling strict mode, OpenSSH `PROTOCOL` section 1.9 requires
+    /// `SSH_MSG_KEXINIT` to be the first packet in each direction.  A state
+    /// that has already received any packet, or has sent more than its own
+    /// initial `SSH_MSG_KEXINIT`, therefore fails closed with
+    /// [`SequenceError::StrictViolation`] and becomes terminal.
+    ///
     /// # Errors
     ///
-    /// Returns [`SequenceError::Terminal`] after a terminal transition and
-    /// [`SequenceError::InvalidState`] after the initial KEX is established.
+    /// Returns [`SequenceError::StrictViolation`] when strict mode is enabled
+    /// after a pre-`KEXINIT` packet, [`SequenceError::Terminal`] after a
+    /// terminal transition, and [`SequenceError::InvalidState`] after the
+    /// initial KEX is established.
     pub(crate) fn set_strict_kex(&mut self, strict_kex: bool) -> Result<(), SequenceError> {
         if self.policy.is_terminal() || self.rekey_policy.is_terminal() {
             return Err(SequenceError::Terminal);
         }
         if self.policy.is_established() {
             return Err(SequenceError::InvalidState);
+        }
+        if strict_kex && (self.inbound != 0 || self.outbound > 1) {
+            self.policy.mark_terminal();
+            self.rekey_policy.mark_terminal();
+            return Err(SequenceError::StrictViolation);
         }
         self.rekey_policy.set_strict_kex(strict_kex)?;
         self.policy.set_strict_kex(strict_kex)

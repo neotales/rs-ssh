@@ -413,3 +413,63 @@ fn private_tiny_reserved_eighth_can_release_or_convert_without_draining() {
     assert_eq!(client.inbound_sequence(), sequence);
     assert_eq!(peer.output.borrow().len(), 1);
 }
+
+#[cfg(feature = "legacy-algorithms")]
+#[test]
+fn cbc_eam_invalid_length_and_bad_mac_fail_identically_and_poison() {
+    let suite = PacketSuite::new_with_legacy("aes128-cbc", Some("hmac-sha1"), true)
+        .expect("CBC encrypt-and-MAC suite");
+    let material = || PacketKeyMaterial::hmac(&[0x11; 16], &[0x22; 16], &[0x33; 20]);
+    let mut sender = PacketProtector::new(suite, material()).expect("sender");
+    let mut receiver = PacketProtector::new(suite, material()).expect("receiver");
+    let payload = b"cbc-oracle";
+    let padding = random_padding(payload.len(), suite).expect("padding");
+    let packet = sender.seal(0, payload, &padding).expect("seal");
+
+    // Find a first-block corruption whose decrypted length is invalid. The
+    // length probe does not consume cipher state, so it is safe to search.
+    let mut forged = packet.clone();
+    let mut found = false;
+    'search: for index in 0..16 {
+        for value in 0..=u8::MAX {
+            forged[index] = value;
+            if let Ok(length) = receiver.decrypt_length(0, &forged[..16])
+                && validate_eam_packet_length(suite, usize::try_from(length).unwrap()).is_err()
+            {
+                found = true;
+                break 'search;
+            }
+        }
+    }
+    assert!(found, "expected to find an invalid-length first block");
+
+    let mut input = Cursor::new(forged);
+    let mut buffer = ProtectedReadBuffer::default();
+    let length_error = read_protected_packet_buffered(&mut input, &mut buffer, &mut receiver, 0)
+        .expect_err("invalid length must fail");
+    assert!(matches!(
+        length_error,
+        TransportError::PacketProtection(PacketProtectionError::AuthenticationFailed)
+    ));
+
+    // The oracle failure is terminal for the key context.
+    let mut empty = Cursor::new(Vec::new());
+    assert!(matches!(
+        read_protected_packet_buffered(&mut empty, &mut buffer, &mut receiver, 0),
+        Err(TransportError::InvalidMessage)
+    ));
+
+    // The same uniform error as a MAC failure.
+    let mut bad_mac_receiver = PacketProtector::new(suite, material()).expect("receiver");
+    let mut bad_mac = packet;
+    *bad_mac.last_mut().expect("tag") ^= 1;
+    let mut input = Cursor::new(bad_mac);
+    let mut buffer = ProtectedReadBuffer::default();
+    let mac_error =
+        read_protected_packet_buffered(&mut input, &mut buffer, &mut bad_mac_receiver, 0)
+            .expect_err("bad MAC must fail");
+    assert!(matches!(
+        mac_error,
+        TransportError::PacketProtection(PacketProtectionError::AuthenticationFailed)
+    ));
+}

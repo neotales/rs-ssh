@@ -88,6 +88,49 @@ fn security_key_callback_receives_openssh_framing_and_denies_bad_inputs() {
 }
 
 #[test]
+fn rejects_negative_ecdsa_scalars_and_weak_ed25519_keys() {
+    // A negative r mpint must be rejected, not sign-stripped and accepted.
+    let (key, _) = fixture(security_key::ECDSA);
+    let mut sig = Writer::new();
+    sig.write_string(security_key::ECDSA).unwrap();
+    let mut parts = Writer::new();
+    parts.write_string(&[0x80, 1]).unwrap();
+    parts.write_string(&[1]).unwrap();
+    sig.write_string(parts.as_bytes()).unwrap();
+    sig.write_byte(1);
+    sig.write_uint32(42);
+    let verifier = SecurityKeyVerifier::new(|_| true);
+    assert!(
+        verifier
+            .verify(security_key::ECDSA, &key, sig.as_bytes(), b"message")
+            .is_err()
+    );
+
+    // The identity Ed25519 point is small-order; it must be rejected at parse.
+    let mut weak = Writer::new();
+    weak.write_string(security_key::ED25519).unwrap();
+    let mut identity = [0_u8; 32];
+    identity[0] = 1;
+    weak.write_string(&identity).unwrap();
+    weak.write_string("ssh:test").unwrap();
+    let mut weak_sig = Writer::new();
+    weak_sig.write_string(security_key::ED25519).unwrap();
+    weak_sig.write_string(&[9; 64]).unwrap();
+    weak_sig.write_byte(1);
+    weak_sig.write_uint32(42);
+    assert!(
+        verifier
+            .verify(
+                security_key::ED25519,
+                weak.as_bytes(),
+                weak_sig.as_bytes(),
+                b"message"
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn security_key_proposals_require_explicit_callback() {
     let default = ClientConfig::new();
     for name in [security_key::ED25519, security_key::ECDSA] {

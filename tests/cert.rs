@@ -406,18 +406,23 @@ fn rsa_certificate_verifies_and_rejects_tampering_and_sha1_name() -> Result<(), 
 
 #[test]
 fn rsa_certificate_below_2048_bits_is_rejected_by_default() -> Result<(), Box<dyn Error>> {
-    let signer = rsa_signer(1024)?;
-    let ca_blob = signer.public_key_blob()?;
-    let exponent = signer
-        .public_key()
-        .exponent()
-        .to_be_bytes_trimmed_vartime()
-        .into_vec();
-    let modulus = signer
-        .public_key()
-        .modulus()
-        .to_be_bytes_trimmed_vartime()
-        .into_vec();
+    use rsa::traits::PublicKeyParts as _;
+    use sha2::Digest as _;
+
+    // Build the 1024-bit fixture with the raw RSA type: the crate's host-key
+    // boundary intentionally refuses a modulus below 2048 bits, but the
+    // certificate verifier's own legacy policy is what this test exercises.
+    let key = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?;
+    let exponent = key.e().to_be_bytes_trimmed_vartime().into_vec();
+    let modulus = key.n().to_be_bytes_trimmed_vartime().into_vec();
+    let mut ca_writer = Writer::new();
+    ca_writer.write_string("ssh-rsa")?;
+    write_positive_mpint(&mut ca_writer, &exponent)?;
+    write_positive_mpint(&mut ca_writer, &modulus)?;
+    let ca_blob = ca_writer.into_bytes();
     let fixture = make_signed_fixture(
         SSH_RSA_CERT_V01,
         &ca_blob,
@@ -427,9 +432,15 @@ fn rsa_certificate_below_2048_bits_is_rejected_by_default() -> Result<(), Box<dy
             Ok(())
         },
         |prefix| {
-            signer
-                .sign_sha256(prefix)
-                .map_err(|error| Box::new(error) as Box<dyn Error>)
+            let digest = sha2::Sha256::digest(prefix);
+            let raw = key.sign(
+                rsa::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+                digest.as_slice(),
+            )?;
+            let mut writer = Writer::new();
+            writer.write_string("rsa-sha2-256")?;
+            writer.write_string(&raw)?;
+            Ok(writer.into_bytes())
         },
     )?;
 

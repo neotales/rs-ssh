@@ -61,7 +61,7 @@ fn legacy_opt_in_completes_host_signature_packets_and_rekey()
 -> Result<(), Box<dyn std::error::Error>> {
     let key = rsa::PrivateKey::new(
         &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
-        1024,
+        2048,
     )?;
     let expected = RsaHostSigner::from_private_key(key.clone())?.public_key_blob()?;
     for (kex, cipher, mac) in [
@@ -228,7 +228,7 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
     let ed = Ed25519Signer::from_seed(&mut [7; 32]);
     let rsa = RsaHostSigner::from_private_key(rsa::PrivateKey::new(
         &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
-        1024,
+        2048,
     )?)?;
     let ecdsa = EcdsaSigner::from_private_bytes([3; 32])?;
     let expected = [

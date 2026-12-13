@@ -80,7 +80,7 @@ impl SecurityKeyVerifier {
         } else {
             let mut parts = Reader::new(signature);
             for _ in 0..2 {
-                let scalar = parts.read_mpint_magnitude()?;
+                let scalar = read_positive_magnitude(&mut parts)?;
                 if scalar.is_empty() || scalar.len() > 32 {
                     return Err(HostKeyError::InvalidSignature);
                 }
@@ -112,6 +112,25 @@ impl SecurityKeyVerifier {
     }
 }
 
+fn read_positive_magnitude<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], HostKeyError> {
+    let value = reader.read_mpint()?;
+    let first = *value.first().ok_or(HostKeyError::InvalidSignature)?;
+    // A set high bit means the mpint is negative; ECDSA scalars must be
+    // positive. Do not silently strip the sign.
+    if first & 0x80 != 0 {
+        return Err(HostKeyError::InvalidSignature);
+    }
+    let magnitude = if value.len() > 1 && first == 0 {
+        value.get(1..).ok_or(HostKeyError::InvalidSignature)?
+    } else {
+        value
+    };
+    if magnitude.is_empty() || magnitude.iter().all(|byte| *byte == 0) {
+        return Err(HostKeyError::InvalidSignature);
+    }
+    Ok(magnitude)
+}
+
 pub(crate) fn parse_key<'a>(
     algorithm: &str,
     blob: &'a [u8],
@@ -127,8 +146,11 @@ pub(crate) fn parse_key<'a>(
     if algorithm == ED25519 {
         let bytes =
             <&[u8; 32]>::try_from(public_key).map_err(|_| HostKeyError::InvalidPublicKey)?;
-        ed25519_dalek::VerifyingKey::from_bytes(bytes)
+        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(bytes)
             .map_err(|_| HostKeyError::InvalidPublicKey)?;
+        if verifying_key.is_weak() {
+            return Err(HostKeyError::InvalidPublicKey);
+        }
     } else if public_key.len() != 65
         || public_key[0] != 4
         || p256::PublicKey::from_sec1_bytes(public_key).is_err()

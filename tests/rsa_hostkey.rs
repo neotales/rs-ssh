@@ -76,7 +76,7 @@ fn fixed_key_signs_and_verifies_both_sha2_algorithms() -> Result<(), Box<dyn std
     assert_eq!(public_key.to_blob()?, public_blob);
     assert_eq!(RsaPublicKey::algorithm(), SSH_RSA);
     assert_eq!(RsaPublicKey::key_type(), SSH_RSA);
-    assert_eq!(public_key.size(), 128);
+    assert_eq!(public_key.size(), 256);
     assert_eq!(
         RsaPublicKey::from_public_key(public_key.public_key())?,
         public_key
@@ -308,8 +308,8 @@ fn signer_and_errors_redact_private_material() -> Result<(), Box<dyn std::error:
     let display = signer.to_string();
     assert!(debug.contains("RsaHostSigner"));
     assert!(display.contains("RsaHostSigner"));
-    assert!(!debug.contains("fd2e217a"));
-    assert!(!display.contains("fd2e217a"));
+    assert!(!debug.contains("d24c0565"));
+    assert!(!display.contains("d24c0565"));
     assert!(!debug.contains("private"));
     assert!(!display.contains("private"));
 
@@ -321,8 +321,8 @@ fn signer_and_errors_redact_private_material() -> Result<(), Box<dyn std::error:
         RsaHostKeyError::VerifierPanicked,
     ] {
         let text = error.to_string();
-        assert!(!text.contains("fd2e217a"));
-        assert!(!text.contains("ccd0ae1c"));
+        assert!(!text.contains("d24c0565"));
+        assert!(!text.contains("c5a4612d"));
     }
     let _: HostKeyError = RsaHostKeyError::UnsupportedAlgorithm;
     let _: RsaSignatureAlgorithm = RsaHostKeyAlgorithm::Sha512;
@@ -335,12 +335,48 @@ fn signer_and_errors_redact_private_material() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+#[test]
+fn rejects_a_1024_bit_rsa_modulus_for_blobs_and_signers() -> Result<(), Box<dyn std::error::Error>>
+{
+    use rsa::traits::PublicKeyParts;
+    let key = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?;
+    let mut blob = Writer::new();
+    blob.write_string(SSH_RSA)?;
+    write_positive_mpint(&mut blob, &key.e_bytes())?;
+    write_positive_mpint(&mut blob, &key.n_bytes())?;
+    assert_eq!(
+        RsaPublicKey::from_blob(blob.as_bytes()),
+        Err(RsaHostKeyError::InvalidPublicKey)
+    );
+    assert_eq!(
+        RsaHostSigner::from_private_key(key).err(),
+        Some(RsaHostKeyError::InvalidPublicKey)
+    );
+    Ok(())
+}
+
+fn write_positive_mpint(
+    writer: &mut Writer,
+    value: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut encoded = Vec::with_capacity(value.len() + 1);
+    if value.first().is_some_and(|byte| byte & 0x80 != 0) {
+        encoded.push(0);
+    }
+    encoded.extend_from_slice(value);
+    writer.write_mpint(&encoded)?;
+    Ok(())
+}
+
 fn fixed_signer() -> Result<RsaHostSigner, Box<dyn std::error::Error>> {
     let p = rsa::BoxedUint::from_be_slice_vartime(&hex_bytes(
-        "00fd2e217a58d0fda766b6ae4f3a088b0a081c18e7a5b5035466a87c5926a8b90c2d8b18e3eecb91b4bb4f749dc528599446b26df51910cb43917234486a28cf07",
+        "d24c056584b3704b580f25f0347933a52cc76f509b3f36f5afa54daaca82e211592a338185cc96ba6db6bd2ae1f38a3b1ac786ac6737069a58b0ab599837e76ca89942547ab291b066b11c613b54c1d72a758f0e6c45e3a2241a2d294ff7d22257d4d1dfb40cd97b5becb4abc3fd10171096e8c0512a66a760a259f67c2e8797",
     )?);
     let q = rsa::BoxedUint::from_be_slice_vartime(&hex_bytes(
-        "00ccd0ae1cdb32ec05fe6e7a3704f8661e301147571d4fffedf49f676f47bfab1aa197f8fe01bee547c2aee05775b708c5c2dfad737d294571068e126be5536f71",
+        "c5a4612d255d5760d8e8406284027eaedd640054e613604f4a7c4da36b1e2171122ab3ed3815cd276fc7123b1aafdef9cbbf8a44298ab941e88a3768416b975db0f493cf014c7080cabff725fdd243f53941d5bc24dccb069dde1298c0caadd5bfa62659764c7515793fa16ff1b7fd6d7a4d5d8628d6485680dba9c0ca9e89b7",
     )?);
     Ok(RsaHostSigner::from_p_q(
         p,
@@ -351,10 +387,10 @@ fn fixed_signer() -> Result<RsaHostSigner, Box<dyn std::error::Error>> {
 
 fn fixed_rsa_private_key() -> Result<rsa::PrivateKey, Box<dyn std::error::Error>> {
     let p = rsa::BoxedUint::from_be_slice_vartime(&hex_bytes(
-        "00fd2e217a58d0fda766b6ae4f3a088b0a081c18e7a5b5035466a87c5926a8b90c2d8b18e3eecb91b4bb4f749dc528599446b26df51910cb43917234486a28cf07",
+        "d24c056584b3704b580f25f0347933a52cc76f509b3f36f5afa54daaca82e211592a338185cc96ba6db6bd2ae1f38a3b1ac786ac6737069a58b0ab599837e76ca89942547ab291b066b11c613b54c1d72a758f0e6c45e3a2241a2d294ff7d22257d4d1dfb40cd97b5becb4abc3fd10171096e8c0512a66a760a259f67c2e8797",
     )?);
     let q = rsa::BoxedUint::from_be_slice_vartime(&hex_bytes(
-        "00ccd0ae1cdb32ec05fe6e7a3704f8661e301147571d4fffedf49f676f47bfab1aa197f8fe01bee547c2aee05775b708c5c2dfad737d294571068e126be5536f71",
+        "c5a4612d255d5760d8e8406284027eaedd640054e613604f4a7c4da36b1e2171122ab3ed3815cd276fc7123b1aafdef9cbbf8a44298ab941e88a3768416b975db0f493cf014c7080cabff725fdd243f53941d5bc24dccb069dde1298c0caadd5bfa62659764c7515793fa16ff1b7fd6d7a4d5d8628d6485680dba9c0ca9e89b7",
     )?);
     Ok(rsa::PrivateKey::from_p_q(
         p,
@@ -365,10 +401,10 @@ fn fixed_rsa_private_key() -> Result<rsa::PrivateKey, Box<dyn std::error::Error>
 
 fn alternate_signer() -> Result<RsaHostSigner, Box<dyn std::error::Error>> {
     let p = rsa::BoxedUint::from_be_slice_vartime(&hex_bytes(
-        "fd2e217a58d0fda766b6ae4f3a088b0a081c18e7a5b5035466a87c5926a8b90c2d8b18e3eecb91b4bb4f749dc528599446b26df51910cb43917234486a28cf2b",
+        "e249d806c3d75e4937695be24de7c9dbb1d3f6463835bfb071f19629472d6bbe696f86dbf319fcb932845fa8394e81faa8b76fc876fb941693ea445659c39bdce2c465e26d92c16cbf10edcc1488341e3b8a5f76a5e119ee29c7ef68023b910927fb4b4c70e76a297a6604cddc27d159321db17ed2ea45d840c495bd4cbf7a3d",
     )?);
     let q = rsa::BoxedUint::from_be_slice_vartime(&hex_bytes(
-        "ccd0ae1cdb32ec05fe6e7a3704f8661e301147571d4fffedf49f676f47bfab1aa197f8fe01bee547c2aee05775b708c5c2dfad737d294571068e126be553707d",
+        "dfbdf3f64a0b2a0c30433dcb0d3d78fcbf8244de4d1b2d570539b791a3f4e426f3a18615d12909c730c0e7911fdb377e4e17a51a738213965f8a9e7089dfb3910119b26335d7c2ca0ad613153884d07947052a9c4071e37261dc2ef9efdce73e127ef9bfaa8093b7ccab61d4244a51b731be2f4b045680d9dba0d7d2e26194c3",
     )?);
     Ok(RsaHostSigner::from_p_q(
         p,

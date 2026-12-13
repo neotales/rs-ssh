@@ -1552,6 +1552,39 @@ fn server_initial_kex_rejects_application_data_and_strict_ignores()
 }
 
 #[test]
+fn server_strict_kex_rejects_ignorable_packets_before_kexinit()
+-> Result<(), Box<dyn std::error::Error>> {
+    for injected in [vec![2, 0, 0, 0, 0], vec![4, 0, 0, 0, 0, 0, 0]] {
+        let mut client_kexinit = ClientConfig::new().kexinit().clone();
+        client_kexinit.kex_algorithms = vec![
+            CURVE25519_SHA256.to_owned(),
+            KEX_STRICT_C_V00_OPENSSH.to_owned(),
+        ];
+        client_kexinit.cookie = [23; 16];
+        let mechanism = Curve25519::standard();
+        let ephemeral = mechanism.generate_ephemeral()?;
+        let init = mechanism.encode_init_message(&ephemeral)?;
+        let mut input = b"SSH-2.0-neotales-ssh_0.1\r\n".to_vec();
+        for payload in [injected, client_kexinit.encode()?, init, vec![21]] {
+            input.extend_from_slice(&build_packet_default(&payload, |padding| {
+                padding.fill(0xa5);
+            })?);
+        }
+        let mut stream = BlockingStream {
+            input: Cursor::new(input),
+            output: Vec::new(),
+        };
+        assert!(matches!(
+            ServerConfig::new(signer(60)).connect(&mut stream),
+            Err(HandshakeError::Transport(TransportError::Sequence(
+                sequence::SequenceError::StrictViolation
+            )))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn server_initiated_rekey_survives_in_flight_client_data_end_to_end()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::net::{TcpListener, TcpStream};
@@ -2509,6 +2542,9 @@ fn complete_raw_initial_with_gates<'a>(
     };
     let client_kexinit = proposal(KEX_MLKEM768X25519_SHA256, AES128_CTR, HMAC_SHA2_256, strict);
     let client_kexinit_payload = client_kexinit.encode()?;
+    // The strict decision must be installed before the peer's KEXINIT is
+    // recorded, matching the production handshake ordering.
+    peer.sequence.set_strict_kex(strict)?;
     peer.send_plain(&client_kexinit_payload, 20)?;
     let server_kexinit_payload = peer.receive_plain()?;
     let server_kexinit = KexInit::decode(&server_kexinit_payload)?;
@@ -2517,7 +2553,6 @@ fn complete_raw_initial_with_gates<'a>(
             .kex_algorithms
             .contains(&KEX_MLKEM768X25519_SHA256.to_owned())
     );
-    peer.sequence.set_strict_kex(strict)?;
     let context = KexContext::new(
         &client_version,
         &server_version,

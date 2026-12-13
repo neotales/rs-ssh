@@ -1104,18 +1104,24 @@ pub(crate) fn derive_key_sha512(
     first.update(exchange_hash);
     first.update([letter.as_byte()]);
     first.update(session_id);
-    let mut output = Vec::with_capacity(output_length);
-    output.extend_from_slice(&first.finalize());
+    let capacity = output_length.div_ceil(64) * 64;
+    let mut output = Zeroizing::new(Vec::with_capacity(capacity));
+    let digest = Zeroizing::new(<[u8; 64]>::from(first.finalize()));
+    output.extend_from_slice(digest.as_slice());
 
     while output.len() < output_length {
         let mut next = Sha512::new();
         next.update(shared_secret.as_bytes());
         next.update(exchange_hash);
         next.update(&output);
-        output.extend_from_slice(&next.finalize());
+        let digest = Zeroizing::new(<[u8; 64]>::from(next.finalize()));
+        output.extend_from_slice(digest.as_slice());
+    }
+    if output.len() > output_length {
+        output[output_length..].zeroize();
     }
     output.truncate(output_length);
-    Ok(output)
+    Ok(std::mem::take(&mut *output))
 }
 
 /// Derives all RFC 4253 letters `A` through `F` using SHA-512.

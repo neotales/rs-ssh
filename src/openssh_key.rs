@@ -6,7 +6,8 @@
 //! containers so that a caller can pass them to the existing signers without
 //! making another unprotected copy.
 //! RSA public and private component magnitudes are limited to 1024 bytes
-//! (8192 bits) each, before integer conversion and validation arithmetic.
+//! (8192 bits) each, before integer conversion and validation arithmetic, and
+//! the RSA modulus must be at least 2048 bits.
 
 #![allow(clippy::module_name_repetitions)]
 
@@ -51,6 +52,10 @@ const DERIVED_KEY_LENGTH: usize = 48;
 // Each RSA component is limited before any BigUint conversion or arithmetic.
 // One additional wire byte may be needed for a positive mpint's sign.
 const MAX_RSA_COMPONENT_BYTES: usize = 1024;
+// SEC-C2: the RSA modulus must be at least 2048 bits and at most 8192 bits,
+// matching the public-key boundary in `rsa_hostkey`.
+const MIN_RSA_MODULUS_BITS: usize = 2048;
+const MAX_RSA_MODULUS_BITS: usize = 8192;
 
 /// A safe error produced while parsing an OpenSSH private-key file.
 ///
@@ -230,8 +235,8 @@ impl OpenSshPrivateKey {
     /// Returns [`OpenSshKeyError`] for an invalid container, unsupported
     /// cipher or KDF, a wrong passphrase, malformed private fields, invalid
     /// padding, or mismatched public and private key components. RSA component
-    /// magnitudes above 8192 bits are rejected as
-    /// [`OpenSshKeyError::InvalidPublicKey`] or
+    /// magnitudes above 8192 bits, and RSA private moduli below 2048 bits, are
+    /// rejected as [`OpenSshKeyError::InvalidPublicKey`] or
     /// [`OpenSshKeyError::InvalidPrivateKey`] before RSA arithmetic. An
     /// encrypted header whose bcrypt work exceeds the default budget is
     /// rejected as [`OpenSshKeyError::KdfWorkLimitExceeded`], never reported as
@@ -377,8 +382,9 @@ pub type OpenSSHPrivateKey = OpenSshPrivateKey;
 /// Returns [`OpenSshKeyError`] when the container is malformed, uses an
 /// unsupported cipher or KDF, has a mismatched check integer, contains an
 /// unsupported key type, has invalid padding, or has inconsistent public and
-/// private key components. RSA components larger than 8192 bits are rejected
-/// as invalid public or private key data. An encrypted header above the KDF
+/// private key components. RSA components larger than 8192 bits, and RSA
+/// private keys whose modulus is below 2048 bits, are rejected as invalid
+/// public or private key data. An encrypted header above the KDF
 /// work budget is rejected as [`OpenSshKeyError::KdfWorkLimitExceeded`].
 pub fn parse_openssh_private_key(
     bytes: &[u8],
@@ -949,23 +955,53 @@ fn parse_rsa_private(
 ) -> Result<ParsedPrivate, OpenSshKeyError> {
     let n_bytes = read_positive_rsa_mpint(reader)?;
     let e_bytes = read_positive_rsa_mpint(reader)?;
-    let _private_exponent = read_positive_rsa_mpint(reader)?;
-    let _coefficient = read_positive_rsa_mpint(reader)?;
+    let d_bytes = read_positive_rsa_mpint(reader)?;
+    let coefficient_bytes = read_positive_rsa_mpint(reader)?;
     let p_bytes = read_positive_rsa_mpint(reader)?;
     let q_bytes = read_positive_rsa_mpint(reader)?;
 
-    let n = Zeroizing::new(rsa_uint_from_be(n_bytes)?);
-    let e = Zeroizing::new(rsa_uint_from_be(e_bytes)?);
-    let p = Zeroizing::new(rsa_uint_from_be(p_bytes)?);
-    let q = Zeroizing::new(rsa_uint_from_be(q_bytes)?);
-    let product = Zeroizing::new(p.concatenating_mul(&*q));
-    if p == q || *product != *n {
+    let modulus = Zeroizing::new(rsa_uint_from_be(n_bytes)?);
+    let public_exponent = Zeroizing::new(rsa_uint_from_be(e_bytes)?);
+    let private_exponent = Zeroizing::new(rsa_uint_from_be(d_bytes)?);
+    let coefficient = Zeroizing::new(rsa_uint_from_be(coefficient_bytes)?);
+    let prime_p = Zeroizing::new(rsa_uint_from_be(p_bytes)?);
+    let prime_q = Zeroizing::new(rsa_uint_from_be(q_bytes)?);
+
+    // SEC-C2: a 1024-bit modulus is below the accepted floor. Apply the same
+    // bounds as the public-key boundary before any private-key arithmetic.
+    let modulus_bits = usize::try_from(modulus.bit_width_vartime())
+        .map_err(|_| OpenSshKeyError::InvalidPrivateKey)?;
+    if !(MIN_RSA_MODULUS_BITS..=MAX_RSA_MODULUS_BITS).contains(&modulus_bits) {
+        return Err(OpenSshKeyError::InvalidPrivateKey);
+    }
+
+    let product = Zeroizing::new(prime_p.concatenating_mul(&*prime_q));
+    if prime_p == prime_q || *product != *modulus {
+        return Err(OpenSshKeyError::InvalidPrivateKey);
+    }
+
+    // SEC-C7: validate the full private key, including `d` and the CRT
+    // coefficient, instead of discarding them. `from_components` checks that
+    // p*q == n, that both factors are odd and greater than one, and that
+    // e*d == 1 mod p-1 and mod q-1.
+    let validated = rsa::PrivateKey::from_components(
+        (*modulus).clone(),
+        (*public_exponent).clone(),
+        (*private_exponent).clone(),
+        vec![(*prime_p).clone(), (*prime_q).clone()],
+    )
+    .map_err(|_| OpenSshKeyError::InvalidPrivateKey)?;
+    let expected_coefficient = validated
+        .crt_coefficient()
+        .ok_or(OpenSshKeyError::InvalidPrivateKey)?;
+    // OpenSSH stores `iqmp = q^-1 mod p`, which is the CRT coefficient.
+    if expected_coefficient != *coefficient {
         return Err(OpenSshKeyError::InvalidPrivateKey);
     }
 
     let outer_n = rsa_uint_from_be(outer_n)?;
     let outer_e = rsa_uint_from_be(outer_e)?;
-    if outer_n != *n || outer_e != *e {
+    if outer_n != *modulus || outer_e != *public_exponent {
         return Err(OpenSshKeyError::PublicKeyMismatch);
     }
 

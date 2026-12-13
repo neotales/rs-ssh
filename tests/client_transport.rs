@@ -118,6 +118,30 @@ fn strict_handshake_retains_session_id_and_exchanges_protected_payloads()
 }
 
 #[test]
+fn strict_handshake_rejects_ignorable_packets_before_kexinit()
+-> Result<(), Box<dyn std::error::Error>> {
+    for injected in [&[2, 0, 0, 0, 0][..], &[4, 0, 0, 0, 0, 0, 0][..]] {
+        let proposal = proposal(
+            CURVE25519_SHA256,
+            AES128_CTR,
+            AES128_CTR,
+            HMAC_SHA2_256,
+            HMAC_SHA2_256,
+            true,
+        );
+        let (peer, config) =
+            peer_with_pre_kexinit_ignorable(proposal, CURVE25519_SHA256, 61, injected)?;
+        assert!(matches!(
+            config.connect(peer.client_stream.clone(), |_key| Ok::<(), Infallible>(())),
+            Err(HandshakeError::Transport(TransportError::Sequence(
+                sequence::SequenceError::StrictViolation
+            )))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn every_supported_kex_and_packet_suite_derives_valid_directional_material()
 -> Result<(), Box<dyn std::error::Error>> {
     let variants = [
@@ -1683,6 +1707,52 @@ fn custom_peer_and_config(
     let initial = state
         .borrow_mut()
         .initial_server_bytes(pre_banner, raw_kexinit)?;
+    server_to_client.borrow_mut().extend(initial);
+
+    let responder_state = Rc::clone(&state);
+    let responder: Responder = Rc::new(RefCell::new(move |client_bytes: Vec<u8>| {
+        responder_state.borrow_mut().drive(&client_bytes)
+    }));
+    let client_stream = Stream {
+        input: server_to_client,
+        output: Rc::clone(&client_to_server),
+        responder: Some(responder),
+    };
+    let peer = TestPeer {
+        client_stream,
+        stream,
+        state,
+        client_to_server,
+    };
+    Ok((peer, ClientConfig::new()))
+}
+
+fn peer_with_pre_kexinit_ignorable(
+    proposal: KexInit,
+    kex: &str,
+    seed: u8,
+    injected: &[u8],
+) -> Result<(TestPeer, ClientConfig), String> {
+    let (_initial_client_stream, stream, client_to_server, server_to_client) =
+        duplex_pair_with_queues();
+    let mechanism: Box<dyn KeyExchange> = match kex {
+        CURVE25519_SHA256 => Box::new(Curve25519::standard()),
+        CURVE25519_SHA256_LIBSSH => Box::new(Curve25519::libssh()),
+        ECDH_SHA2_NISTP256 => Box::new(EcdhP256::new()),
+        _ => return Err("test requested an unsupported KEX mechanism".to_owned()),
+    };
+    let state = Rc::new(RefCell::new(PeerState::new(
+        proposal, mechanism, seed, false,
+    )?));
+    let initial = {
+        let mut state = state.borrow_mut();
+        let mut bytes = SERVER_VERSION.as_bytes().to_vec();
+        bytes.extend_from_slice(b"\r\n");
+        bytes.extend_from_slice(&state.record_plain_outbound(injected)?);
+        let payload = state.proposal.encode().map_err(|error| error.to_string())?;
+        bytes.extend_from_slice(&state.record_plain_outbound(&payload)?);
+        bytes
+    };
     server_to_client.borrow_mut().extend(initial);
 
     let responder_state = Rc::clone(&state);

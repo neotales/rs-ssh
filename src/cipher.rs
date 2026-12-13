@@ -42,6 +42,10 @@ const HMAC_SHA2_512_ETM_OPENSSH_NAME: &str = "hmac-sha2-512-etm@openssh.com";
 const GCM_IV_SIZE: usize = 12;
 const GCM_TAG_SIZE: usize = 16;
 const GCM_NONCE_SIZE: usize = 12;
+/// The NIST SP 800-38D per-key bound on protected plaintext bytes: 2^36.
+const GCM_MAX_BYTES: u64 = 1_u64 << 36;
+/// The NIST SP 800-38D per-key bound on authenticated-encryption invocations: 2^32.
+const GCM_MAX_PACKETS: u64 = 1_u64 << 32;
 /// Width of the invocation counter within an AES-GCM nonce, in octets.
 ///
 /// Measured against OpenSSL rather than assumed: the counter is the trailing
@@ -677,6 +681,8 @@ struct GcmState {
     cipher: GcmCipher,
     iv: Zeroizing<[u8; GCM_IV_SIZE]>,
     packets_processed: Option<u64>,
+    /// Protected plaintext bytes across all invocations in this key context.
+    bytes_processed: u64,
 }
 
 struct ChachaState {
@@ -756,6 +762,7 @@ impl ProtectorState {
                 cipher: GcmCipher::new(suite.cipher, &material.encryption_key)?,
                 iv: Zeroizing::new(iv),
                 packets_processed: Some(0),
+                bytes_processed: 0,
             }))
         } else {
             let integrity = suite
@@ -916,6 +923,36 @@ impl PacketProtector {
     #[must_use]
     pub(crate) const fn suite(&self) -> PacketSuite {
         self.suite
+    }
+
+    /// Reports whether this suite is a CBC cipher with encrypt-and-MAC.
+    ///
+    /// That combination is the one affected by CVE-2008-5161, where a
+    /// decrypted packet length is checked before the MAC and leaks plaintext
+    /// through an error-timing oracle.
+    #[cfg(feature = "legacy-algorithms")]
+    #[must_use]
+    #[allow(dead_code)] // Used by the transport; the cipher-only test harness has no reader.
+    pub(crate) const fn is_cbc_eam(&self) -> bool {
+        match &self.state {
+            ProtectorState::Legacy(state) => !state.integrity.encrypt_then_mac(),
+            _ => false,
+        }
+    }
+
+    /// Performs a real MAC over drained bytes and discards the result.
+    ///
+    /// The invalid-length mitigation drains a bounded amount of ciphertext and
+    /// then runs this so the failure costs the same authenticator work as a
+    /// normal MAC failure.
+    #[cfg(feature = "legacy-algorithms")]
+    #[allow(dead_code)] // Used by the transport; the cipher-only test harness has no reader.
+    pub(crate) fn absorb_invalid_cbc_eam(&self, sequence: u32, data: &[u8]) {
+        if let ProtectorState::Legacy(state) = &self.state
+            && !state.integrity.encrypt_then_mac()
+        {
+            let _ = calculate_mac(state.integrity, &state.integrity_key, sequence, &[data]);
+        }
     }
 
     /// Decrypts only an encrypted four-byte packet length field.
@@ -1192,13 +1229,21 @@ impl PacketProtector {
                 }
             }
             ProtectorState::Gcm(state) => {
+                let protected_bytes = u64::try_from(clear_packet.as_slice().len())
+                    .map_err(|_error| PacketProtectionError::LimitExceeded)?;
                 let (length, body) = clear_packet.as_mut_slice().split_at_mut(4);
                 let packets_processed = state
                     .packets_processed
                     .ok_or(PacketProtectionError::CounterExhausted)?;
+                if packets_processed >= GCM_MAX_PACKETS
+                    || state.bytes_processed.saturating_add(protected_bytes) > GCM_MAX_BYTES
+                {
+                    return Err(PacketProtectionError::CounterExhausted);
+                }
                 let tag = encrypt_gcm(&state.cipher, &state.iv, packets_processed, length, body)?;
                 clear_packet.extend(tag.as_slice());
                 state.packets_processed = packets_processed.checked_add(1);
+                state.bytes_processed = state.bytes_processed.saturating_add(protected_bytes);
             }
             ProtectorState::Chacha(_) => {
                 return Err(PacketProtectionError::InvalidPacket);
@@ -1762,6 +1807,13 @@ fn open_gcm(
     let packets_processed = state
         .packets_processed
         .ok_or(PacketProtectionError::CounterExhausted)?;
+    let protected_bytes = u64::try_from(packet.body.len() + 4)
+        .map_err(|_error| PacketProtectionError::LimitExceeded)?;
+    if packets_processed >= GCM_MAX_PACKETS
+        || state.bytes_processed.saturating_add(protected_bytes) > GCM_MAX_BYTES
+    {
+        return Err(PacketProtectionError::CounterExhausted);
+    }
     let mut body = Zeroizing::new(Vec::from(packet.body));
     decrypt_gcm(
         &state.cipher,
@@ -1778,6 +1830,7 @@ fn open_gcm(
     let payload = extract_body_payload(&body, content_size)?;
     let payload = decompress_if_selected(payload, compression)?;
     state.packets_processed = packets_processed.checked_add(1);
+    state.bytes_processed = state.bytes_processed.saturating_add(protected_bytes);
     Ok(payload)
 }
 
@@ -2242,4 +2295,58 @@ fn gcm_nonce(
         .ok_or(PacketProtectionError::InvalidKeyMaterial)?
         .copy_from_slice(&advanced.to_be_bytes());
     Ok(nonce)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gcm_protector() -> PacketProtector {
+        let suite =
+            PacketSuite::new(AES128_GCM_OPENSSH_NAME, None).expect("AES-GCM suite is supported");
+        PacketProtector::new(
+            suite,
+            PacketKeyMaterial::gcm(&[0x11; GCM_IV_SIZE], &[0x22; 16]),
+        )
+        .expect("GCM key material")
+    }
+
+    fn gcm_padding(payload_len: usize) -> Vec<u8> {
+        let suite = PacketSuite::new(AES128_GCM_OPENSSH_NAME, None).unwrap();
+        PacketAlignment::for_suite(suite)
+            .padding_pattern(payload_len, &[0xa5])
+            .expect("valid GCM padding")
+    }
+
+    #[test]
+    fn gcm_packet_limit_fails_closed() {
+        let mut protector = gcm_protector();
+        if let ProtectorState::Gcm(state) = &mut protector.state {
+            state.packets_processed = Some(GCM_MAX_PACKETS);
+        }
+        assert_eq!(
+            protector.seal(0, b"payload", &gcm_padding(7)),
+            Err(PacketProtectionError::CounterExhausted)
+        );
+    }
+
+    #[test]
+    fn gcm_byte_limit_fails_closed_for_open_and_seal() {
+        let mut protector = gcm_protector();
+        let padding = gcm_padding(7);
+        let packet = protector
+            .seal(0, b"payload", &padding)
+            .expect("first packet is below the limit");
+        if let ProtectorState::Gcm(state) = &mut protector.state {
+            state.bytes_processed = GCM_MAX_BYTES;
+        }
+        assert_eq!(
+            protector.open(0, &packet),
+            Err(PacketProtectionError::CounterExhausted)
+        );
+        assert_eq!(
+            protector.seal(1, b"payload", &padding),
+            Err(PacketProtectionError::CounterExhausted)
+        );
+    }
 }

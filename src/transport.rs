@@ -266,6 +266,7 @@ pub(crate) struct ProtectedReadBuffer {
     expected_length: Option<usize>,
     suite: Option<PacketSuite>,
     sequence: Option<u32>,
+    poisoned: bool,
 }
 
 /// A sealed protected packet retained while its stream write is incomplete.
@@ -464,6 +465,9 @@ impl ProtectedReadBuffer {
         protector: &PacketProtector,
         sequence: u32,
     ) -> Result<(), TransportError> {
+        if self.poisoned {
+            return Err(TransportError::InvalidMessage);
+        }
         let suite = protector.suite();
         match (self.suite, self.sequence) {
             (None, None) => {
@@ -517,6 +521,15 @@ impl ProtectedReadBuffer {
         self.expected_length = None;
         self.suite = None;
         self.sequence = None;
+    }
+
+    /// Clears the buffered packet and makes every later read fail.
+    ///
+    /// Used by the invalid-length oracle mitigation, whose failure is terminal
+    /// for the key context.
+    fn poison(&mut self) {
+        self.clear();
+        self.poisoned = true;
     }
 
     fn take_payload(&mut self, payload: Vec<u8>) -> Vec<u8> {
@@ -665,6 +678,15 @@ fn read_eam_packet_buffered(
                     .map_err(|_error| PacketProtectionError::LimitExceeded)?;
             validate_eam_packet_length(protector.suite(), packet_length)
         })();
+        #[cfg(feature = "legacy-algorithms")]
+        if expected.is_err() && protector.is_cbc_eam() {
+            // CVE-2008-5161: a CBC encrypt-and-MAC packet whose decrypted
+            // length is invalid must not fail faster than a bad MAC. Drain a
+            // bounded, length-independent amount, run the MAC, and return the
+            // same uniform error a MAC failure produces.
+            drain_invalid_cbc_eam_packet(stream, buffer, protector, sequence);
+            return Err(PacketProtectionError::AuthenticationFailed.into());
+        }
         buffer.set_expected_from(expected)?;
     }
     let expected_length = buffer
@@ -672,6 +694,36 @@ fn read_eam_packet_buffered(
         .ok_or(TransportError::InvalidMessage)?;
     buffer.fill_to(stream, expected_length)?;
     buffer.open_packet(protector, sequence)
+}
+
+/// Drains a bounded, length-independent amount and runs a dummy MAC.
+///
+/// This implements the OpenSSH mitigation for CVE-2008-5161. The amount read
+/// is fixed by [`MAX_PACKET_CONTENT`] rather than by the attacker-supplied
+/// decrypted length, and an end of stream simply shortens the drain instead of
+/// producing a distinct error.
+#[cfg(feature = "legacy-algorithms")]
+fn drain_invalid_cbc_eam_packet(
+    stream: &mut impl Read,
+    buffer: &mut ProtectedReadBuffer,
+    protector: &PacketProtector,
+    sequence: u32,
+) {
+    let buffered = buffer.filled.min(buffer.bytes.len());
+    let mut material = Vec::with_capacity(buffered.saturating_add(4096).min(MAX_PACKET_CONTENT));
+    material.extend_from_slice(&buffer.bytes[..buffered]);
+    let mut scratch = [0_u8; 4096];
+    while material.len() < MAX_PACKET_CONTENT {
+        let want = (MAX_PACKET_CONTENT - material.len()).min(scratch.len());
+        match stream.read(&mut scratch[..want]) {
+            Ok(0) => break,
+            Ok(count) => material.extend_from_slice(&scratch[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    protector.absorb_invalid_cbc_eam(sequence, &material);
+    buffer.poison();
 }
 
 fn protected_packet_wire_length(
