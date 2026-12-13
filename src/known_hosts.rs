@@ -6,12 +6,66 @@
 //! decisions.  Certificate validation is outside this module: a
 //! certificate-authority result means that the offered blob exactly matched a
 //! stored CA entry, not that a certificate was verified.
+//!
+//! # Decision table
+//!
+//! [`KnownHosts::check`] (and the free function [`check`]) classifies an offered
+//! host, port, and key blob. The first applicable row below wins.
+//!
+//! | Rank | Condition | [`KnownHostsStatus`] |
+//! | ---: | --- | --- |
+//! | 1 | A `@revoked` entry matches the host and the offered blob exactly | `Revoked` |
+//! | 2 | A plain entry matches the host and the offered blob exactly | `Trusted` |
+//! | 3 | A `@cert-authority` entry matches the host and the offered blob exactly | `CertificateAuthority` |
+//! | 4 | A plain entry matches the host, whatever the blob | `Changed` |
+//! | 5 | Nothing above applies | `NotFound` |
+//!
+//! `Revoked` outranks every other row, so a revoked key is never accepted.
+//! `CertificateAuthority` is not trust for a raw host key: it only reports that
+//! the offered blob equals a stored CA entry. Never treat it as `Trusted`.
+//!
+//! A key matches an entry only when the whole blob is byte-identical *and* the
+//! algorithm named inside the blob equals the algorithm written on the line.
+//!
+//! ## Host patterns
+//!
+//! - A line's host field is a comma-separated list. The line matches when at
+//!   least one positive pattern matches and no negated (`!pattern`) pattern
+//!   matches. Negation therefore excludes that one line only; it never
+//!   suppresses another line's positive match.
+//! - Plain patterns match ASCII case-insensitively, mirroring OpenSSH's
+//!   `match_hostname`. `*` matches any run of characters (including none) and
+//!   `?` matches exactly one character.
+//! - A `|1|salt|digest` hashed entry matches when the HMAC-SHA1 of the exact
+//!   host token bytes under `salt` equals `digest`. Hashed entries compare the
+//!   bytes as supplied, without case folding, so a caller must hash the same
+//!   spelling that will later be checked.
+//! - Hosts use the bare name on port 22 and `[host]:port` otherwise; see
+//!   [`format_host_token`] and [`try_host_token`].
+//! - With the `hashed-known-hosts` feature disabled, parsing a document that
+//!   contains a `|1|` token fails with
+//!   [`KnownHostsError::UnsupportedHashedHost`], and so does appending one. A
+//!   lookup never reports "not found" for an entry it could not evaluate.
+//!
+//! # Input limits
+//!
+//! [`KnownHosts::parse`] and [`KnownHosts::from_path`] enforce the documented
+//! defaults in [`KnownHostsLimits`] — [`DEFAULT_MAX_KNOWN_HOSTS_BYTES`],
+//! [`DEFAULT_MAX_KNOWN_HOSTS_ENTRIES`], and [`DEFAULT_MAX_PATTERNS_PER_LINE`] —
+//! and fail closed with [`KnownHostsError::LimitExceeded`].
+//! [`KnownHosts::parse_with_limits`] and [`KnownHosts::from_path_with_limits`]
+//! accept an explicit override. [`KnownHosts::from_path`] reads at most one
+//! byte past the configured byte limit, so an oversized file is refused without
+//! being loaded whole.
 
 #![allow(clippy::doc_markdown, dead_code)]
+// The crate root still carries a temporary module-level `allow` for these
+// pedantic lints. This module satisfies them, so it opts back in here.
+#![warn(clippy::missing_errors_doc, clippy::must_use_candidate)]
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -34,6 +88,25 @@ pub const REVOKED_MARKER: &str = "@revoked";
 /// The marker for a trusted certificate-authority key.
 pub const CERTIFICATE_AUTHORITY_MARKER: &str = "@cert-authority";
 
+/// The default maximum known-hosts document size, in bytes (4 MiB).
+///
+/// [`KnownHosts::parse`] and [`KnownHosts::from_path`] reject a larger document
+/// with [`KnownHostsError::LimitExceeded`]; pass [`KnownHostsLimits`] through
+/// [`KnownHosts::parse_with_limits`] or [`KnownHosts::from_path_with_limits`] to
+/// override it.
+pub const DEFAULT_MAX_KNOWN_HOSTS_BYTES: usize = 4 * 1024 * 1024;
+
+/// The default maximum number of entries in one known-hosts document.
+///
+/// Comment and blank lines do not count. Exceeding it is
+/// [`KnownHostsError::LimitExceeded`].
+pub const DEFAULT_MAX_KNOWN_HOSTS_ENTRIES: usize = 32_768;
+
+/// The default maximum number of comma-separated host patterns on one line.
+///
+/// Exceeding it is [`KnownHostsError::LimitExceeded`].
+pub const DEFAULT_MAX_PATTERNS_PER_LINE: usize = 256;
+
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 #[cfg(feature = "hashed-known-hosts")]
@@ -44,6 +117,7 @@ const HMAC_SHA1_OUTPUT_LENGTH: usize = 20;
 /// Error values intentionally do not contain line contents, key bytes, or
 /// other attacker-controlled payloads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum KnownHostsError {
     /// A non-comment line did not contain the required fields.
     MalformedLine,
@@ -72,6 +146,11 @@ pub enum KnownHostsError {
     InvalidHashSaltLength,
     /// The operating system did not provide random bytes.
     EntropyFailure,
+    /// A known-hosts document exceeded a configured [`KnownHostsLimits`] bound:
+    /// its byte length, its entry count, or its patterns on one line.
+    LimitExceeded,
+    /// A file read through [`KnownHosts::from_path`] was not valid UTF-8.
+    InvalidUtf8,
     /// An output file operation failed.
     Io(std::io::ErrorKind),
 }
@@ -94,6 +173,10 @@ impl fmt::Display for KnownHostsError {
                 formatter.write_str("known_hosts hash salt must be 20 bytes")
             }
             Self::EntropyFailure => formatter.write_str("known_hosts entropy source failed"),
+            Self::LimitExceeded => {
+                formatter.write_str("known_hosts input exceeds a configured limit")
+            }
+            Self::InvalidUtf8 => formatter.write_str("known_hosts file is not valid UTF-8"),
             Self::Io(_) => formatter.write_str("known_hosts output operation failed"),
         }
     }
@@ -101,18 +184,13 @@ impl fmt::Display for KnownHostsError {
 
 impl std::error::Error for KnownHostsError {}
 
-/// A compatibility name for [`KnownHostsError`].
-pub type Error = KnownHostsError;
-
-/// A compatibility name for [`KnownHostsError`].
-pub type ParseError = KnownHostsError;
-
 /// The result of looking up an offered key in a known-hosts file.
 ///
 /// `CertificateAuthority` is deliberately distinct from `Trusted`: this
 /// module does not verify certificates and never turns a CA match into trust
-/// for a raw host key.
+/// for a raw host key. See the module-level decision table for precedence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum KnownHostsStatus {
     /// An explicitly matching key is revoked.
     Revoked,
@@ -142,14 +220,9 @@ impl KnownHostsStatus {
     }
 }
 
-/// A compatibility name for [`KnownHostsStatus`].
-pub type KnownHostStatus = KnownHostsStatus;
-
-/// A compatibility name for [`KnownHostsStatus`].
-pub type SshKnownHostStatus = KnownHostsStatus;
-
 /// The optional marker written at the beginning of a known-hosts line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum KnownHostsMarker {
     /// Write an ordinary, unmarked host-key entry.
     None,
@@ -179,21 +252,15 @@ impl KnownHostsMarker {
     }
 }
 
-/// A compatibility name for [`KnownHostsMarker`].
-pub type KnownHostMarker = KnownHostsMarker;
-
-/// A short compatibility name for [`KnownHostsMarker`].
-pub type Marker = KnownHostsMarker;
-
-/// A compatibility name for [`KnownHostsMarker`].
-pub type AppendMarker = KnownHostsMarker;
-
 /// One explicit line to write through [`append`] or [`format_append_entry`].
 ///
 /// `host_patterns` contains individual patterns; the writer joins them with
 /// commas.  When `hash_hosts` is true, every pattern must be a concrete host
 /// token and is replaced with a freshly salted OpenSSH `|1|` token.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `Debug` prints the marker, the hashing flag, the pattern count, and the key
+/// length.  It never prints the patterns or the key bytes.
+#[derive(Clone, Eq, PartialEq)]
 pub struct AppendEntry {
     /// The individual host names or patterns to write.
     pub host_patterns: Vec<String>,
@@ -205,8 +272,17 @@ pub struct AppendEntry {
     pub hash_hosts: bool,
 }
 
-/// A compatibility name for [`AppendEntry`].
-pub type KnownHostsAppendEntry = AppendEntry;
+impl fmt::Debug for AppendEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AppendEntry")
+            .field("marker", &self.marker)
+            .field("hash_hosts", &self.hash_hosts)
+            .field("host_patterns", &self.host_patterns.len())
+            .field("key_blob_len", &self.key_blob.len())
+            .finish()
+    }
+}
 
 impl AppendEntry {
     /// Creates an append description from individual host patterns.
@@ -381,17 +457,70 @@ fn pattern_is_negated(pattern: &HostPattern) -> bool {
     }
 }
 
+/// The input bounds enforced while parsing a known-hosts document.
+///
+/// [`KnownHosts::parse`] and [`KnownHosts::from_path`] use [`Default`], which is
+/// [`DEFAULT_MAX_KNOWN_HOSTS_BYTES`], [`DEFAULT_MAX_KNOWN_HOSTS_ENTRIES`], and
+/// [`DEFAULT_MAX_PATTERNS_PER_LINE`]. Pass an explicit set through
+/// [`KnownHosts::parse_with_limits`] or [`KnownHosts::from_path_with_limits`] to
+/// accept larger or tighter inputs. A bound is a fail-closed ceiling: exceeding
+/// it is [`KnownHostsError::LimitExceeded`], never a truncation.
+///
+/// There is no "unlimited" value. A caller that wants a different ceiling must
+/// choose a finite number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KnownHostsLimits {
+    /// The maximum accepted document size in bytes.
+    pub bytes: usize,
+    /// The maximum accepted number of non-comment entries.
+    pub entries: usize,
+    /// The maximum accepted number of comma-separated host patterns on one line.
+    pub patterns_per_line: usize,
+}
+
+impl KnownHostsLimits {
+    /// Creates an explicit limit set.
+    #[must_use]
+    pub const fn new(bytes: usize, entries: usize, patterns_per_line: usize) -> Self {
+        Self {
+            bytes,
+            entries,
+            patterns_per_line,
+        }
+    }
+}
+
+impl Default for KnownHostsLimits {
+    fn default() -> Self {
+        Self {
+            bytes: DEFAULT_MAX_KNOWN_HOSTS_BYTES,
+            entries: DEFAULT_MAX_KNOWN_HOSTS_ENTRIES,
+            patterns_per_line: DEFAULT_MAX_PATTERNS_PER_LINE,
+        }
+    }
+}
+
 /// A parsed, immutable OpenSSH known-hosts file.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+///
+/// `Debug` prints the entry count only. It never prints host patterns or key
+/// bytes, so logging a parsed file cannot leak the trust store.
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct KnownHosts {
     entries: Vec<Entry>,
 }
 
-/// A compatibility name for [`KnownHosts`].
-pub type KnownHostsFile = KnownHosts;
+impl fmt::Debug for KnownHosts {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KnownHosts")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
 
 impl KnownHosts {
-    /// Parses a complete known-hosts document.
+    /// Parses a complete known-hosts document with the default
+    /// [`KnownHostsLimits`].
     ///
     /// Empty lines and lines whose first non-whitespace character is `#` are
     /// ignored.  Any malformed non-comment line, including an unknown marker,
@@ -405,9 +534,30 @@ impl KnownHosts {
     /// # Errors
     ///
     /// Returns [`KnownHostsError`] for malformed fields, invalid base64, an
-    /// invalid hashed host token, an unknown marker, or a hashed host token in a
-    /// build without the `hashed-known-hosts` feature.
+    /// invalid hashed host token, an unknown marker, a hashed host token in a
+    /// build without the `hashed-known-hosts` feature, or a document that
+    /// exceeds the default [`KnownHostsLimits`].
     pub fn parse(text: &str) -> Result<Self, KnownHostsError> {
+        Self::parse_with_limits(text, KnownHostsLimits::default())
+    }
+
+    /// Parses a complete known-hosts document with explicit input bounds.
+    ///
+    /// The byte bound is checked before any line is inspected. Entry and
+    /// patterns-per-line bounds are checked while the document is walked, so an
+    /// over-limit document is refused without building the whole entry list.
+    ///
+    /// # Errors
+    ///
+    /// Returns everything [`Self::parse`] returns, with
+    /// [`KnownHostsError::LimitExceeded`] when any supplied bound is exceeded.
+    pub fn parse_with_limits(
+        text: &str,
+        limits: KnownHostsLimits,
+    ) -> Result<Self, KnownHostsError> {
+        if text.len() > limits.bytes {
+            return Err(KnownHostsError::LimitExceeded);
+        }
         let mut entries = Vec::new();
         for raw_line in text.split('\n') {
             let line = raw_line.trim();
@@ -458,10 +608,13 @@ impl KnownHosts {
             if algorithm.is_empty() || !algorithm.bytes().all(|byte| byte.is_ascii_graphic()) {
                 return Err(KnownHostsError::InvalidKeyBlob);
             }
-            let hosts = parse_host_list(host_field)?;
+            let hosts = parse_host_list(host_field, limits.patterns_per_line)?;
             let key_blob = decode_base64(encoded_key)?;
             if key_blob.is_empty() {
                 return Err(KnownHostsError::InvalidKeyBlob);
+            }
+            if entries.len() == limits.entries {
+                return Err(KnownHostsError::LimitExceeded);
             }
             entries.push(Entry {
                 marker,
@@ -473,11 +626,57 @@ impl KnownHosts {
         Ok(Self { entries })
     }
 
+    /// Reads and parses a known-hosts file with the default [`KnownHostsLimits`].
+    ///
+    /// The file is read through a bound of one byte past the configured byte
+    /// limit, so a larger file is rejected with
+    /// [`KnownHostsError::LimitExceeded`] without first being loaded whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KnownHostsError::Io`] when the file cannot be opened or read,
+    /// [`KnownHostsError::InvalidUtf8`] when it is not UTF-8, and the errors of
+    /// [`Self::parse_with_limits`].
+    pub fn from_path<P: AsRef<Path>>(path: P) -> Result<Self, KnownHostsError> {
+        Self::from_path_with_limits(path, KnownHostsLimits::default())
+    }
+
+    /// Reads and parses a known-hosts file with explicit input bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KnownHostsError::Io`] when the file cannot be opened or read,
+    /// [`KnownHostsError::InvalidUtf8`] when it is not UTF-8, and the errors of
+    /// [`Self::parse_with_limits`], including
+    /// [`KnownHostsError::LimitExceeded`].
+    pub fn from_path_with_limits<P: AsRef<Path>>(
+        path: P,
+        limits: KnownHostsLimits,
+    ) -> Result<Self, KnownHostsError> {
+        let file =
+            fs::File::open(path.as_ref()).map_err(|error| KnownHostsError::Io(error.kind()))?;
+        let byte_bound = u64::try_from(limits.bytes).unwrap_or(u64::MAX);
+        let mut bytes = Vec::new();
+        file.take(byte_bound.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| KnownHostsError::Io(error.kind()))?;
+        if bytes.len() > limits.bytes {
+            return Err(KnownHostsError::LimitExceeded);
+        }
+        let text = String::from_utf8(bytes).map_err(|_error| KnownHostsError::InvalidUtf8)?;
+        Self::parse_with_limits(&text, limits)
+    }
+
     /// Checks an offered key against this file.
+    ///
+    /// The result follows the module-level decision table: `@revoked` first,
+    /// then a plain `Trusted` match, then a `@cert-authority` match, then
+    /// `Changed` for a plain host match with any other key, then `NotFound`.
     ///
     /// Invalid host arguments are treated as not found.  Use
     /// [`Self::try_check`] when malformed input must be distinguished from a
-    /// normal negative lookup.
+    /// normal negative lookup, and [`Self::check_certificate_authority`] when
+    /// only CA entries should be consulted.
     #[must_use]
     pub fn check(&self, host: &str, port: u16, key_blob: &[u8]) -> KnownHostsStatus {
         let Ok(host_token) = try_host_token(host, port) else {
@@ -487,6 +686,10 @@ impl KnownHosts {
     }
 
     /// Checks an already formed OpenSSH host token.
+    ///
+    /// The result follows the module-level decision table. A caller that needs
+    /// the CA-only answer should use [`Self::check_certificate_authority`],
+    /// which is not shadowed by a plain entry for the same host.
     #[must_use]
     pub fn check_host_token(&self, host_token: &str, key_blob: &[u8]) -> KnownHostsStatus {
         let offered_algorithm = first_ssh_string(key_blob);
@@ -515,8 +718,72 @@ impl KnownHosts {
             KnownHostsStatus::Revoked
         } else if trusted {
             KnownHostsStatus::Trusted
+        } else if certificate_authority {
+            KnownHostsStatus::CertificateAuthority
         } else if plain_host_match {
             KnownHostsStatus::Changed
+        } else {
+            KnownHostsStatus::NotFound
+        }
+    }
+
+    /// Checks a certificate-authority blob against this file's CA markers.
+    ///
+    /// This is the lookup for host-certificate verification. It consults only
+    /// `@revoked` and `@cert-authority` entries; plain entries are ignored
+    /// entirely, so a plain line for the same host cannot mask a CA marker or
+    /// turn one into `Changed`. The checks run in this order:
+    ///
+    /// 1. If a `@revoked` entry for the host matches `ca_key_blob` exactly, the
+    ///    result is [`KnownHostsStatus::Revoked`]. Revocation always wins.
+    /// 2. Otherwise, if a `@cert-authority` entry for the host matches
+    ///    `ca_key_blob` exactly, the result is
+    ///    [`KnownHostsStatus::CertificateAuthority`].
+    /// 3. Otherwise the result is [`KnownHostsStatus::NotFound`].
+    ///
+    /// Host matching follows the module-level pattern rules. An invalid host or
+    /// port argument is treated as not found. A returned
+    /// `CertificateAuthority` says the blob is a stored CA; it never says a
+    /// certificate was verified.
+    #[must_use]
+    pub fn check_certificate_authority(
+        &self,
+        host: &str,
+        port: u16,
+        ca_key_blob: &[u8],
+    ) -> KnownHostsStatus {
+        let Ok(host_token) = try_host_token(host, port) else {
+            return KnownHostsStatus::NotFound;
+        };
+        self.check_host_token_certificate_authority(&host_token, ca_key_blob)
+    }
+
+    /// Checks an already formed host token against CA markers only.
+    ///
+    /// This is the internal form of [`Self::check_certificate_authority`].
+    fn check_host_token_certificate_authority(
+        &self,
+        host_token: &str,
+        ca_key_blob: &[u8],
+    ) -> KnownHostsStatus {
+        let offered_algorithm = first_ssh_string(ca_key_blob);
+        let mut revoked = false;
+        let mut certificate_authority = false;
+
+        for entry in &self.entries {
+            if !entry.matches_host(host_token) || !entry.matches_key(ca_key_blob, offered_algorithm)
+            {
+                continue;
+            }
+            match entry.marker {
+                Some(KnownHostsMarker::Revoked) => revoked = true,
+                Some(KnownHostsMarker::CertificateAuthority) => certificate_authority = true,
+                Some(KnownHostsMarker::None) | None => {}
+            }
+        }
+
+        if revoked {
+            KnownHostsStatus::Revoked
         } else if certificate_authority {
             KnownHostsStatus::CertificateAuthority
         } else {
@@ -566,7 +833,13 @@ impl FromStr for KnownHosts {
 
 /// Parses a complete known-hosts document.
 ///
-/// This is the free-function form of [`KnownHosts::parse`].
+/// This is the free-function form of [`KnownHosts::parse`] and uses the default
+/// [`KnownHostsLimits`].
+///
+/// # Errors
+///
+/// Returns any error documented on [`KnownHosts::parse`], including
+/// [`KnownHostsError::LimitExceeded`].
 pub fn parse(text: &str) -> Result<KnownHosts, KnownHostsError> {
     KnownHosts::parse(text)
 }
@@ -596,7 +869,9 @@ pub fn verify(
 ///
 /// Port 22 uses the hostname directly.  Every other port uses the
 /// `[hostname]:port` form.  The returned value preserves the caller's case;
-/// matching is case-sensitive as specified by this ticket.
+/// plain host patterns match ASCII case-insensitively, while `|1|` hashed
+/// entries are compared on the exact bytes.
+#[must_use]
 pub fn format_host_token(host: &str, port: u16) -> String {
     if port == 22 {
         host.to_owned()
@@ -618,11 +893,6 @@ pub fn try_host_token(host: &str, port: u16) -> Result<String, KnownHostsError> 
         return Err(KnownHostsError::InvalidPort);
     }
     Ok(format_host_token(host, port))
-}
-
-/// A compatibility name for [`try_host_token`].
-pub fn host_token(host: &str, port: u16) -> Result<String, KnownHostsError> {
-    try_host_token(host, port)
 }
 
 /// Hashes one already formed host token with a caller-supplied salt.
@@ -661,23 +931,6 @@ pub fn hash_host_token_with_salt(
     Err(KnownHostsError::UnsupportedHashedHost)
 }
 
-/// A compatibility spelling of [`hash_host_token_with_salt`].
-#[cfg(feature = "hashed-known-hosts")]
-pub fn hash_host_with_salt(host_token: &str, salt: &[u8]) -> Result<String, KnownHostsError> {
-    hash_host_token_with_salt(host_token, salt)
-}
-
-/// A compatibility spelling of [`hash_host_token_with_salt`].
-///
-/// # Errors
-///
-/// Returns [`KnownHostsError::UnsupportedHashedHost`] in a build without the
-/// `hashed-known-hosts` feature.
-#[cfg(not(feature = "hashed-known-hosts"))]
-pub fn hash_host_with_salt(host_token: &str, salt: &[u8]) -> Result<String, KnownHostsError> {
-    hash_host_token_with_salt(host_token, salt)
-}
-
 /// Hashes one already formed host token with a fresh 20-byte salt.
 ///
 /// # Errors
@@ -701,23 +954,6 @@ pub fn hash_host_token(host_token: &str) -> Result<String, KnownHostsError> {
 #[cfg(not(feature = "hashed-known-hosts"))]
 pub fn hash_host_token(_host_token: &str) -> Result<String, KnownHostsError> {
     Err(KnownHostsError::UnsupportedHashedHost)
-}
-
-/// A compatibility spelling of [`hash_host_token`].
-#[cfg(feature = "hashed-known-hosts")]
-pub fn hash_host(host_token: &str) -> Result<String, KnownHostsError> {
-    hash_host_token(host_token)
-}
-
-/// A compatibility spelling of [`hash_host_token`].
-///
-/// # Errors
-///
-/// Returns [`KnownHostsError::UnsupportedHashedHost`] in a build without the
-/// `hashed-known-hosts` feature.
-#[cfg(not(feature = "hashed-known-hosts"))]
-pub fn hash_host(host_token: &str) -> Result<String, KnownHostsError> {
-    hash_host_token(host_token)
 }
 
 /// Hashes a host and port using a fresh OpenSSH salt.
@@ -783,23 +1019,11 @@ pub fn hash_hostname_with_salt(
 /// The SHA-256 digest is encoded as unpadded standard base64 and prefixed
 /// with `SHA256:`.  No padding character is emitted.
 #[must_use]
-pub fn fingerprint(key_blob: &[u8]) -> String {
+pub fn fingerprint_sha256(key_blob: &[u8]) -> String {
     let digest = sha2::Sha256::digest(key_blob);
     let encoded = encode_base64(digest.as_slice());
     let unpadded = encoded.trim_end_matches('=');
     format!("{SHA256_FINGERPRINT_PREFIX}{unpadded}")
-}
-
-/// A compatibility spelling of [`fingerprint`].
-#[must_use]
-pub fn fingerprint_sha256(key_blob: &[u8]) -> String {
-    fingerprint(key_blob)
-}
-
-/// A compatibility spelling of [`fingerprint`].
-#[must_use]
-pub fn sha256_fingerprint(key_blob: &[u8]) -> String {
-    fingerprint(key_blob)
 }
 
 /// Encodes bytes as padded standard base64.
@@ -932,17 +1156,6 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, KnownHostsError> {
     Ok(output)
 }
 
-/// A compatibility spelling of [`encode_base64`].
-#[must_use]
-pub fn base64_encode(bytes: &[u8]) -> String {
-    encode_base64(bytes)
-}
-
-/// A compatibility spelling of [`decode_base64`].
-pub fn base64_decode(text: &str) -> Result<Vec<u8>, KnownHostsError> {
-    decode_base64(text)
-}
-
 /// Formats one newline-terminated known-hosts line.
 ///
 /// # Errors
@@ -1024,11 +1237,6 @@ pub fn append_to_path<P: AsRef<Path>>(path: P, entry: &AppendEntry) -> Result<()
         .open(path)
         .map_err(|error| KnownHostsError::Io(error.kind()))?;
     write_line(&mut file, &line)
-}
-
-/// A compatibility spelling of [`append_to_path`].
-pub fn append_file<P: AsRef<Path>>(path: P, entry: &AppendEntry) -> Result<(), KnownHostsError> {
-    append_to_path(path, entry)
 }
 
 /// Writes an unmarked entry for one validated host token.
@@ -1199,17 +1407,26 @@ fn validate_append_pattern(pattern: &str) -> Result<(), KnownHostsError> {
     {
         return Err(KnownHostsError::InvalidHostPattern);
     }
-    #[cfg(feature = "hashed-known-hosts")]
-    if pattern.starts_with(HASHED_HOST_PREFIX)
-        || pattern
-            .strip_prefix('!')
-            .is_some_and(|body| body.starts_with(HASHED_HOST_PREFIX))
-    {
-        let hashed_pattern = match pattern.strip_prefix('!') {
-            Some(body) => body,
-            None => pattern,
-        };
-        parse_hashed_pattern(false, hashed_pattern)?;
+    let (negated, body) = match pattern.strip_prefix('!') {
+        Some(body) => (true, body),
+        None => (false, pattern),
+    };
+    if body.is_empty() {
+        return Err(KnownHostsError::InvalidHostPattern);
+    }
+    if body.starts_with(HASHED_HOST_PREFIX) {
+        #[cfg(feature = "hashed-known-hosts")]
+        {
+            let encoded = body
+                .strip_prefix(HASHED_HOST_PREFIX)
+                .ok_or(KnownHostsError::InvalidHashedHost)?;
+            parse_hashed_pattern(negated, encoded)?;
+        }
+        #[cfg(not(feature = "hashed-known-hosts"))]
+        {
+            let _ = negated;
+            return Err(KnownHostsError::UnsupportedHashedHost);
+        }
     }
     Ok(())
 }
@@ -1231,14 +1448,18 @@ fn validate_hashable_pattern(pattern: &str) -> Result<(), KnownHostsError> {
     Ok(())
 }
 
-fn parse_host_list(field: &str) -> Result<Vec<HostPattern>, KnownHostsError> {
+fn parse_host_list(field: &str, max_patterns: usize) -> Result<Vec<HostPattern>, KnownHostsError> {
     if field.is_empty() {
         return Err(KnownHostsError::InvalidHostPattern);
     }
-    field
-        .split(',')
-        .map(HostPattern::parse)
-        .collect::<Result<Vec<_>, _>>()
+    let mut patterns = Vec::new();
+    for token in field.split(',') {
+        if patterns.len() == max_patterns {
+            return Err(KnownHostsError::LimitExceeded);
+        }
+        patterns.push(HostPattern::parse(token)?);
+    }
+    Ok(patterns)
 }
 
 #[cfg(feature = "hashed-known-hosts")]
@@ -1344,6 +1565,10 @@ fn base64_value(byte: u8) -> Result<u8, KnownHostsError> {
     }
 }
 
+/// Matches one host pattern against one host token, ASCII case-insensitively.
+///
+/// `*` matches any run of characters, including an empty one; `?` matches
+/// exactly one character.
 fn wildcard_match(pattern: &str, value: &str) -> bool {
     let pattern = pattern.chars().collect::<Vec<_>>();
     let value = value.chars().collect::<Vec<_>>();
@@ -1363,7 +1588,12 @@ fn wildcard_match(pattern: &str, value: &str) -> bool {
                 pattern_index += 1;
                 value_index += 1;
             }
-            Some(expected) if value.get(value_index).copied() == Some(expected) => {
+            Some(expected)
+                if value
+                    .get(value_index)
+                    .copied()
+                    .is_some_and(|actual| expected.eq_ignore_ascii_case(&actual)) =>
+            {
                 pattern_index += 1;
                 value_index += 1;
             }
