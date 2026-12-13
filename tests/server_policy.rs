@@ -161,11 +161,20 @@ fn permit_open_uses_only_star_and_question_marks_as_wildcards() {
 
     let mut port_pattern_policy = ServerPolicy::new();
     port_pattern_policy
-        .permit_open("host:2?0")
-        .expect("port pattern is valid");
-    assert!(port_pattern_policy.open_allowed("host", 220));
-    assert!(port_pattern_policy.open_allowed("host", 200));
-    assert!(!port_pattern_policy.open_allowed("host", 202));
+        .permit_open("host:*")
+        .expect("port wildcard is valid");
+    assert!(port_pattern_policy.open_allowed("host", 22));
+    assert!(port_pattern_policy.open_allowed("host", 65_535));
+    // The port part is `*` or a literal port; a partial port wildcard is not a
+    // supported pattern and must not silently become a match.
+    assert_eq!(
+        port_pattern_policy.permit_open("host:2?0"),
+        Err(ServerPolicyError::InvalidPermitOpenPattern)
+    );
+    assert_eq!(
+        port_pattern_policy.permit_open("host:80*"),
+        Err(ServerPolicyError::InvalidPermitOpenPattern)
+    );
 
     assert!(!star_policy.open_allowed("HOST", 22));
 }
@@ -173,7 +182,7 @@ fn permit_open_uses_only_star_and_question_marks_as_wildcards() {
 #[test]
 fn open_allowed_rejects_empty_hosts_and_invalid_ports() {
     let mut policy = ServerPolicy::new();
-    policy.permit_open("*").expect("pattern is valid");
+    policy.permit_open("*:*").expect("pattern is valid");
 
     assert!(!policy.open_allowed("", 22));
     assert!(!policy.open_allowed("host", 0));
@@ -255,4 +264,70 @@ fn structured_policy_drives_existing_forwarding_policy_endpoints() -> Result<(),
     assert!(TcpipForwardPolicy::allow(&policy, forward));
     assert!(!policy.open_allowed_bytes(&[0xff], 5432));
     Ok(())
+}
+
+#[test]
+fn permit_open_rejects_patterns_without_a_host_and_port_shape() {
+    let mut policy = ServerPolicy::new();
+    for pattern in [
+        "host",
+        "*",
+        ":22",
+        "host:",
+        "host:0",
+        "host:65536",
+        "host:bad",
+        "host:-1",
+        "host:1.5",
+        "[]:22",
+        "[::1]",
+        "[::1]22",
+        "[::1]:",
+    ] {
+        assert_eq!(
+            policy.permit_open(pattern),
+            Err(ServerPolicyError::InvalidPermitOpenPattern),
+            "{pattern} must be rejected"
+        );
+    }
+    assert!(!policy.open_allowed("host", 22));
+
+    for pattern in ["[::1]:22", "::1:*", "*:*", "h?st:22", "2001:db8::1:*"] {
+        policy
+            .permit_open(pattern)
+            .unwrap_or_else(|error| panic!("{pattern} must be valid: {error}"));
+    }
+}
+
+#[test]
+fn open_allowed_matches_host_and_port_patterns_independently() {
+    let mut ipv6 = ServerPolicy::new();
+    ipv6.permit_open("2001:db8::1:*").expect("pattern is valid");
+    assert!(ipv6.open_allowed("2001:db8::1", 22));
+    assert!(ipv6.open_allowed("2001:db8::1", 65_535));
+    // A `*` in the host pattern must not swallow a further address hextet.
+    assert!(!ipv6.open_allowed("2001:db8::1:abcd", 22));
+    assert!(!ipv6.open_allowed("2001:db8::1:abcd:22", 22));
+    assert!(!ipv6.open_allowed("2001:db8::10", 22));
+
+    let mut ipv4 = ServerPolicy::new();
+    ipv4.permit_open("127.0.0.1:*").expect("pattern is valid");
+    assert!(ipv4.open_allowed("127.0.0.1", 22));
+    // The host pattern must not consume the separator or anything after it.
+    assert!(!ipv4.open_allowed("127.0.0.1:evil", 22));
+    assert!(!ipv4.open_allowed("127.0.0.1:22", 22));
+    assert!(!ipv4.open_allowed("127.0.0.2", 22));
+
+    let mut bracketed = ServerPolicy::new();
+    bracketed.permit_open("[::1]:22").expect("pattern is valid");
+    assert!(bracketed.open_allowed("::1", 22));
+    assert!(bracketed.open_allowed("[::1]", 22));
+    assert!(!bracketed.open_allowed("::1", 23));
+    assert!(!bracketed.open_allowed("::1:22", 22));
+
+    let mut wildcard = ServerPolicy::new();
+    wildcard.permit_open("*:443").expect("pattern is valid");
+    assert!(wildcard.open_allowed("any.example", 443));
+    assert!(wildcard.open_allowed("2001:db8::2", 443));
+    assert!(!wildcard.open_allowed("any.example", 80));
 }

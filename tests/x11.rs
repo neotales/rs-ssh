@@ -135,3 +135,25 @@ fn request_bounds_and_redaction_are_enforced() -> Result<(), Box<dyn std::error:
     assert!(X11Request::new(false, b"", b"not hex", 0).is_err());
     Ok(())
 }
+
+#[test]
+fn cookie_stays_available_through_the_zeroizing_wrapper() -> Result<(), Box<dyn std::error::Error>>
+{
+    let cookie = b"0123456789abcdef";
+    let request = X11Request::new(true, b"MIT-MAGIC-COOKIE-1", cookie, 3)?;
+
+    // The accessor and encoder are unchanged by the `Zeroizing<Vec<u8>>` field.
+    assert_eq!(request.cookie(), cookie);
+    let clone = request.clone();
+    assert_eq!(clone, request);
+    assert_eq!(clone.cookie(), cookie);
+
+    let encoded = request.encode()?;
+    let mut reader = Reader::new(&encoded);
+    assert!(reader.read_boolean()?);
+    assert_eq!(reader.read_string()?, b"MIT-MAGIC-COOKIE-1");
+    assert_eq!(reader.read_string()?, cookie);
+    assert_eq!(X11Request::decode(&encoded)?.cookie(), cookie);
+    assert!(!format!("{request:?}").contains("0123456789abcdef"));
+    Ok(())
+}

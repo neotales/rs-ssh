@@ -10,6 +10,7 @@ use crate::channel::{
 };
 use crate::{Error, Reader, Writer};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use zeroize::Zeroizing;
 
 /// Maximum X11 authentication protocol length.
 pub const MAX_X11_PROTOCOL: usize = 256;
@@ -19,11 +20,12 @@ pub const MAX_X11_COOKIE: usize = 4096;
 pub const MAX_X11_ORIGINATOR: usize = 256;
 
 /// Caller-supplied X11 forwarding request. Debug never prints protocol or cookie.
+/// The cookie is wiped from memory when the request is dropped.
 #[derive(Clone, Eq, PartialEq)]
 pub struct X11Request {
     single_connection: bool,
     protocol: Vec<u8>,
-    cookie: Vec<u8>,
+    cookie: Zeroizing<Vec<u8>>,
     screen: u32,
 }
 
@@ -60,7 +62,7 @@ impl X11Request {
         Ok(Self {
             single_connection,
             protocol: protocol.to_vec(),
-            cookie: cookie.to_vec(),
+            cookie: Zeroizing::new(cookie.to_vec()),
             screen,
         })
     }
@@ -78,7 +80,7 @@ impl X11Request {
     /// Borrows the encoded cookie. The library never logs this value.
     #[must_use]
     pub fn cookie(&self) -> &[u8] {
-        &self.cookie
+        self.cookie.as_slice()
     }
     /// Returns the requested screen number.
     #[must_use]
@@ -94,7 +96,7 @@ impl X11Request {
         let mut writer = Writer::new();
         writer.write_boolean(self.single_connection);
         writer.write_string(&self.protocol)?;
-        writer.write_string(&self.cookie)?;
+        writer.write_string(self.cookie.as_slice())?;
         writer.write_uint32(self.screen);
         Ok(writer.into_bytes())
     }

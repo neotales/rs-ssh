@@ -10,12 +10,16 @@ use std::collections::VecDeque;
 use std::error::Error as StdError;
 use std::rc::Rc;
 
-use neotales_ssh::channel::{ChannelConnection, ChannelEvent, ChannelId, ChannelTransport};
+use neotales_ssh::channel::{
+    ChannelConnection, ChannelEvent, ChannelId, ChannelTransport,
+    SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+};
 use neotales_ssh::{Error, Reader, Writer};
 use tcpip_forward::{
     CANCEL_TCPIP_FORWARD_REQUEST, ClientTcpipForward, FORWARDED_TCPIP_CHANNEL_TYPE,
-    ForwardedTcpipTuple, ServerTcpipForward, TCPIP_FORWARD_REQUEST, TcpipForwardError,
-    TcpipForwardGlobalRequest, TcpipForwardRequestKind, TcpipForwardResponse,
+    ForwardedTcpipTuple, MAX_PENDING_TCPIP_FORWARD_REQUESTS, MAX_TCPIP_FORWARD_BINDINGS,
+    ServerTcpipForward, TCPIP_FORWARD_REQUEST, TcpipForwardError, TcpipForwardGlobalRequest,
+    TcpipForwardRequestKind, TcpipForwardResponse,
 };
 
 #[allow(dead_code)]
@@ -46,6 +50,11 @@ impl MemoryTransport {
 
     fn outgoing_len(&self) -> usize {
         self.outgoing.borrow().len()
+    }
+
+    /// Queues one payload for the peer to read, bypassing the request encoder.
+    fn send_to_peer(&self, payload: &[u8]) {
+        self.outgoing.borrow_mut().push_back(payload.to_vec());
     }
 }
 
@@ -426,4 +435,256 @@ fn module_has_no_external_forwarding_runtime() {
     assert!(!source.contains("TcpStream"));
     assert!(!source.contains("unwrap()"));
     assert!(!source.contains("expect("));
+}
+
+#[test]
+fn unsolicited_forwarded_open_is_rejected_before_any_request() -> Result<(), Box<dyn StdError>> {
+    let (client_transport, server_transport) = MemoryTransport::pair();
+    let mut client = ClientTcpipForward::new(client_transport);
+    let mut server = ServerTcpipForward::new(server_transport);
+    let tuple = ForwardedTcpipTuple::new(b"127.0.0.1", 8080, b"192.0.2.1", 40_000)?;
+
+    // The peer opens a forwarded channel the client never asked for.
+    server.connection_mut().open_channel(
+        7,
+        FORWARDED_TCPIP_CHANNEL_TYPE.as_bytes(),
+        &tuple.encode()?,
+    )?;
+    assert!(matches!(
+        client.dispatch_one()?,
+        tcpip_forward::TcpipForwardEvent::OpenRejected {
+            channel: None,
+            reason: SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+            tuple: Some(ref received),
+            ..
+        } if received == &tuple
+    ));
+    assert_eq!(client.connection().channel_count(), 0);
+    assert_eq!(client.connection().pending_open_count(), 0);
+    assert_eq!(client.authorized_binding_count(), 0);
+    assert!(matches!(
+        server.dispatch_one()?,
+        tcpip_forward::TcpipForwardEvent::OpenRejected {
+            channel: Some(7),
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn forwarded_open_is_rejected_after_a_confirmed_cancel() -> Result<(), Box<dyn StdError>> {
+    let (client_transport, server_transport) = MemoryTransport::pair();
+    let mut client = ClientTcpipForward::new(client_transport);
+    let mut server = ServerTcpipForward::with_allow_callback(server_transport, |_, _| true);
+    let tuple = ForwardedTcpipTuple::new(b"127.0.0.1", 8080, b"192.0.2.1", 40_000)?;
+
+    client.request_tcpip_forward(b"127.0.0.1", 8080, true)?;
+    assert!(server.dispatch_global_request()?.accepted());
+    assert_eq!(
+        client.read_global_response()?,
+        TcpipForwardResponse::Success
+    );
+    assert_eq!(client.authorized_binding_count(), 1);
+    assert!(client.is_binding_authorized(b"127.0.0.1", 8080));
+
+    client.request_cancel_tcpip_forward(b"127.0.0.1", 8080, true)?;
+    assert!(server.dispatch_global_request()?.accepted());
+    assert_eq!(
+        client.read_global_response()?,
+        TcpipForwardResponse::Success
+    );
+    assert_eq!(client.authorized_binding_count(), 0);
+    assert!(!client.is_binding_authorized(b"127.0.0.1", 8080));
+
+    // A peer that ignores the cancellation must not get a confirmed channel.
+    server.connection_mut().open_channel(
+        8,
+        FORWARDED_TCPIP_CHANNEL_TYPE.as_bytes(),
+        &tuple.encode()?,
+    )?;
+    assert!(matches!(
+        client.dispatch_one()?,
+        tcpip_forward::TcpipForwardEvent::OpenRejected {
+            reason: SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+            ..
+        }
+    ));
+    assert_eq!(client.connection().channel_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn confirmed_port_zero_and_wildcard_bindings_authorize_matching_opens()
+-> Result<(), Box<dyn StdError>> {
+    let (client_transport, server_transport) = MemoryTransport::pair();
+    let mut client = ClientTcpipForward::new(client_transport);
+    let mut server = ServerTcpipForward::with_allow_callback(server_transport, |_, _| true);
+    server.set_port_allocator(|_| Some(42_000));
+
+    client.request_tcpip_forward(b"127.0.0.1", 0, true)?;
+    let outcome = server.dispatch_global_request()?;
+    assert!(outcome.accepted());
+    assert_eq!(outcome.allocated_port, Some(42_000));
+    assert_eq!(
+        client.read_global_response()?,
+        TcpipForwardResponse::AllocatedPort(42_000)
+    );
+    assert_eq!(client.authorized_binding_count(), 1);
+    assert!(client.is_binding_authorized(b"127.0.0.1", 42_000));
+    assert!(!client.is_binding_authorized(b"127.0.0.1", 0));
+
+    let tuple = ForwardedTcpipTuple::new(b"127.0.0.1", 42_000, b"192.0.2.1", 40_000)?;
+    server.open_forwarded(&tuple)?;
+    assert!(matches!(
+        client.dispatch_one()?,
+        tcpip_forward::TcpipForwardEvent::Opened { tuple: Some(ref received), .. }
+            if received == &tuple
+    ));
+    assert!(matches!(
+        server.dispatch_one()?,
+        tcpip_forward::TcpipForwardEvent::Opened { .. }
+    ));
+
+    // A wildcard bind authorizes the same port on any reported address, but no
+    // other port.
+    client.request_tcpip_forward(b"0.0.0.0", 8081, true)?;
+    assert!(server.dispatch_global_request()?.accepted());
+    assert_eq!(
+        client.read_global_response()?,
+        TcpipForwardResponse::Success
+    );
+    assert!(client.is_binding_authorized(b"10.1.2.3", 8081));
+
+    // The peer reports the address the connection arrived on, not the wildcard
+    // the client bound.
+    let wildcard_tuple = ForwardedTcpipTuple::new(b"10.1.2.3", 8081, b"192.0.2.2", 40_001)?;
+    server.connection_mut().open_channel(
+        10,
+        FORWARDED_TCPIP_CHANNEL_TYPE.as_bytes(),
+        &wildcard_tuple.encode()?,
+    )?;
+    assert!(matches!(
+        client.dispatch_one()?,
+        tcpip_forward::TcpipForwardEvent::Opened { .. }
+    ));
+
+    let wrong_port = ForwardedTcpipTuple::new(b"10.1.2.3", 8082, b"192.0.2.2", 40_002)?;
+    server.connection_mut().open_channel(
+        11,
+        FORWARDED_TCPIP_CHANNEL_TYPE.as_bytes(),
+        &wrong_port.encode()?,
+    )?;
+    assert!(matches!(
+        client.dispatch_one()?,
+        tcpip_forward::TcpipForwardEvent::OpenRejected {
+            reason: SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn port_zero_success_without_an_allocated_port_is_rejected() -> Result<(), Box<dyn StdError>> {
+    let (client_transport, server_transport) = MemoryTransport::pair();
+    let mut client = ClientTcpipForward::new(client_transport);
+    client.request_tcpip_forward(b"127.0.0.1", 0, true)?;
+    // Success with no allocated-port field cannot answer a port-zero request.
+    server_transport.send_to_peer(&[81]);
+    assert!(matches!(
+        client.read_global_response(),
+        Err(TcpipForwardError::InvalidResponse)
+    ));
+    assert_eq!(client.authorized_binding_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn fixed_port_success_carrying_an_allocated_port_is_rejected() -> Result<(), Box<dyn StdError>> {
+    let (client_transport, server_transport) = MemoryTransport::pair();
+    let mut client = ClientTcpipForward::new(client_transport);
+    client.request_tcpip_forward(b"127.0.0.1", 8080, true)?;
+    // A fixed port has nothing to allocate, so a port payload is invalid.
+    server_transport.send_to_peer(&[81, 0, 0, 0x9c, 0x40]);
+    assert!(matches!(
+        client.dispatch_one(),
+        Err(TcpipForwardError::InvalidResponse)
+    ));
+    assert_eq!(client.authorized_binding_count(), 0);
+
+    let (client_transport, server_transport) = MemoryTransport::pair();
+    let mut client = ClientTcpipForward::new(client_transport);
+    client.request_cancel_tcpip_forward(b"127.0.0.1", 8080, true)?;
+    server_transport.send_to_peer(&[81, 0, 0, 0x9c, 0x40]);
+    assert!(matches!(
+        client.read_global_response(),
+        Err(TcpipForwardError::InvalidResponse)
+    ));
+    Ok(())
+}
+
+#[test]
+fn opaque_reply_requesting_requests_keep_the_reply_queue_in_order() -> Result<(), Box<dyn StdError>>
+{
+    let (client_transport, server_transport) = MemoryTransport::pair();
+    let mut client = ClientTcpipForward::new(client_transport);
+    client.request(&TcpipForwardGlobalRequest::unknown(
+        b"noop@example.com",
+        true,
+        b"",
+    ))?;
+    client.request_tcpip_forward(b"127.0.0.1", 8080, true)?;
+
+    server_transport.send_to_peer(&[82]);
+    assert_eq!(
+        client.read_global_response()?,
+        TcpipForwardResponse::Failure
+    );
+    server_transport.send_to_peer(&[81]);
+    assert_eq!(
+        client.read_global_response()?,
+        TcpipForwardResponse::Success
+    );
+    assert!(client.is_binding_authorized(b"127.0.0.1", 8080));
+    Ok(())
+}
+
+#[test]
+fn pending_reply_queue_is_bounded() -> Result<(), Box<dyn StdError>> {
+    let (client_transport, _server_transport) = MemoryTransport::pair();
+    let mut client = ClientTcpipForward::new(client_transport);
+    for port in 1..=u32::try_from(MAX_PENDING_TCPIP_FORWARD_REQUESTS)? {
+        client.request_tcpip_forward(b"127.0.0.1", port, true)?;
+    }
+    assert!(matches!(
+        client.request_tcpip_forward(b"127.0.0.1", 65_000, true),
+        Err(TcpipForwardError::TooManyPendingRequests)
+    ));
+    Ok(())
+}
+
+#[test]
+fn server_binding_cap_rejects_the_65th_distinct_binding() -> Result<(), Box<dyn StdError>> {
+    let (client_transport, server_transport) = MemoryTransport::pair();
+    let mut client = ClientTcpipForward::new(client_transport);
+    let mut server = ServerTcpipForward::with_allow_callback(server_transport, |_, _| true);
+    let cap = u32::try_from(MAX_TCPIP_FORWARD_BINDINGS)?;
+
+    for port in 1..=cap {
+        client.request_tcpip_forward(b"127.0.0.1", port, false)?;
+        assert!(server.dispatch_global_request()?.accepted());
+    }
+    assert_eq!(server.binding_count(), MAX_TCPIP_FORWARD_BINDINGS);
+
+    client.request_tcpip_forward(b"127.0.0.1", 65_000, false)?;
+    assert!(!server.dispatch_global_request()?.accepted());
+    assert_eq!(server.binding_count(), MAX_TCPIP_FORWARD_BINDINGS);
+    assert!(!server.has_binding(b"127.0.0.1", 65_000));
+
+    // Re-requesting an existing binding does not consume new capacity.
+    client.request_tcpip_forward(b"127.0.0.1", 1, false)?;
+    assert!(server.dispatch_global_request()?.accepted());
+    assert_eq!(server.binding_count(), MAX_TCPIP_FORWARD_BINDINGS);
+    Ok(())
 }

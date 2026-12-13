@@ -5,10 +5,13 @@
 //! It does not allocate a port or listen on a network endpoint.  A server
 //! application must explicitly authorize a binding before this endpoint records
 //! it, and a forwarded channel is accepted only while an exact binding exists.
+//! A client endpoint confirms an inbound forwarded channel only while its
+//! connected port matches a binding the client itself requested and the peer
+//! confirmed.
 
 #![allow(clippy::module_name_repetitions)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -49,6 +52,16 @@ pub const MAX_TCPIP_FORWARD_ORIGINATOR_PORT: u32 = 65_535;
 pub const MAX_FORWARDED_TCPIP_ADDRESS_LENGTH: usize = MAX_TCPIP_FORWARD_ADDRESS_LENGTH;
 /// A descriptive alias for [`MAX_TCPIP_FORWARD_ADDRESS_LENGTH`].
 pub const MAX_TCPIP_FORWARD_HOST_LENGTH: usize = MAX_TCPIP_FORWARD_ADDRESS_LENGTH;
+/// The maximum number of bindings a server endpoint remembers per connection.
+///
+/// A wildcard policy can otherwise be grown without bound by one peer, so a
+/// request that would add a binding beyond this count is denied.
+pub const MAX_TCPIP_FORWARD_BINDINGS: usize = 64;
+/// The maximum number of reply-requesting global requests in flight.
+///
+/// RFC 4254 §4 answers global requests in order, so a client correlates each
+/// reply with the request at the front of this bounded queue.
+pub const MAX_PENDING_TCPIP_FORWARD_REQUESTS: usize = 64;
 
 /// A bounded remote-forwarding protocol, policy, or transport error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +102,8 @@ pub enum TcpipForwardError {
     CallbackPanicked,
     /// No exact binding exists for a requested cancellation or channel open.
     NoBinding,
+    /// The bounded queue of reply-requesting global requests is full.
+    TooManyPendingRequests,
     /// A message was valid for the shared channel layer but not this endpoint.
     UnexpectedMessage,
 }
@@ -138,6 +153,9 @@ impl fmt::Display for TcpipForwardError {
                 formatter.write_str("SSH remote-forwarding policy callback panicked")
             }
             Self::NoBinding => formatter.write_str("SSH remote-forwarding binding was not found"),
+            Self::TooManyPendingRequests => {
+                formatter.write_str("SSH remote-forwarding pending request queue is full")
+            }
             Self::UnexpectedMessage => {
                 formatter.write_str("SSH remote forwarding received an unexpected message")
             }
@@ -166,6 +184,7 @@ impl std::error::Error for TcpipForwardError {
             | Self::PolicyDenied
             | Self::CallbackPanicked
             | Self::NoBinding
+            | Self::TooManyPendingRequests
             | Self::UnexpectedMessage => None,
         }
     }
@@ -1113,11 +1132,59 @@ where
     }
 }
 
+/// One reply-requesting forwarding request awaiting its global response.
+///
+/// RFC 4254 §4 answers global requests in order, so this queue entry is what
+/// tells a client whether a success reply must carry an allocated port and
+/// which binding it authorizes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PendingTcpipForwardRequest {
+    /// A `tcpip-forward` request for an application-allocated port.
+    PortZero {
+        /// Exact bind address bytes from the request.
+        bind_address: Vec<u8>,
+    },
+    /// A `tcpip-forward` request for a fixed port.
+    Fixed {
+        /// Exact bind address bytes from the request.
+        bind_address: Vec<u8>,
+        /// Requested TCP port.
+        port: u32,
+    },
+    /// A `cancel-tcpip-forward` request for a fixed port.
+    Cancel {
+        /// Exact bind address bytes from the request.
+        bind_address: Vec<u8>,
+        /// Requested TCP port.
+        port: u32,
+    },
+    /// A reply-requesting global request this module does not interpret.
+    ///
+    /// It carries no binding effect, but because RFC 4254 §4 answers requests
+    /// in order it must still occupy its place in the queue.
+    Other,
+}
+
 /// A client-side remote-forwarding endpoint over one authenticated connection.
+///
+/// The endpoint tracks two things beyond the shared channel connection:
+///
+/// * the client-authorized bindings, updated from confirmed
+///   `tcpip-forward`/`cancel-tcpip-forward` replies, and
+/// * the bounded in-order queue of reply-requesting global requests, so each
+///   reply is validated against the request it answers.
+///
+/// An inbound `forwarded-tcpip` open is confirmed only while its connected port
+/// matches one of the authorized bindings. Anything else is rejected with
+/// `SSH_OPEN_ADMINISTRATIVELY_PROHIBITED`, including all traffic after a
+/// confirmed cancellation. Callers that register a binding by another route
+/// use [`Self::authorize_binding`].
 #[derive(Debug)]
 pub struct ClientTcpipForward<T> {
     channels: ChannelConnection<T>,
     open_tuples: BTreeMap<ChannelId, ForwardedTcpipTuple>,
+    authorized_bindings: BTreeSet<(Vec<u8>, u32)>,
+    pending_requests: VecDeque<PendingTcpipForwardRequest>,
 }
 
 impl<T> ClientTcpipForward<T> {
@@ -1127,6 +1194,8 @@ impl<T> ClientTcpipForward<T> {
         Self {
             channels: ChannelConnection::new(transport),
             open_tuples: BTreeMap::new(),
+            authorized_bindings: BTreeSet::new(),
+            pending_requests: VecDeque::new(),
         }
     }
 
@@ -1136,6 +1205,8 @@ impl<T> ClientTcpipForward<T> {
         Self {
             channels,
             open_tuples: BTreeMap::new(),
+            authorized_bindings: BTreeSet::new(),
+            pending_requests: VecDeque::new(),
         }
     }
 
@@ -1160,6 +1231,71 @@ impl<T> ClientTcpipForward<T> {
     #[must_use]
     pub fn into_inner(self) -> T {
         self.channels.into_inner()
+    }
+
+    /// Records an exact client-authorized forwarding binding.
+    ///
+    /// [`Self::request_tcpip_forward`] and
+    /// [`Self::request_cancel_tcpip_forward`] update this table from confirmed
+    /// global responses. Use this method when a caller registers a binding
+    /// through another path (for example a local listener that already holds
+    /// the port): a `forwarded-tcpip` open is confirmed only while its connected
+    /// port matches a binding recorded here.
+    ///
+    /// The address is stored exactly as supplied. A wildcard address
+    /// (`""`, `"0.0.0.0"` or `"::"`) authorizes that exact port on any connected
+    /// address, because the peer reports the address the connection arrived on
+    /// rather than the wildcard it bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TcpipForwardError::BindAddressTooLong`] for an address over
+    /// 255 bytes, or [`TcpipForwardError::InvalidPort`] for port zero or a port
+    /// above 65535.
+    pub fn authorize_binding<A>(
+        &mut self,
+        bind_address: A,
+        port: u32,
+    ) -> Result<(), TcpipForwardError>
+    where
+        A: AsRef<[u8]>,
+    {
+        let binding = TcpipForwardBinding::from_bytes(bind_address.as_ref(), port)?;
+        if binding.port() == 0 {
+            return Err(TcpipForwardError::InvalidPort);
+        }
+        self.authorized_bindings
+            .insert((binding.bind_address().to_vec(), binding.port()));
+        Ok(())
+    }
+
+    /// Removes one exact client-authorized forwarding binding.
+    ///
+    /// Returns `true` when a binding was removed.
+    pub fn revoke_binding(&mut self, bind_address: &[u8], port: u32) -> bool {
+        self.authorized_bindings
+            .remove(&(bind_address.to_vec(), port))
+    }
+
+    /// Removes every client-authorized forwarding binding.
+    pub fn clear_authorized_bindings(&mut self) {
+        self.authorized_bindings.clear();
+    }
+
+    /// Returns the number of client-authorized forwarding bindings.
+    #[must_use]
+    pub fn authorized_binding_count(&self) -> usize {
+        self.authorized_bindings.len()
+    }
+
+    /// Returns whether an inbound open for this address and port is authorized.
+    ///
+    /// This is the same decision [`Self::dispatch_one`] applies: the port must
+    /// match an authorized binding exactly, and the address must match exactly
+    /// unless the authorized binding is a wildcard address.
+    #[must_use]
+    pub fn is_binding_authorized(&self, bind_address: &[u8], port: u32) -> bool {
+        matches_authorized_binding(&self.authorized_bindings, bind_address, port)
     }
 }
 
@@ -1372,6 +1508,11 @@ where
     /// [`TcpipForwardEvent::GlobalRequestFailed`]. Do not mix the two read paths:
     /// each consumes the next payload from the shared connection.
     ///
+    /// When a reply-requesting forwarding request is outstanding, the response
+    /// is correlated with it: a port-zero `tcpip-forward` success must carry a
+    /// valid nonzero allocated port, while a fixed-port `tcpip-forward` or a
+    /// `cancel-tcpip-forward` success must not carry one.
+    ///
     /// # Errors
     ///
     /// Returns a transport or invalid-response error.
@@ -1381,7 +1522,9 @@ where
             .transport_mut()
             .read_channel_payload()
             .map_err(|_error| TcpipForwardError::Transport)?;
-        TcpipForwardResponse::decode(&payload)
+        let response = TcpipForwardResponse::decode(&payload)?;
+        self.record_global_response(response)?;
+        Ok(response)
     }
 
     /// Reads one exact global-request response from the transport.
@@ -1402,20 +1545,39 @@ where
         self.read_global_response()
     }
 
-    /// Reads one channel event and automatically accepts a valid inbound
-    /// `forwarded-tcpip` open. Inbound global requests without a client-side
-    /// policy are refused; replies to this endpoint's own global requests are
-    /// surfaced as events.
+    /// Reads one channel event and confirms an inbound `forwarded-tcpip` open
+    /// only while its connected port matches a client-authorized binding.
+    /// Inbound global requests without a client-side policy are refused;
+    /// replies to this endpoint's own global requests are correlated with the
+    /// request they answer and surfaced as events.
     ///
     /// # Errors
     ///
-    /// Returns a channel, wire, or transport error.
+    /// Returns a channel, wire, invalid-response, or transport error.
     pub fn dispatch_one(&mut self) -> Result<TcpipForwardEvent, TcpipForwardError> {
         loop {
             let event = self.channels.dispatch_one()?;
             match event {
                 ChannelEvent::GlobalRequest { want_reply, .. } => {
                     self.channels.refuse_global_request(want_reply)?;
+                }
+                ChannelEvent::GlobalRequestSucceeded { data } => {
+                    if matches!(
+                        self.pending_requests.front(),
+                        Some(PendingTcpipForwardRequest::Other)
+                    ) {
+                        // An opaque request's success payload has no meaning
+                        // here; it only has to leave the queue in step.
+                        self.pending_requests.pop_front();
+                    } else if !self.pending_requests.is_empty() {
+                        let response = decode_global_success(&data)?;
+                        self.record_global_response(response)?;
+                    }
+                    return Ok(TcpipForwardEvent::GlobalRequestSucceeded { data });
+                }
+                ChannelEvent::GlobalRequestFailed { data } => {
+                    self.record_global_response(TcpipForwardResponse::Failure)?;
+                    return Ok(TcpipForwardEvent::GlobalRequestFailed { data });
                 }
                 ChannelEvent::OpenRequest(request) => return self.handle_open_request(&request),
                 event => return map_channel_event(event, &mut self.open_tuples),
@@ -1486,11 +1648,55 @@ where
         &mut self,
         request: &TcpipForwardGlobalRequest,
     ) -> Result<(), TcpipForwardError> {
+        let pending = pending_request(request);
+        if pending.is_some() && self.pending_requests.len() >= MAX_PENDING_TCPIP_FORWARD_REQUESTS {
+            return Err(TcpipForwardError::TooManyPendingRequests);
+        }
         let payload = request.encode()?;
         self.channels
             .transport_mut()
             .write_channel_payload(&payload)
-            .map_err(|_error| TcpipForwardError::Transport)
+            .map_err(|_error| TcpipForwardError::Transport)?;
+        if let Some(pending) = pending {
+            self.pending_requests.push_back(pending);
+        }
+        Ok(())
+    }
+
+    /// Correlates one decoded global response with the oldest outstanding
+    /// forwarding request and applies its effect on the authorized bindings.
+    fn record_global_response(
+        &mut self,
+        response: TcpipForwardResponse,
+    ) -> Result<(), TcpipForwardError> {
+        let Some(pending) = self.pending_requests.pop_front() else {
+            return Ok(());
+        };
+        if response.is_failure() {
+            return Ok(());
+        }
+        match pending {
+            PendingTcpipForwardRequest::PortZero { bind_address } => {
+                let Some(port) = response.allocated_port() else {
+                    return Err(TcpipForwardError::InvalidResponse);
+                };
+                self.authorized_bindings.insert((bind_address, port));
+            }
+            PendingTcpipForwardRequest::Fixed { bind_address, port } => {
+                if response.allocated_port().is_some() {
+                    return Err(TcpipForwardError::InvalidResponse);
+                }
+                self.authorized_bindings.insert((bind_address, port));
+            }
+            PendingTcpipForwardRequest::Cancel { bind_address, port } => {
+                if response.allocated_port().is_some() {
+                    return Err(TcpipForwardError::InvalidResponse);
+                }
+                self.authorized_bindings.remove(&(bind_address, port));
+            }
+            PendingTcpipForwardRequest::Other => {}
+        }
+        Ok(())
     }
 
     fn handle_open_request(
@@ -1519,6 +1725,19 @@ where
                 );
             }
         };
+        if !matches_authorized_binding(
+            &self.authorized_bindings,
+            tuple.connected_address(),
+            tuple.connected_port(),
+        ) {
+            return reject_open(
+                &mut self.channels,
+                remote_channel,
+                SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+                b"forwarded-tcpip binding was not requested by this client",
+                Some(tuple),
+            );
+        }
         let local_channel = self.channels.allocate_channel_id()?;
         self.channels.confirm_open(remote_channel, local_channel)?;
         self.open_tuples.insert(local_channel, tuple.clone());
@@ -1771,6 +1990,11 @@ where
 
     /// Handles one already-read global-request payload and writes its reply.
     ///
+    /// An accepted request whose exact binding is not already remembered adds
+    /// one entry. A request that would exceed [`MAX_TCPIP_FORWARD_BINDINGS`] is
+    /// denied without changing the set, so a wildcard policy cannot be grown by
+    /// one peer without bound.
+    ///
     /// # Errors
     ///
     /// Returns a wire, request, or transport error.  Policy denial is a
@@ -1798,6 +2022,7 @@ where
                 if *port == 0
                     && *want_reply
                     && self.authorize(bind_address, 0)
+                    && self.bindings.len() < MAX_TCPIP_FORWARD_BINDINGS
                     && let Some(allocator) = &self.port_allocator
                 {
                     allocated_port = catch_unwind(AssertUnwindSafe(|| allocator(bind_address)))
@@ -1813,6 +2038,8 @@ where
                     allocated_port.is_some()
                 } else {
                     self.authorize(bind_address, *port)
+                        && (self.has_binding(bind_address, *port)
+                            || self.bindings.len() < MAX_TCPIP_FORWARD_BINDINGS)
                 };
                 if accepted {
                     self.bindings
@@ -2246,6 +2473,76 @@ where
         .transport_mut()
         .write_channel_payload(&payload)
         .map_err(|_error| TcpipForwardError::Transport)
+}
+
+/// Returns the queue entry for a request that requires a correlated reply.
+///
+/// A request without `want_reply` is never answered, so it has nothing to
+/// correlate. An unknown global request still occupies the queue when it asks
+/// for a reply, because RFC 4254 §4 answers requests in order.
+fn pending_request(request: &TcpipForwardGlobalRequest) -> Option<PendingTcpipForwardRequest> {
+    match request {
+        TcpipForwardGlobalRequest::TcpipForward {
+            bind_address,
+            port,
+            want_reply: true,
+        } => Some(if *port == 0 {
+            PendingTcpipForwardRequest::PortZero {
+                bind_address: bind_address.clone(),
+            }
+        } else {
+            PendingTcpipForwardRequest::Fixed {
+                bind_address: bind_address.clone(),
+                port: *port,
+            }
+        }),
+        TcpipForwardGlobalRequest::CancelTcpipForward {
+            bind_address,
+            port,
+            want_reply: true,
+        } => Some(PendingTcpipForwardRequest::Cancel {
+            bind_address: bind_address.clone(),
+            port: *port,
+        }),
+        TcpipForwardGlobalRequest::Unknown {
+            want_reply: true, ..
+        } => Some(PendingTcpipForwardRequest::Other),
+        _ => None,
+    }
+}
+
+/// Rebuilds the exact response payload from `ChannelEvent` success data.
+///
+/// The channel layer surfaces a global reply as its response-specific bytes,
+/// while [`TcpipForwardResponse::decode`] takes the complete payload. A success
+/// carrying an allocated port is exactly four bytes after the message number,
+/// so the shape check stays with the one decoder.
+fn decode_global_success(data: &[u8]) -> Result<TcpipForwardResponse, TcpipForwardError> {
+    let mut payload = Vec::with_capacity(data.len() + 1);
+    payload.push(SSH_MSG_REQUEST_SUCCESS);
+    payload.extend_from_slice(data);
+    TcpipForwardResponse::decode(&payload)
+}
+
+/// Returns whether an inbound forwarded address and port are authorized.
+fn matches_authorized_binding(
+    authorized_bindings: &BTreeSet<(Vec<u8>, u32)>,
+    connected_address: &[u8],
+    connected_port: u32,
+) -> bool {
+    if connected_port == 0 || connected_port > MAX_TCPIP_FORWARD_PORT {
+        return false;
+    }
+    authorized_bindings.iter().any(|(bind_address, port)| {
+        *port == connected_port
+            && (bind_address.as_slice() == connected_address
+                || is_wildcard_bind_address(bind_address))
+    })
+}
+
+/// Returns whether bind-address bytes are one of the wildcard forms.
+fn is_wildcard_bind_address(address: &[u8]) -> bool {
+    address == b"" || address == b"0.0.0.0" || address == b"::"
 }
 
 fn reject_open<T>(

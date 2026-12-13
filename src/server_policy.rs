@@ -54,6 +54,9 @@ pub enum ServerPolicyError {
     /// A forwarding destination pattern exceeded
     /// [`MAX_PERMIT_OPEN_PATTERN_LENGTH`].
     PermitOpenPatternTooLong,
+    /// A forwarding destination pattern lacked a `host:port` shape or carried
+    /// an invalid port pattern.
+    InvalidPermitOpenPattern,
     /// The forwarding destination pattern list was already full.
     TooManyPermitOpenPatterns,
 }
@@ -75,6 +78,9 @@ impl fmt::Display for ServerPolicyError {
             Self::EmptyPermitOpenPattern => "SSH server forwarding pattern is empty",
             Self::PermitOpenPatternTooLong => {
                 "SSH server forwarding pattern exceeds the 255-byte limit"
+            }
+            Self::InvalidPermitOpenPattern => {
+                "SSH server forwarding pattern is not a host:port pattern"
             }
             Self::TooManyPermitOpenPatterns => "SSH server forwarding pattern list is full",
         })
@@ -99,7 +105,7 @@ pub struct ServerPolicy {
     tty_allowed: bool,
     environment_names: Vec<String>,
     forced_command: Option<Vec<u8>>,
-    open_patterns: Vec<String>,
+    open_patterns: Vec<(String, String)>,
 }
 
 impl fmt::Debug for ServerPolicy {
@@ -195,12 +201,21 @@ impl ServerPolicy {
 
     /// Adds one forwarding destination pattern to the allow list.
     ///
-    /// Each pattern is matched against the string `host:port`, where `port`
-    /// is rendered in decimal without leading zeroes.  `*` matches any run
-    /// of characters and `?` matches exactly one character.  All other
-    /// characters, including `!`, `[` and `]`, are literals; there is no
-    /// character-class or negation syntax.  Empty patterns, patterns longer
-    /// than [`MAX_PERMIT_OPEN_PATTERN_LENGTH`] bytes, and additions beyond
+    /// A pattern is split at its final `:` into a host pattern and a port
+    /// pattern. A bracketed `[ipv6]` host is delimited by its brackets, so the
+    /// address may keep its own colons: `[2001:db8::1]:22`. The port pattern is
+    /// either `*` or a decimal port in `1..=65535`. Patterns without a valid
+    /// host and port shape are rejected.
+    ///
+    /// Both parts are matched independently against the destination and its
+    /// decimal port, so `*` in the host pattern can never consume the `:`
+    /// separator, a port digit, or an extra IPv6 hextet. Within one part, `*`
+    /// matches any run of characters and `?` matches exactly one character. All
+    /// other characters, including `!`, are literals, and `?` is not special in
+    /// the port pattern; there is no character-class or negation syntax. The
+    /// brackets of the bracketed IPv6 form are delimiters, not literals. Empty
+    /// patterns, patterns longer than
+    /// [`MAX_PERMIT_OPEN_PATTERN_LENGTH`] bytes, and additions beyond
     /// [`MAX_PERMIT_OPEN_PATTERNS`] are rejected.
     ///
     /// Adding an identical pattern is a successful no-op and does not consume
@@ -211,14 +226,14 @@ impl ServerPolicy {
     /// Returns [`ServerPolicyError`] when the pattern is invalid or the list
     /// is full.  The policy is unchanged on an error.
     pub fn permit_open(&mut self, pattern: &str) -> Result<(), ServerPolicyError> {
-        validate_open_pattern(pattern)?;
-        if self.open_patterns.iter().any(|allowed| allowed == pattern) {
+        let parsed = parse_open_pattern(pattern)?;
+        if self.open_patterns.contains(&parsed) {
             return Ok(());
         }
         if self.open_patterns.len() >= MAX_PERMIT_OPEN_PATTERNS {
             return Err(ServerPolicyError::TooManyPermitOpenPatterns);
         }
-        self.open_patterns.push(pattern.to_owned());
+        self.open_patterns.push(parsed);
         Ok(())
     }
 
@@ -287,18 +302,28 @@ impl ServerPolicy {
 
     /// Returns whether one forwarding destination is permitted.
     ///
-    /// The port must be in `1..=65535`, and the host must be non-empty.  The
-    /// destination is tested against each configured pattern; one match is
-    /// sufficient.  No name resolution or socket operation is performed.
+    /// The port must be in `1..=65535`, and the host must be non-empty. The
+    /// destination host and port are matched independently against each
+    /// configured pattern's host pattern and port pattern (see
+    /// [`Self::permit_open`]), so a host wildcard cannot cross into the port or
+    /// into additional IPv6 hextets. `[ipv6]` brackets are removed from the
+    /// query host, matching how a bracketed pattern is stored. One match is
+    /// sufficient. No name resolution or socket operation is performed.
     #[must_use]
     pub fn open_allowed(&self, host: &str, port: u32) -> bool {
         if host.is_empty() || !(1..=65_535).contains(&port) {
             return false;
         }
-        let destination = format!("{host}:{port}");
+        let host = normalized_open_host(host);
+        if host.is_empty() {
+            return false;
+        }
+        let port = port.to_string();
         self.open_patterns
             .iter()
-            .any(|pattern| wildcard_match(pattern, &destination))
+            .any(|(host_pattern, port_pattern)| {
+                wildcard_match(host_pattern, host) && wildcard_match(port_pattern, &port)
+            })
     }
 
     /// Returns whether a byte-oriented forwarding destination is permitted.
@@ -339,14 +364,55 @@ fn validate_environment_name(name: &str) -> Result<(), ServerPolicyError> {
     Ok(())
 }
 
-fn validate_open_pattern(pattern: &str) -> Result<(), ServerPolicyError> {
+fn parse_open_pattern(pattern: &str) -> Result<(String, String), ServerPolicyError> {
     if pattern.is_empty() {
         return Err(ServerPolicyError::EmptyPermitOpenPattern);
     }
     if pattern.len() > MAX_PERMIT_OPEN_PATTERN_LENGTH {
         return Err(ServerPolicyError::PermitOpenPatternTooLong);
     }
-    Ok(())
+    let (host, port) = if let Some(bracketed) = pattern.strip_prefix('[') {
+        // A bracketed host owns its colons, so the port separator must be the
+        // `:` immediately after the closing bracket.
+        let Some((host, suffix)) = bracketed.split_once(']') else {
+            return Err(ServerPolicyError::InvalidPermitOpenPattern);
+        };
+        let Some(port) = suffix.strip_prefix(':') else {
+            return Err(ServerPolicyError::InvalidPermitOpenPattern);
+        };
+        (host, port)
+    } else {
+        // The final colon is the port separator; an unbracketed IPv6 host
+        // keeps every earlier colon.
+        let Some((host, port)) = pattern.rsplit_once(':') else {
+            return Err(ServerPolicyError::InvalidPermitOpenPattern);
+        };
+        (host, port)
+    };
+    if host.is_empty() || !valid_port_pattern(port) {
+        return Err(ServerPolicyError::InvalidPermitOpenPattern);
+    }
+    Ok((host.to_owned(), port.to_owned()))
+}
+
+/// Returns whether a `permit_open` port pattern is `*` or a valid decimal port.
+fn valid_port_pattern(pattern: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if pattern.is_empty() || !pattern.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    pattern
+        .parse::<u32>()
+        .is_ok_and(|port| (1..=65_535).contains(&port))
+}
+
+/// Removes one matching pair of IPv6 brackets from a forwarding host.
+fn normalized_open_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 fn wildcard_match(pattern: &str, value: &str) -> bool {
