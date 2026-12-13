@@ -556,7 +556,7 @@ struct TwoHopDriver<'config> {
     destination_handshake: RefCell<Option<ServerHandshake<'config, Stream<'config>>>>,
     destination_transport: RefCell<Option<ServerTransport<Stream<'config>>>>,
     destination_policy: ServerAuthPolicy,
-    destination_auth_state: Cell<ServerAuthState>,
+    destination_auth_state: RefCell<ServerAuthState>,
     destination_authenticated: Cell<bool>,
     destination_password_seen: Rc<Cell<bool>>,
     nested_client_to_server: Rc<RefCell<VecDeque<u8>>>,
@@ -597,7 +597,7 @@ impl<'config> TwoHopDriver<'config> {
             destination_handshake: RefCell::new(None),
             destination_transport: RefCell::new(None),
             destination_policy,
-            destination_auth_state: Cell::new(ServerAuthState::initial()),
+            destination_auth_state: RefCell::new(ServerAuthState::initial()),
             destination_authenticated: Cell::new(false),
             destination_password_seen,
             nested_client_to_server: destination_queues.client_to_server,
@@ -763,10 +763,10 @@ impl<'config> TwoHopDriver<'config> {
             let mut authenticator = ServerAuthenticator::from_state(
                 &mut transport,
                 &self.destination_policy,
-                self.destination_auth_state.get(),
+                self.destination_auth_state.borrow().clone(),
             );
             let result = authenticator.step();
-            self.destination_auth_state.set(authenticator.state());
+            *self.destination_auth_state.borrow_mut() = authenticator.state();
             result
         };
         *self.destination_transport.borrow_mut() = Some(transport);
@@ -776,6 +776,7 @@ impl<'config> TwoHopDriver<'config> {
                 ServerAuthStep::NeedMoreData
                 | ServerAuthStep::ServiceAccepted
                 | ServerAuthStep::PublicKeyQueryAccepted
+                | ServerAuthStep::MethodProgress
                 | ServerAuthStep::Failure,
             ) => {}
             Err(_error) => self.set_error("destination test authentication failed"),

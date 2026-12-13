@@ -104,7 +104,7 @@ fn explicit_read_only_signer_enumerates_and_signs_without_mutation()
 fn read_only_rsa_signing_enforces_sha2_flags() -> Result<(), Box<dyn std::error::Error>> {
     let key = rsa::PrivateKey::new(
         &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
-        1024,
+        2048,
     )?;
     let signer = neotales_ssh::auth::RsaAuthSigner::from_private_key(key)?;
     let blob = signer.public_key_blob().to_vec();
@@ -183,7 +183,7 @@ fn added_rsa_and_p256_keys_sign_and_unsupported_flags_fail_closed()
     let mut client = AgentClient::new(Loopback::default());
     let rsa = rsa::PrivateKey::new(
         &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
-        1024,
+        2048,
     )?;
     let mut record = Writer::new();
     record.write_string("ssh-rsa")?;

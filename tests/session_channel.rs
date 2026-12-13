@@ -648,7 +648,7 @@ struct AuthDriver<'a> {
     handshake_started: Cell<bool>,
     transport: RefCell<Option<ServerTransport<Stream<'a>>>>,
     policy: ServerAuthPolicy,
-    state: Cell<ServerAuthState>,
+    state: RefCell<ServerAuthState>,
     error: RefCell<Option<AuthError>>,
     authenticated: Cell<bool>,
     scripted: bool,
@@ -716,10 +716,10 @@ impl<'a> AuthDriver<'a> {
             let mut authenticator = auth::ServerAuthenticator::from_state(
                 &mut transport,
                 &self.policy,
-                self.state.get(),
+                self.state.borrow().clone(),
             );
             let result = authenticator.step();
-            self.state.set(authenticator.state());
+            *self.state.borrow_mut() = authenticator.state();
             result
         };
         match result {
@@ -728,6 +728,7 @@ impl<'a> AuthDriver<'a> {
                 ServerAuthStep::NeedMoreData
                 | ServerAuthStep::ServiceAccepted
                 | ServerAuthStep::PublicKeyQueryAccepted
+                | ServerAuthStep::MethodProgress
                 | ServerAuthStep::Failure,
             )
             | Err(AuthError::NeedMoreData) => {}
@@ -818,7 +819,7 @@ fn connect_auth_pair<'a>(
         handshake_started: Cell::new(false),
         transport: RefCell::new(None),
         policy,
-        state: Cell::new(ServerAuthState::initial()),
+        state: RefCell::new(ServerAuthState::initial()),
         error: RefCell::new(None),
         authenticated: Cell::new(false),
         scripted: false,
@@ -843,7 +844,7 @@ fn connect_scripted_pair<'a>(
         handshake_started: Cell::new(false),
         transport: RefCell::new(None),
         policy: ServerAuthPolicy::new(1)?,
-        state: Cell::new(ServerAuthState::initial()),
+        state: RefCell::new(ServerAuthState::initial()),
         error: RefCell::new(None),
         authenticated: Cell::new(false),
         scripted: true,
@@ -936,7 +937,7 @@ fn password_authentication_retries_and_redacts_diagnostics()
     assert!(!format!("{error:?}").contains(DISTINCTIVE));
     assert!(!format!("{error}").contains(DISTINCTIVE));
     assert!(!format!("{:?}", ClientAuthMethod::password(DISTINCTIVE)).contains(DISTINCTIVE));
-    assert!(!driver.state.get().finished());
+    assert!(!driver.state.borrow().finished());
 
     let result = authenticator.authenticate(&[ClientAuthMethod::password(PASSWORD)])?;
     assert_eq!(result.method(), AuthMethodKind::Password);
@@ -1003,6 +1004,7 @@ fn changed_session_id_and_mutated_request_are_rejected() -> Result<(), Box<dyn s
     request_service(&mut client)?;
     request_publickey_query(
         &mut client,
+        b"alice",
         auth::SSH_ED25519,
         auth_signer.public_key_blob()?.as_slice(),
     )?;
@@ -1044,7 +1046,10 @@ fn changed_session_id_and_mutated_request_are_rejected() -> Result<(), Box<dyn s
     let mut valid_signature_writer = Writer::new();
     valid_signature_writer.write_string(&valid_signature)?;
     mutated.extend_from_slice(valid_signature_writer.as_bytes());
-    mutated[5] = b'x';
+    // Flip one signature byte, not the username: the pinned identity must stay
+    // "alice" so this exercises the signature check rather than the pin.
+    let last = mutated.last_mut().ok_or("mutated request is empty")?;
+    *last ^= 1;
     client.write_payload(&mutated)?;
     assert_eq!(
         client.read_payload()?.first(),
@@ -1088,7 +1093,7 @@ fn rsa_pss_and_sha1_signatures_are_rejected_for_sha256() -> Result<(), Box<dyn s
         let policy = ServerAuthPolicy::new(3)?.with_authorized_key(&auth_blob)?;
         let (mut client, driver) = connect_auth_pair(&config, policy)?;
         request_service(&mut client)?;
-        request_publickey_query(&mut client, auth::SSH_RSA_SHA2_256, &auth_blob)?;
+        request_publickey_query(&mut client, b"rsa-user", auth::SSH_RSA_SHA2_256, &auth_blob)?;
         let prefix = publickey_request(b"rsa-user", auth::SSH_RSA_SHA2_256, true, &auth_blob)?;
         let mut signed_writer = Writer::new();
         signed_writer.write_string(client.session_id())?;
@@ -1224,13 +1229,14 @@ where
 
 fn request_publickey_query<S>(
     client: &mut ClientTransport<S>,
+    username: &[u8],
     algorithm: &str,
     key_blob: &[u8],
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>>
 where
     S: Read + Write,
 {
-    let request = publickey_request(b"alice", algorithm, false, key_blob)?;
+    let request = publickey_request(username, algorithm, false, key_blob)?;
     client.write_payload(&request)?;
     let response = client.read_payload()?;
     assert_eq!(response.first(), Some(&auth::SSH_MSG_USERAUTH_PK_OK));
@@ -1260,10 +1266,10 @@ fn fixed_rsa_signer() -> Result<RsaAuthSigner, Box<dyn std::error::Error>> {
 
 fn fixed_rsa_private_key() -> Result<rsa::PrivateKey, Box<dyn std::error::Error>> {
     let p = rsa::BoxedUint::from_be_slice_vartime(&hex_bytes(
-        "00fd2e217a58d0fda766b6ae4f3a088b0a081c18e7a5b5035466a87c5926a8b90c2d8b18e3eecb91b4bb4f749dc528599446b26df51910cb43917234486a28cf07",
+        "dcf9459b95f3d9f583c434db753c5f760b38f624447fbb8adfac03bc6a51869a339d0a25e00e8dfb1a4e05555107cfeb6bf240572136934ce1d64faf184143dfda4516e81f714385b5e2527c959886b60d24376ba38d08fc113b2079b466bf3140486f0c005da87efae792454c8982047d0ecd25705d284efc77a82eda150221",
     )?);
     let q = rsa::BoxedUint::from_be_slice_vartime(&hex_bytes(
-        "00ccd0ae1cdb32ec05fe6e7a3704f8661e301147571d4fffedf49f676f47bfab1aa197f8fe01bee547c2aee05775b708c5c2dfad737d294571068e126be5536f71",
+        "d774dfeddee087038826d1315166cfa6176e756b37ed3e2929e68c6129fda6cb8060557f42f6848b2e9146fe88277907bcf56d7dac6c6c031fd80b3015c0c2b7c65020046d08364b3387aad51a00b81b9a4c83be2daf440ac184cfee913712eea60ccdfa4112b1ed05c9751d6483fd137b871ef78a33b9a22903ca69aa408623",
     )?);
     Ok(rsa::PrivateKey::from_p_q(
         p,

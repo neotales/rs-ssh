@@ -393,7 +393,7 @@ fn identity_import_preserves_all_three_openssh_algorithms_with_and_without_encry
     use rsa::traits::{PrivateKeyParts, PublicKeyParts};
     let rsa = rsa::PrivateKey::new(
         &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
-        1024,
+        2048,
     )?;
     let mut rsa_public = Writer::new();
     rsa_public.write_string("ssh-rsa")?;

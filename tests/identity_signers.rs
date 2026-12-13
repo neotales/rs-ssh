@@ -287,12 +287,16 @@ fn the_existing_signer_variants_are_unchanged() -> Result<(), Box<dyn std::error
     // The RSA constructor keeps its existing spelling and type.
     let rsa = RsaAuthSigner::from_p_q(
         rsa::BoxedUint::from_be_slice_vartime(&hex(
-            "fd2e217a58d0fda766b6ae4f3a088b0a081c18e7a5b5035466a87c5926a8b90\
-             c2d8b18e3eecb91b4bb4f749dc528599446b26df51910cb43917234486a28cf07",
+            "dcf9459b95f3d9f583c434db753c5f760b38f624447fbb8adfac03bc6a51869a\
+             339d0a25e00e8dfb1a4e05555107cfeb6bf240572136934ce1d64faf184143df\
+             da4516e81f714385b5e2527c959886b60d24376ba38d08fc113b2079b466bf31\
+             40486f0c005da87efae792454c8982047d0ecd25705d284efc77a82eda150221",
         )?),
         rsa::BoxedUint::from_be_slice_vartime(&hex(
-            "ccd0ae1cdb32ec05fe6e7a3704f8661e301147571d4fffedf49f676f47bfab1\
-             aa197f8fe01bee547c2aee05775b708c5c2dfad737d294571068e126be5536f71",
+            "d774dfeddee087038826d1315166cfa6176e756b37ed3e2929e68c6129fda6cb\
+             8060557f42f6848b2e9146fe88277907bcf56d7dac6c6c031fd80b3015c0c2b7\
+             c65020046d08364b3387aad51a00b81b9a4c83be2daf440ac184cfee913712ee\
+             a60ccdfa4112b1ed05c9751d6483fd137b871ef78a33b9a22903ca69aa408623",
         )?),
         rsa::BoxedUint::from(65537_u32),
     )?;

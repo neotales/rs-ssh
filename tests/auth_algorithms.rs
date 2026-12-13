@@ -147,7 +147,7 @@ fn rsa_uses_sha512_only_when_listed_and_falls_back_to_sha256_without_ext_info()
 -> Result<(), Box<dyn std::error::Error>> {
     let private = rsa::PrivateKey::new(
         &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
-        1024,
+        2048,
     )?;
     for (ext, strict, algorithms, expected) in [
         (true, true, &["rsa-sha2-512"][..], "rsa-sha2-512"),
@@ -199,7 +199,7 @@ fn every_supported_identity_curve_and_explicit_rsa512_authenticates()
     )?;
     let private = rsa::PrivateKey::new(
         &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
-        1024,
+        2048,
     )?;
     round_trip(
         PublicKeySigner::rsa_sha512(RsaAuthSigner::from_private_key(private)?),
@@ -208,6 +208,41 @@ fn every_supported_identity_curve_and_explicit_rsa512_authenticates()
         false,
         true,
     )?;
+    Ok(())
+}
+
+#[test]
+fn rsa_user_keys_below_2048_bits_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    use neotales_ssh::Writer;
+    use neotales_ssh::auth::{AuthError, RsaPublicKey};
+    use rsa::traits::PublicKeyParts as _;
+
+    // SEC-C2: 1024-bit RSA is still constructible upstream but must never be
+    // accepted as a user-authentication key.
+    let weak = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        1024,
+    )?
+    .to_public_key();
+    assert_eq!(weak.size(), 128);
+
+    // Exercise both constructors a peer could reach: a wire blob and an
+    // upstream public key.
+    let mut weak_blob = Writer::new();
+    weak_blob.write_string("ssh-rsa")?;
+    weak_blob.write_mpint(&weak.e_bytes()[..])?;
+    weak_blob.write_mpint(&weak.n_bytes()[..])?;
+    let weak_blob = weak_blob.into_bytes();
+
+    assert_eq!(
+        RsaPublicKey::from_blob(&weak_blob).err(),
+        Some(AuthError::InvalidKey)
+    );
+    assert_eq!(
+        RsaPublicKey::from_public_key(&weak).err(),
+        Some(AuthError::InvalidKey)
+    );
+
     Ok(())
 }
 
@@ -267,7 +302,7 @@ fn agents_use_negotiated_rsa_flags_and_all_ecdsa_names_and_reject_mislabeled_pro
     for mismatch in [false, true] {
         let signer = RsaAuthSigner::from_private_key(rsa::PrivateKey::new(
             &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
-            1024,
+            2048,
         )?)?;
         let blob = signer.public_key_blob().to_vec();
         let client = agent(

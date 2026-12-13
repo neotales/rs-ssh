@@ -113,6 +113,14 @@ pub enum AuthError {
     UnsupportedService,
     /// A user-authentication request arrived before service negotiation.
     ServiceRequired,
+    /// A later user-authentication request changed the username pinned by the
+    /// first one.
+    ///
+    /// RFC 4252 §5 defines the username as the account the connection is
+    /// authenticating as; one connection cannot switch identity part-way
+    /// through its methods (including between MFA factors). The first request
+    /// pins it and any mismatch fails the exchange closed.
+    UsernameMismatch,
     /// The peer sent a response that is not valid at this state.
     UnexpectedMessage,
     /// A public-key blob or algorithm was invalid or unsupported.
@@ -162,6 +170,9 @@ impl fmt::Display for AuthError {
             Self::ServiceRequired => {
                 formatter.write_str("SSH user authentication requires service negotiation")
             }
+            Self::UsernameMismatch => {
+                formatter.write_str("SSH authentication username changed during the exchange")
+            }
             Self::UnexpectedMessage => {
                 formatter.write_str("SSH authentication received an unexpected message")
             }
@@ -198,6 +209,7 @@ impl std::error::Error for AuthError {
             | Self::AgentUnavailable
             | Self::UnsupportedService
             | Self::ServiceRequired
+            | Self::UsernameMismatch
             | Self::UnexpectedMessage
             | Self::InvalidKey
             | Self::InvalidProof
@@ -249,10 +261,20 @@ pub type ServerAuthError = AuthError;
 /// A descriptive alias for the shared authentication error type.
 pub type ClientAuthError = AuthError;
 
+/// Minimum RSA modulus size accepted for `ssh-rsa` user authentication.
+///
+/// SEC-C2: RFC 4253 permits smaller keys, but this crate refuses anything below
+/// 2048 bits so a weak user key cannot authenticate.
+pub const MIN_RSA_MODULUS_BITS: usize = 2048;
+/// Maximum RSA modulus size accepted for `ssh-rsa` user authentication.
+pub const MAX_RSA_MODULUS_BITS: usize = 8192;
+
 /// A validated RSA public key in SSH `ssh-rsa` wire form.
 ///
 /// The request/signature algorithm is `rsa-sha2-256`, while the key blob's
-/// type field remains the RFC 4253 `ssh-rsa` form.
+/// type field remains the RFC 4253 `ssh-rsa` form. Only moduli between
+/// [`MIN_RSA_MODULUS_BITS`] and [`MAX_RSA_MODULUS_BITS`] bits are accepted, on
+/// both parse and construction.
 #[derive(Clone)]
 pub struct RsaPublicKey {
     key: rsa::PublicKey,
@@ -266,6 +288,8 @@ impl RsaPublicKey {
     ///
     /// Returns [`AuthError::InvalidKey`] for a wrong type, negative or
     /// non-canonical integer, truncated/trailing data, or an invalid RSA key.
+    /// A modulus smaller than [`MIN_RSA_MODULUS_BITS`] (SEC-C2) or larger than
+    /// [`MAX_RSA_MODULUS_BITS`] is also rejected.
     pub fn from_blob(blob: &[u8]) -> Result<Self, AuthError> {
         let mut reader = Reader::new(blob);
         if reader.read_string()? != SSH_RSA.as_bytes() {
@@ -283,8 +307,12 @@ impl RsaPublicKey {
             return Err(AuthError::InvalidKey);
         }
 
-        let key = rsa::PublicKey::new(rsa_uint_from_be(modulus)?, rsa_uint_from_be(exponent)?)
-            .map_err(|_error| AuthError::InvalidKey)?;
+        let key = rsa::PublicKey::new_with_size_limits(
+            rsa_uint_from_be(modulus)?,
+            rsa_uint_from_be(exponent)?,
+            MIN_RSA_MODULUS_BITS..=MAX_RSA_MODULUS_BITS,
+        )
+        .map_err(|_error| AuthError::InvalidKey)?;
         Ok(Self {
             blob: blob.to_vec(),
             key,
@@ -295,10 +323,15 @@ impl RsaPublicKey {
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError::InvalidKey`] if the key cannot be encoded.
+    /// Returns [`AuthError::InvalidKey`] if the key cannot be encoded or its
+    /// modulus is outside [`MIN_RSA_MODULUS_BITS`]..=[`MAX_RSA_MODULUS_BITS`].
     pub fn from_public_key(key: &rsa::PublicKey) -> Result<Self, AuthError> {
-        let key = rsa::PublicKey::new(key.n().as_ref().clone(), key.e().clone())
-            .map_err(|_error| AuthError::InvalidKey)?;
+        let key = rsa::PublicKey::new_with_size_limits(
+            key.n().as_ref().clone(),
+            key.e().clone(),
+            MIN_RSA_MODULUS_BITS..=MAX_RSA_MODULUS_BITS,
+        )
+        .map_err(|_error| AuthError::InvalidKey)?;
         let blob = encode_rsa_blob(&key)?;
         Ok(Self { key, blob })
     }
@@ -1018,6 +1051,99 @@ where
     }
 }
 
+/// A username-aware password policy callback.
+///
+/// This is the verifier a server hosting more than one account should use: it
+/// receives the username the peer pinned for this connection (RFC 4252 §5)
+/// together with the password bytes as received. The password is guaranteed to
+/// be valid UTF-8 because the request is validated before this is called.
+pub trait UserPasswordVerifier {
+    /// Returns `true` only when `password` is accepted for `username`.
+    fn verify(&self, username: &[u8], password: &[u8]) -> bool;
+}
+
+impl<F> UserPasswordVerifier for F
+where
+    F: for<'username, 'password> Fn(&'username [u8], &'password [u8]) -> bool + ?Sized,
+{
+    fn verify(&self, username: &[u8], password: &[u8]) -> bool {
+        self(username, password)
+    }
+}
+
+struct UserPasswordCallback<F>(F);
+
+impl<F> UserPasswordVerifier for UserPasswordCallback<F>
+where
+    F: for<'username, 'password> Fn(&'username [u8], &'password [u8]) -> bool,
+{
+    fn verify(&self, username: &[u8], password: &[u8]) -> bool {
+        (self.0)(username, password)
+    }
+}
+
+/// A username-aware password decision callback.
+///
+/// Like [`UserPasswordVerifier`] but able to represent RFC 4252 partial
+/// success, so a server can require another factor for a specific account.
+pub trait UserPasswordDecisionCallback {
+    /// Evaluates one password for `username`.
+    fn decide(&self, username: &[u8], password: &[u8]) -> PasswordDecision;
+}
+
+impl<F> UserPasswordDecisionCallback for F
+where
+    F: for<'username, 'password> Fn(&'username [u8], &'password [u8]) -> PasswordDecision + ?Sized,
+{
+    fn decide(&self, username: &[u8], password: &[u8]) -> PasswordDecision {
+        self(username, password)
+    }
+}
+
+struct UserPasswordDecisionCallbackFn<F>(F);
+
+impl<F> UserPasswordDecisionCallback for UserPasswordDecisionCallbackFn<F>
+where
+    F: for<'username, 'password> Fn(&'username [u8], &'password [u8]) -> PasswordDecision,
+{
+    fn decide(&self, username: &[u8], password: &[u8]) -> PasswordDecision {
+        (self.0)(username, password)
+    }
+}
+
+/// An additional username-aware public-key policy callback.
+///
+/// Cryptographic verification, algorithm allowance and authorized-key matching
+/// happen before this callback is called, so a `false` result denies a key that
+/// is otherwise valid. It receives `(username, algorithm, public_key_blob)`,
+/// where `username` is the identity pinned for the connection (RFC 4252 §5) and
+/// `algorithm` is the negotiated signature name.
+pub trait UserPublicKeyVerifier {
+    /// Returns `true` when the verified key may authenticate `username`.
+    fn verify(&self, username: &[u8], algorithm: &str, key_blob: &[u8]) -> bool;
+}
+
+impl<F> UserPublicKeyVerifier for F
+where
+    F: for<'username, 'algorithm, 'key> Fn(&'username [u8], &'algorithm str, &'key [u8]) -> bool
+        + ?Sized,
+{
+    fn verify(&self, username: &[u8], algorithm: &str, key_blob: &[u8]) -> bool {
+        self(username, algorithm, key_blob)
+    }
+}
+
+struct UserPublicKeyCallback<F>(F);
+
+impl<F> UserPublicKeyVerifier for UserPublicKeyCallback<F>
+where
+    F: for<'username, 'algorithm, 'key> Fn(&'username [u8], &'algorithm str, &'key [u8]) -> bool,
+{
+    fn verify(&self, username: &[u8], algorithm: &str, key_blob: &[u8]) -> bool {
+        (self.0)(username, algorithm, key_blob)
+    }
+}
+
 /// An additional public-key policy callback.
 ///
 /// Cryptographic verification and authorized-key matching happen before this
@@ -1393,9 +1519,10 @@ impl fmt::Display for KeyboardInteractiveChallenge {
 
 /// A callback result for the server keyboard-interactive exchange.
 ///
-/// The first invocation supplies a challenge. The second invocation supplies
-/// responses and must return [`Self::Accept`] or [`Self::Reject`]. The server
-/// supports exactly one round.
+/// The first invocation supplies a challenge. Each following invocation
+/// supplies responses and may return [`Self::Challenge`] to continue with
+/// another round, or [`Self::Accept`]/[`Self::Reject`] to end the exchange. Up
+/// to [`MAX_KEYBOARD_INTERACTIVE_ROUNDS`] challenge rounds are allowed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum KeyboardInteractiveServerDecision {
     /// Send an RFC 4256 info request.
@@ -1747,7 +1874,10 @@ pub struct ServerAuthPolicy {
     authorized_keys: Vec<Vec<u8>>,
     password_verifier: Option<Box<dyn PasswordVerifier>>,
     password_decision_callback: Option<Box<dyn PasswordDecisionCallback>>,
+    user_password_verifier: Option<Box<dyn UserPasswordVerifier>>,
+    user_password_decision_callback: Option<Box<dyn UserPasswordDecisionCallback>>,
     public_key_verifier: Option<Box<dyn PublicKeyVerifier>>,
+    user_public_key_verifier: Option<Box<dyn UserPublicKeyVerifier>>,
     keyboard_interactive_callback: Option<Box<dyn KeyboardInteractiveCallback>>,
     gssapi_mechanism: Option<Box<dyn GssapiTokenMechanism>>,
     gssapi_mic_mechanism: Option<Box<dyn neotales_ssh::gssapi::GssapiMicMechanism>>,
@@ -1775,7 +1905,19 @@ impl fmt::Debug for ServerAuthPolicy {
                 "password_decision_callback",
                 &self.password_decision_callback.is_some(),
             )
+            .field(
+                "user_password_verifier",
+                &self.user_password_verifier.is_some(),
+            )
+            .field(
+                "user_password_decision_callback",
+                &self.user_password_decision_callback.is_some(),
+            )
             .field("public_key_verifier", &self.public_key_verifier.is_some())
+            .field(
+                "user_public_key_verifier",
+                &self.user_public_key_verifier.is_some(),
+            )
             .field(
                 "keyboard_interactive_callback",
                 &self.keyboard_interactive_callback.is_some(),
@@ -1821,7 +1963,10 @@ impl ServerAuthPolicy {
             authorized_keys: Vec::new(),
             password_verifier: None,
             password_decision_callback: None,
+            user_password_verifier: None,
+            user_password_decision_callback: None,
             public_key_verifier: None,
+            user_public_key_verifier: None,
             keyboard_interactive_callback: None,
             gssapi_mechanism: None,
             gssapi_mic_mechanism: None,
@@ -1995,6 +2140,14 @@ impl ServerAuthPolicy {
     }
 
     /// Installs an explicit password callback.
+    ///
+    /// The callback does not receive the username. A server that hosts more
+    /// than one account should prefer [`Self::with_user_password_verifier`] or
+    /// [`Self::with_user_password_decision`], which are invoked with the
+    /// username pinned for the connection; otherwise every accepted password
+    /// is accepted for whichever account the peer names, and the account can
+    /// only be checked after the fact against
+    /// [`ServerAuthSuccess::username`].
     #[must_use]
     pub fn with_password_verifier<F>(mut self, verifier: F) -> Self
     where
@@ -2002,6 +2155,8 @@ impl ServerAuthPolicy {
     {
         self.password_verifier = Some(Box::new(verifier));
         self.password_decision_callback = None;
+        self.user_password_verifier = None;
+        self.user_password_decision_callback = None;
         self
     }
 
@@ -2013,6 +2168,8 @@ impl ServerAuthPolicy {
     {
         self.password_verifier = Some(Box::new(PasswordCallback(callback)));
         self.password_decision_callback = None;
+        self.user_password_verifier = None;
+        self.user_password_decision_callback = None;
         self
     }
 
@@ -2023,6 +2180,8 @@ impl ServerAuthPolicy {
         F: for<'password> Fn(&'password str) -> PasswordDecision + 'static,
     {
         self.password_decision_callback = Some(Box::new(PasswordDecisionCallbackFn(callback)));
+        self.user_password_verifier = None;
+        self.user_password_decision_callback = None;
         self
     }
 
@@ -2042,6 +2201,8 @@ impl ServerAuthPolicy {
         F: PasswordDecisionCallback + 'static,
     {
         self.password_decision_callback = Some(Box::new(callback));
+        self.user_password_verifier = None;
+        self.user_password_decision_callback = None;
         self
     }
 
@@ -2057,7 +2218,53 @@ impl ServerAuthPolicy {
             callback,
             PhantomData,
         )));
+        policy.user_password_verifier = None;
+        policy.user_password_decision_callback = None;
         policy
+    }
+
+    /// Installs a username-aware password verifier.
+    ///
+    /// The verifier receives `(username, password)` bytes, where `username` is
+    /// the identity pinned by the first request (RFC 4252 §5). This is the
+    /// method a multi-account server should use: a username-agnostic verifier
+    /// cannot deny a password for the wrong account before checking it, and a
+    /// username-aware one can allow user A while denying user B.
+    ///
+    /// Installing this replaces any username-agnostic password verifier or
+    /// decision callback.
+    #[must_use]
+    pub fn with_user_password_verifier<F>(mut self, verifier: F) -> Self
+    where
+        F: for<'username, 'password> Fn(&'username [u8], &'password [u8]) -> bool + 'static,
+    {
+        self.user_password_verifier = Some(Box::new(UserPasswordCallback(verifier)));
+        self.user_password_decision_callback = None;
+        self.password_verifier = None;
+        self.password_decision_callback = None;
+        self
+    }
+
+    /// Installs a username-aware password decision callback.
+    ///
+    /// Like [`Self::with_user_password_verifier`] but able to return
+    /// [`PasswordDecision::PartialSuccess`] to require a further factor for a
+    /// specific account.
+    ///
+    /// Installing this replaces any username-agnostic password verifier or
+    /// decision callback.
+    #[must_use]
+    pub fn with_user_password_decision<F>(mut self, callback: F) -> Self
+    where
+        F: for<'username, 'password> Fn(&'username [u8], &'password [u8]) -> PasswordDecision
+            + 'static,
+    {
+        self.user_password_decision_callback =
+            Some(Box::new(UserPasswordDecisionCallbackFn(callback)));
+        self.user_password_verifier = None;
+        self.password_verifier = None;
+        self.password_decision_callback = None;
+        self
     }
 
     /// Installs a password callback whose error is reduced to rejection.
@@ -2108,7 +2315,11 @@ impl ServerAuthPolicy {
         self
     }
 
-    /// Installs a one-round keyboard-interactive callback.
+    /// Installs a keyboard-interactive callback.
+    ///
+    /// Returning [`KeyboardInteractiveServerDecision::Challenge`] starts a
+    /// round; returning another challenge from a later invocation continues
+    /// the exchange, up to [`MAX_KEYBOARD_INTERACTIVE_ROUNDS`] rounds.
     #[must_use]
     pub fn with_keyboard_interactive_callback<F>(mut self, callback: F) -> Self
     where
@@ -2229,6 +2440,12 @@ impl ServerAuthPolicy {
     }
 
     /// Installs an additional public-key policy callback.
+    ///
+    /// The callback does not receive the username. A server that hosts more
+    /// than one account should prefer [`Self::with_user_public_key_verifier`],
+    /// which is called with the pinned username and can allow user A while
+    /// denying user B; the account can otherwise only be checked after the
+    /// fact against [`ServerAuthSuccess::username`].
     #[must_use]
     pub fn with_public_key_verifier<F>(mut self, verifier: F) -> Self
     where
@@ -2241,6 +2458,28 @@ impl ServerAuthPolicy {
             + 'static,
     {
         self.public_key_verifier = Some(Box::new(PublicKeyCallback(verifier)));
+        self.user_public_key_verifier = None;
+        self
+    }
+
+    /// Installs an additional username-aware public-key policy callback.
+    ///
+    /// The callback receives `(username, algorithm, public_key_blob)` after the
+    /// signature verified and the key matched the authorized-key set. It is
+    /// the method a multi-account server should use; installing it replaces any
+    /// username-agnostic public-key verifier.
+    #[must_use]
+    pub fn with_user_public_key_verifier<F>(mut self, verifier: F) -> Self
+    where
+        F: for<'username, 'algorithm, 'key> Fn(
+                &'username [u8],
+                &'algorithm str,
+                &'key [u8],
+            ) -> bool
+            + 'static,
+    {
+        self.user_public_key_verifier = Some(Box::new(UserPublicKeyCallback(verifier)));
+        self.public_key_verifier = None;
         self
     }
 
@@ -2290,7 +2529,10 @@ impl ServerAuthPolicy {
     /// Returns whether a password callback is configured.
     #[must_use]
     pub fn password_enabled(&self) -> bool {
-        self.password_verifier.is_some() || self.password_decision_callback.is_some()
+        self.user_password_verifier.is_some()
+            || self.user_password_decision_callback.is_some()
+            || self.password_verifier.is_some()
+            || self.password_decision_callback.is_some()
     }
 
     /// Returns whether a keyboard-interactive callback is configured.
@@ -2328,7 +2570,28 @@ impl ServerAuthPolicy {
         methods
     }
 
-    fn check_password(&self, password: &str) -> Result<PasswordDecision, AuthError> {
+    fn check_password(
+        &self,
+        username: &[u8],
+        password: &str,
+    ) -> Result<PasswordDecision, AuthError> {
+        if let Some(callback) = &self.user_password_decision_callback {
+            return match catch_unwind(AssertUnwindSafe(|| {
+                callback.decide(username, password.as_bytes())
+            })) {
+                Ok(decision) => Ok(decision),
+                Err(_panic_payload) => Err(AuthError::CallbackPanicked),
+            };
+        }
+        if let Some(verifier) = &self.user_password_verifier {
+            return match catch_unwind(AssertUnwindSafe(|| {
+                verifier.verify(username, password.as_bytes())
+            })) {
+                Ok(true) => Ok(PasswordDecision::Accept),
+                Ok(false) => Ok(PasswordDecision::Reject),
+                Err(_panic_payload) => Err(AuthError::CallbackPanicked),
+            };
+        }
         if let Some(callback) = &self.password_decision_callback {
             return match catch_unwind(AssertUnwindSafe(|| callback.decide(password))) {
                 Ok(decision) => Ok(decision),
@@ -2347,11 +2610,20 @@ impl ServerAuthPolicy {
 
     fn check_public_key(
         &self,
+        username: &[u8],
         algorithm: &str,
         blob: &[u8],
         signed_bytes: &[u8],
         signature_blob: &[u8],
     ) -> Result<bool, AuthError> {
+        if let Some(verifier) = &self.user_public_key_verifier {
+            return match catch_unwind(AssertUnwindSafe(|| {
+                verifier.verify(username, algorithm, blob)
+            })) {
+                Ok(accepted) => Ok(accepted),
+                Err(_panic_payload) => Err(AuthError::CallbackPanicked),
+            };
+        }
         let Some(verifier) = &self.public_key_verifier else {
             return Ok(true);
         };
@@ -2398,7 +2670,16 @@ pub enum ServerAuthStep {
     /// The service request was accepted.
     ServiceAccepted,
     /// A public-key query was answered with `SSH_MSG_USERAUTH_PK_OK`.
+    ///
+    /// This is only for `SSH_MSG_USERAUTH_PK_OK`; a challenge from a
+    /// multi-round method does not reuse it.
     PublicKeyQueryAccepted,
+    /// A multi-round authentication method such as `keyboard-interactive` or
+    /// GSSAPI sent a challenge/token and expects the peer's next
+    /// method-specific packet.
+    ///
+    /// No credential has been accepted yet: the exchange is still in progress.
+    MethodProgress,
     /// A credential was rejected and a failure response was written.
     Failure,
     /// A credential was accepted and the transport was marked authenticated.
@@ -2408,32 +2689,97 @@ pub enum ServerAuthStep {
 }
 
 /// A successful server authentication result.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+///
+/// The username is the identity pinned by the connection's first
+/// `SSH_MSG_USERAUTH_REQUEST` (RFC 4252 §5) and is what every accepted
+/// credential was checked against.
+#[derive(Clone, Eq, PartialEq)]
 pub struct ServerAuthSuccess {
     attempts: usize,
+    username: Vec<u8>,
 }
 
 impl ServerAuthSuccess {
     /// Returns the number of user-authentication requests consumed.
     #[must_use]
-    pub const fn attempts(self) -> usize {
+    pub const fn attempts(&self) -> usize {
         self.attempts
+    }
+
+    /// Returns the authenticated username bytes.
+    #[must_use]
+    pub fn username(&self) -> &[u8] {
+        &self.username
+    }
+
+    /// Returns the authenticated username as UTF-8 when it is valid UTF-8.
+    #[must_use]
+    pub fn username_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.username).ok()
     }
 }
 
-/// Persisted protocol state for a nonblocking server authentication loop.
+impl fmt::Debug for ServerAuthSuccess {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The username is caller identity data: report its length only, the
+        // same policy `ClientAuthenticator` applies to its own username.
+        formatter
+            .debug_struct("ServerAuthSuccess")
+            .field("attempts", &self.attempts)
+            .field("username_len", &self.username.len())
+            .finish()
+    }
+}
+
+/// A lightweight, cloneable progress snapshot of a server authentication loop.
 ///
-/// The state is small and contains no packet bytes or credentials. It lets a
-/// caller reconstruct a short-lived [`ServerAuthenticator`] for each available
-/// input chunk without replaying service negotiation or attempt accounting.
+/// It records only what survives between steps: whether service negotiation
+/// completed, the username pinned by the first request (RFC 4252 §5), the
+/// number of user-authentication requests consumed, whether the banner has been
+/// written, and whether the exchange finished or exhausted its retry budget.
+///
+/// It contains no packet bytes and no credentials, and its `Debug`
+/// implementation reports the pinned username by length rather than value.
+///
+/// # Snapshot, not a resumable exchange
+///
+/// This is not a complete serialization of the state machine. In particular it
+/// does **not** persist an in-flight multi-round exchange: neither the pending
+/// `keyboard-interactive` challenge and its round count, nor the pending GSSAPI
+/// exchange context. [`ServerAuthenticator::from_state`] therefore starts with
+/// no pending exchange.
+///
+/// A caller using `keyboard-interactive` or GSSAPI **must retain one
+/// [`ServerAuthenticator`] across its `step()` calls** instead of rebuilding a
+/// fresh one from this snapshot between steps. Rebuilding loses the pending
+/// exchange, so the peer's next method-specific packet is unsolicited and fails
+/// closed with [`AuthError::UnexpectedMessage`].
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ServerAuthState {
     service_accepted: bool,
     attempts: usize,
     finished: bool,
     exhausted: bool,
     banner_sent: bool,
+    username: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for ServerAuthState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The pinned username is caller identity data and is not printed, in
+        // line with `ServerAuthenticator` and `ClientAuthenticator`.
+        formatter
+            .debug_struct("ServerAuthState")
+            .field("service_accepted", &self.service_accepted)
+            .field("attempts", &self.attempts)
+            .field("finished", &self.finished)
+            .field("exhausted", &self.exhausted)
+            .field("banner_sent", &self.banner_sent)
+            .field("username_pinned", &self.username.is_some())
+            .field("username_len", &self.username.as_ref().map_or(0, Vec::len))
+            .finish()
+    }
 }
 
 impl ServerAuthState {
@@ -2446,37 +2792,50 @@ impl ServerAuthState {
             finished: false,
             exhausted: false,
             banner_sent: false,
+            username: None,
         }
     }
 
     /// Returns whether service negotiation has completed.
     #[must_use]
-    pub const fn service_accepted(self) -> bool {
+    pub const fn service_accepted(&self) -> bool {
         self.service_accepted
     }
 
     /// Returns the number of user-authentication requests consumed.
     #[must_use]
-    pub const fn attempts(self) -> usize {
+    pub const fn attempts(&self) -> usize {
         self.attempts
     }
 
     /// Returns whether message 52 has been sent.
     #[must_use]
-    pub const fn finished(self) -> bool {
+    pub const fn finished(&self) -> bool {
         self.finished
     }
 
     /// Returns whether the retry policy has been closed.
     #[must_use]
-    pub const fn exhausted(self) -> bool {
+    pub const fn exhausted(&self) -> bool {
         self.exhausted
     }
 
     /// Returns whether the configured server banner has been written.
     #[must_use]
-    pub const fn banner_sent(self) -> bool {
+    pub const fn banner_sent(&self) -> bool {
         self.banner_sent
+    }
+
+    /// Returns the username pinned by the first request, if any.
+    #[must_use]
+    pub fn username(&self) -> Option<&[u8]> {
+        self.username.as_deref()
+    }
+
+    /// Returns whether a username has been pinned by the first request.
+    #[must_use]
+    pub const fn has_pinned_username(&self) -> bool {
+        self.username.is_some()
     }
 }
 
@@ -2544,13 +2903,19 @@ where
 {
     /// Creates a server authentication state machine.
     #[must_use]
-    pub const fn new(transport: &'a mut ServerTransport<S>, policy: &'a ServerAuthPolicy) -> Self {
+    pub fn new(transport: &'a mut ServerTransport<S>, policy: &'a ServerAuthPolicy) -> Self {
         Self::from_state(transport, policy, ServerAuthState::initial())
     }
 
-    /// Creates a state machine from previously persisted protocol state.
+    /// Creates a state machine from a previously persisted progress snapshot.
+    ///
+    /// [`ServerAuthState`] is a snapshot, not a resumable exchange: it does not
+    /// carry an in-flight `keyboard-interactive` challenge or GSSAPI exchange
+    /// context. This constructor therefore starts with no pending exchange, and
+    /// a caller using either method must retain one authenticator across its
+    /// `step()` calls rather than rebuilding it from a snapshot between steps.
     #[must_use]
-    pub const fn from_state(
+    pub fn from_state(
         transport: &'a mut ServerTransport<S>,
         policy: &'a ServerAuthPolicy,
         state: ServerAuthState,
@@ -2564,10 +2929,12 @@ where
         }
     }
 
-    /// Returns the current protocol state for nonblocking callers.
+    /// Returns a clone of the current progress snapshot for nonblocking callers.
+    ///
+    /// See [`ServerAuthState`] for what the snapshot does and does not retain.
     #[must_use]
-    pub const fn state(&self) -> ServerAuthState {
-        self.state
+    pub fn state(&self) -> ServerAuthState {
+        self.state.clone()
     }
 
     /// Returns whether the service request has been accepted.
@@ -2583,6 +2950,17 @@ where
     }
 
     /// Processes one complete authentication packet.
+    ///
+    /// # Nonblocking I/O
+    ///
+    /// Inbound reads may be nonblocking: a stream with no complete packet yields
+    /// [`ServerAuthStep::NeedMoreData`] without consuming protocol state.
+    /// Outbound authentication replies are different: every write performed
+    /// while handling a packet expects a writable stream. A blocked or failed
+    /// write is reported as [`AuthError::Transport`], and this state machine
+    /// does not buffer or replay a partially written reply — the caller must
+    /// treat the exchange as failed or retry at its transport's documented
+    /// granularity.
     ///
     /// # Errors
     ///
@@ -2616,7 +2994,10 @@ where
     /// This is the transport-independent half of [`Self::step`] for callers
     /// that own a packet source other than [`ServerTransport::read_auth_packet`].
     /// Keyboard-interactive info responses are routed only to a pending
-    /// challenge. An unsolicited response never authenticates.
+    /// challenge, and RFC 4462 GSSAPI messages only to a pending GSSAPI
+    /// exchange. An unsolicited method-specific packet never authenticates and
+    /// is reported as [`AuthError::UnexpectedMessage`]; it cannot consume the
+    /// attempt budget or keep [`Self::run`] looping.
     ///
     /// # Errors
     ///
@@ -2638,7 +3019,9 @@ where
             SSH_MSG_USERAUTH_GSSAPI_RESPONSE
             | SSH_MSG_USERAUTH_GSSAPI_TOKEN
             | SSH_MSG_USERAUTH_GSSAPI_EXCHANGE_COMPLETE
-            | neotales_ssh::gssapi::SSH_MSG_USERAUTH_GSSAPI_MIC => {
+            | neotales_ssh::gssapi::SSH_MSG_USERAUTH_GSSAPI_MIC
+                if self.pending_gssapi.is_some() =>
+            {
                 self.handle_gssapi_packet(payload)
             }
             _ => Err(AuthError::UnexpectedMessage),
@@ -2647,22 +3030,31 @@ where
 
     /// Runs steps until success or until a nonblocking stream needs input.
     ///
+    /// # Nonblocking I/O
+    ///
+    /// Inbound reads may be nonblocking, in which case [`Self::step`] reports
+    /// [`ServerAuthStep::NeedMoreData`] and this method returns
+    /// [`AuthError::NeedMoreData`] for the caller to retry later. Outbound
+    /// authentication replies expect a writable stream: a blocked write is
+    /// [`AuthError::Transport`], not `NeedMoreData`, and no reply is buffered
+    /// for replay here.
+    ///
     /// # Errors
     ///
-    /// Returns the same protocol and policy errors as [`Self::step`]. A
-    /// nonblocking caller should handle [`AuthError::NeedMoreData`] by
-    /// invoking [`Self::step`] again later.
+    /// Returns the same protocol and policy errors as [`Self::step`].
     pub fn run(&mut self) -> Result<ServerAuthSuccess, AuthError> {
         loop {
             match self.step()? {
                 ServerAuthStep::Authenticated => {
                     return Ok(ServerAuthSuccess {
                         attempts: self.state.attempts,
+                        username: self.state.username.clone().unwrap_or_default(),
                     });
                 }
                 ServerAuthStep::NeedMoreData => return Err(AuthError::NeedMoreData),
                 ServerAuthStep::ServiceAccepted
                 | ServerAuthStep::PublicKeyQueryAccepted
+                | ServerAuthStep::MethodProgress
                 | ServerAuthStep::Failure => {}
             }
         }
@@ -2721,6 +3113,10 @@ where
             self.write_failure()?;
             return Err(AuthError::InvalidRequest);
         }
+        if let Err(error) = self.pin_username(header.username) {
+            self.write_failure()?;
+            return Err(error);
+        }
 
         let result = if header.method == b"none" {
             if header.position != payload.len() {
@@ -2742,7 +3138,7 @@ where
         } else if header.method == SSH_PUBLICKEY_METHOD.as_bytes() {
             self.handle_publickey(header.username, payload, header.position)
         } else if header.method == SSH_PASSWORD_METHOD.as_bytes() {
-            self.handle_password(payload, header.position)
+            self.handle_password(header.username, payload, header.position)
         } else if header.method == SSH_KEYBOARD_INTERACTIVE_METHOD.as_bytes() {
             self.handle_keyboard_interactive(header.username, payload, header.position)
         } else if header.method == GSSAPI_WITH_MIC_METHOD.as_bytes() {
@@ -2757,6 +3153,23 @@ where
                 self.write_failure()?;
                 Err(error)
             }
+        }
+    }
+
+    /// Pins the first request's username and rejects any later change.
+    ///
+    /// RFC 4252 §5 defines the username as the account the connection is
+    /// authenticating as. Pinning it on the first request means a second
+    /// request — including one after [`PasswordDecision::PartialSuccess`] —
+    /// cannot silently switch accounts mid-exchange.
+    fn pin_username(&mut self, username: &[u8]) -> Result<(), AuthError> {
+        match &self.state.username {
+            None => {
+                self.state.username = Some(username.to_vec());
+                Ok(())
+            }
+            Some(pinned) if pinned.as_slice() == username => Ok(()),
+            Some(_) => Err(AuthError::UsernameMismatch),
         }
     }
 
@@ -2854,6 +3267,7 @@ where
         // The algorithm has already passed the policy allowlist and key parser.
         let algorithm_name = std::str::from_utf8(&algorithm).map_err(|_| AuthError::InvalidKey)?;
         if self.policy.check_public_key(
+            username,
             algorithm_name,
             &key_blob,
             &signed_bytes,
@@ -2868,6 +3282,7 @@ where
 
     fn handle_password(
         &mut self,
+        username: &[u8],
         payload: &[u8],
         method_position: usize,
     ) -> Result<ServerAuthStep, AuthError> {
@@ -2881,7 +3296,7 @@ where
             Ok(password) => password,
             Err(_error) => return Err(AuthError::InvalidRequest),
         };
-        match self.policy.check_password(password)? {
+        match self.policy.check_password(username, password)? {
             PasswordDecision::Accept => self.write_success(),
             PasswordDecision::Reject => {
                 self.write_failure()?;
@@ -2931,21 +3346,34 @@ where
             username: username.to_vec(),
             exchange,
         });
-        Ok(ServerAuthStep::PublicKeyQueryAccepted)
+        Ok(ServerAuthStep::MethodProgress)
     }
 
     /// Handles one already-read RFC 4462 GSSAPI packet.
     ///
-    /// Normal transport dispatch routes tokens and MIC here. A mechanism
-    /// `Accept` only permits verification of message 66 over the session,
-    /// username, service and method. Message 63 never authenticates.
+    /// Normal transport dispatch routes tokens and MIC here, but only while a
+    /// GSSAPI exchange started by a `gssapi-with-mic` request is pending.
+    /// Calling this without accepted service negotiation and a pending exchange
+    /// is an unsolicited packet: it returns [`AuthError::UnexpectedMessage`]
+    /// rather than a benign failure, so it cannot consume attempts or keep
+    /// [`Self::run`] spinning. A mechanism `Accept` only permits verification
+    /// of message 66 over the session, username, service and method; message 63
+    /// never authenticates.
     ///
     /// # Errors
     ///
+    /// Unsolicited packets return [`AuthError::UnexpectedMessage`].
     /// Mechanism/protocol failures return a normal authentication failure and
-    /// discard the pending context. Only a failure to write the response is
-    /// returned as an error; failure never marks the transport authenticated.
+    /// discard the pending context. Only an unsolicited packet or a failure to
+    /// write the response is returned as an error; failure never marks the
+    /// transport authenticated.
     pub fn handle_gssapi_packet(&mut self, payload: &[u8]) -> Result<ServerAuthStep, AuthError> {
+        if !self.state.service_accepted || self.pending_gssapi.is_none() {
+            // Fail closed instead of writing a failure without charging an
+            // attempt: an unsolicited method-specific packet is not a
+            // credential and must not be able to extend the exchange.
+            return Err(AuthError::UnexpectedMessage);
+        }
         let result = self.handle_gssapi_packet_inner(payload);
         if result.is_err() {
             self.pending_gssapi = None;
@@ -3018,10 +3446,10 @@ where
                 self.transport
                     .write_auth_packet(&response)
                     .map_err(map_server_transport_error)?;
-                Ok(ServerAuthStep::PublicKeyQueryAccepted)
+                Ok(ServerAuthStep::MethodProgress)
             }
             GssapiExchangeAction::AwaitExchangeComplete | GssapiExchangeAction::AwaitToken => {
-                Ok(ServerAuthStep::PublicKeyQueryAccepted)
+                Ok(ServerAuthStep::MethodProgress)
             }
             GssapiExchangeAction::Complete => Err(AuthError::Gssapi(GssapiError::InvalidState)),
         }
@@ -3058,13 +3486,16 @@ where
             rounds: 1,
         });
         self.write_keyboard_interactive_request(&challenge)?;
-        Ok(ServerAuthStep::PublicKeyQueryAccepted)
+        Ok(ServerAuthStep::MethodProgress)
     }
 
     /// Handles one RFC 4256 info response after a challenge was written.
     ///
-    /// The normal `step` path routes message 61 here too. At most 32 challenges
-    /// may be sent for one method request; additional rounds fail closed.
+    /// The normal `step` path routes message 61 here too. At most
+    /// [`MAX_KEYBOARD_INTERACTIVE_ROUNDS`] challenges may be sent for one method
+    /// request; additional rounds fail closed. Challenge rounds are counted
+    /// here, separately from `ServerAuthPolicy::max_attempts`, which only
+    /// counts user-authentication requests.
     ///
     /// # Errors
     ///
@@ -3113,7 +3544,7 @@ where
                     challenge,
                     rounds: pending.rounds + 1,
                 });
-                Ok(ServerAuthStep::PublicKeyQueryAccepted)
+                Ok(ServerAuthStep::MethodProgress)
             }
         }
     }
@@ -3903,6 +4334,12 @@ where
         }
     }
 
+    /// Runs one bounded RFC 4256 keyboard-interactive exchange.
+    ///
+    /// One [`SSH_MSG_USERAUTH_REQUEST`] is the authentication attempt; every
+    /// info request/info response round after it is counted against
+    /// [`MAX_KEYBOARD_INTERACTIVE_ROUNDS`] only, never against `max_attempts`.
+    /// That keeps multi-round MFA inside a single attempt budget.
     fn authenticate_keyboard_interactive(
         &mut self,
         responder: &dyn KeyboardInteractiveResponder,
@@ -3961,7 +4398,9 @@ where
                 return Err(AuthError::InvalidRequest);
             }
 
-            self.consume_attempt()?;
+            // The round counter above bounds the exchange. Sending an info
+            // response is not a new authentication attempt, so it does not
+            // consume `max_attempts`.
             let response = PlaintextBytes::new(
                 PlaintextSlot::AuthRequest,
                 encode_keyboard_interactive_response(&responses)?,

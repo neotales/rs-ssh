@@ -416,6 +416,10 @@ impl SshClient<crate::ClientTransport<TcpStream>> {
         let stream = TcpStream::connect((host, port.unwrap_or(22)))?;
         let mut transport = ClientConfig::new()
             .connect(stream, |key| if *key == pin { Ok(()) } else { Err(()) })?;
+        // Two attempts per method: a public-key method spends one on its query
+        // and one on the signed request. Keyboard-interactive challenge rounds
+        // are capped separately by `MAX_KEYBOARD_INTERACTIVE_ROUNDS` and do not
+        // consume this budget, so a multi-round exchange still fits.
         crate::authenticate_client(
             &mut transport,
             username,

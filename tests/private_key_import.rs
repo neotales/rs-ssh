@@ -18,7 +18,7 @@ fn pkcs8_imports_ed25519_rsa_and_all_implemented_nist_curves()
     );
     let rsa = rsa::PrivateKey::new(
         &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
-        1024,
+        2048,
     )?;
     let imported = import_pkcs8_der(rsa.to_pkcs8_der()?.as_bytes())?;
     assert_eq!(

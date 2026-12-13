@@ -629,6 +629,7 @@ fn signer(seed: u8) -> Ed25519Signer {
 enum KeyboardScript {
     Success,
     PromptCount(usize),
+    Rounds(usize),
 }
 
 struct AuthDriver<'a> {
@@ -639,12 +640,12 @@ struct AuthDriver<'a> {
     handshake_started: Cell<bool>,
     transport: RefCell<Option<ServerTransport<Stream<'a>>>>,
     policy: ServerAuthPolicy,
-    state: Cell<ServerAuthState>,
+    state: RefCell<ServerAuthState>,
     error: RefCell<Option<AuthError>>,
     authenticated: Cell<bool>,
     scripted: bool,
     keyboard_script: Option<KeyboardScript>,
-    script_step: Cell<u8>,
+    script_step: Cell<usize>,
     paused: bool,
 }
 
@@ -713,10 +714,10 @@ impl<'a> AuthDriver<'a> {
             let mut authenticator = auth::ServerAuthenticator::from_state(
                 &mut transport,
                 &self.policy,
-                self.state.get(),
+                self.state.borrow().clone(),
             );
             let result = authenticator.step();
-            self.state.set(authenticator.state());
+            *self.state.borrow_mut() = authenticator.state();
             result
         };
         match result {
@@ -725,6 +726,7 @@ impl<'a> AuthDriver<'a> {
                 ServerAuthStep::NeedMoreData
                 | ServerAuthStep::ServiceAccepted
                 | ServerAuthStep::PublicKeyQueryAccepted
+                | ServerAuthStep::MethodProgress
                 | ServerAuthStep::Failure,
             )
             | Err(AuthError::NeedMoreData) => {}
@@ -737,19 +739,6 @@ impl<'a> AuthDriver<'a> {
         let Some(mut transport) = self.transport.borrow_mut().take() else {
             return;
         };
-        if self.keyboard_script.is_some() && self.script_step.get() >= 2 {
-            let result = transport
-                .write_payload(&[auth::SSH_MSG_USERAUTH_SUCCESS])
-                .map_err(AuthError::from);
-            if result.is_ok() {
-                self.script_step.set(3);
-            }
-            if let Err(error) = result {
-                self.set_error(error);
-            }
-            *self.transport.borrow_mut() = Some(transport);
-            return;
-        }
         let payload = match transport.read_auth_packet() {
             Ok(payload) => payload,
             Err(ServerTransportError::Transport(TransportError::Io(error)))
@@ -781,12 +770,12 @@ impl<'a> AuthDriver<'a> {
                 Some(auth::SSH_MSG_USERAUTH_REQUEST) => {
                     if let Some(script) = self.keyboard_script {
                         let count = match script {
-                            KeyboardScript::Success => 1,
+                            KeyboardScript::Success | KeyboardScript::Rounds(_) => 1,
                             KeyboardScript::PromptCount(count) => count,
                         };
                         let request = keyboard_info_request(count)?;
                         transport.write_payload(&request).map_err(AuthError::from)?;
-                        self.script_step.set(2);
+                        self.script_step.set(1);
                         return Ok(());
                     }
                     let mut banner = Writer::new();
@@ -803,6 +792,26 @@ impl<'a> AuthDriver<'a> {
                     transport
                         .write_payload(&failure.into_bytes())
                         .map_err(AuthError::from)
+                }
+                Some(auth::SSH_MSG_USERAUTH_INFO_RESPONSE) => {
+                    let script = self.keyboard_script.ok_or(AuthError::UnexpectedMessage)?;
+                    let sent = self.script_step.get();
+                    match script {
+                        KeyboardScript::Rounds(rounds) if sent < rounds => {
+                            let request = keyboard_info_request(1)?;
+                            transport.write_payload(&request).map_err(AuthError::from)?;
+                            self.script_step.set(sent + 1);
+                        }
+                        KeyboardScript::Success
+                        | KeyboardScript::PromptCount(_)
+                        | KeyboardScript::Rounds(_) => {
+                            transport
+                                .write_payload(&[auth::SSH_MSG_USERAUTH_SUCCESS])
+                                .map_err(AuthError::from)?;
+                            self.script_step.set(sent + 1);
+                        }
+                    }
+                    Ok(())
                 }
                 _ => Err(AuthError::UnexpectedMessage),
             }
@@ -842,7 +851,7 @@ fn connect_auth_pair<'a>(
         handshake_started: Cell::new(false),
         transport: RefCell::new(None),
         policy,
-        state: Cell::new(ServerAuthState::initial()),
+        state: RefCell::new(ServerAuthState::initial()),
         error: RefCell::new(None),
         authenticated: Cell::new(false),
         scripted: false,
@@ -870,7 +879,7 @@ fn connect_paused_auth_pair<'a>(
         handshake_started: Cell::new(false),
         transport: RefCell::new(None),
         policy: ServerAuthPolicy::new(1)?,
-        state: Cell::new(ServerAuthState::initial()),
+        state: RefCell::new(ServerAuthState::initial()),
         error: RefCell::new(None),
         authenticated: Cell::new(false),
         scripted: false,
@@ -897,7 +906,7 @@ fn connect_scripted_pair<'a>(
         handshake_started: Cell::new(false),
         transport: RefCell::new(None),
         policy: ServerAuthPolicy::new(1)?,
-        state: Cell::new(ServerAuthState::initial()),
+        state: RefCell::new(ServerAuthState::initial()),
         error: RefCell::new(None),
         authenticated: Cell::new(false),
         scripted: true,
@@ -925,7 +934,7 @@ fn connect_keyboard_scripted_pair<'a>(
         handshake_started: Cell::new(false),
         transport: RefCell::new(None),
         policy: ServerAuthPolicy::new(1)?,
-        state: Cell::new(ServerAuthState::initial()),
+        state: RefCell::new(ServerAuthState::initial()),
         error: RefCell::new(None),
         authenticated: Cell::new(false),
         scripted: true,
@@ -951,6 +960,13 @@ fn connect_keyboard_prompt_count_pair(
     count: usize,
 ) -> Result<(ClientTransport<Stream<'_>>, Rc<AuthDriver<'_>>), Box<dyn std::error::Error>> {
     connect_keyboard_scripted_pair(config, KeyboardScript::PromptCount(count))
+}
+
+fn connect_keyboard_rounds_pair(
+    config: &ServerConfig,
+    rounds: usize,
+) -> Result<(ClientTransport<Stream<'_>>, Rc<AuthDriver<'_>>), Box<dyn std::error::Error>> {
+    connect_keyboard_scripted_pair(config, KeyboardScript::Rounds(rounds))
 }
 
 fn keyboard_info_request(count: usize) -> Result<Vec<u8>, AuthError> {
@@ -1169,7 +1185,7 @@ fn password_authentication_retries_and_redacts_diagnostics()
     assert!(!format!("{error:?}").contains(DISTINCTIVE));
     assert!(!format!("{error}").contains(DISTINCTIVE));
     assert!(!format!("{:?}", ClientAuthMethod::password(DISTINCTIVE)).contains(DISTINCTIVE));
-    assert!(!driver.state.get().finished());
+    assert!(!driver.state.borrow().finished());
 
     let result = authenticator.authenticate(&[ClientAuthMethod::password(PASSWORD)])?;
     assert_eq!(result.method(), AuthMethodKind::Password);
@@ -1326,6 +1342,7 @@ fn changed_session_id_and_mutated_request_are_rejected() -> Result<(), Box<dyn s
     request_service(&mut client)?;
     request_publickey_query(
         &mut client,
+        b"alice",
         auth::SSH_ED25519,
         auth_signer.public_key_blob()?.as_slice(),
     )?;
@@ -1367,7 +1384,10 @@ fn changed_session_id_and_mutated_request_are_rejected() -> Result<(), Box<dyn s
     let mut valid_signature_writer = Writer::new();
     valid_signature_writer.write_string(&valid_signature)?;
     mutated.extend_from_slice(valid_signature_writer.as_bytes());
-    mutated[5] = b'x';
+    // Flip one signature byte, not the username: the pinned identity must stay
+    // "alice" so this exercises the signature check rather than the pin.
+    let last = mutated.last_mut().ok_or("mutated request is empty")?;
+    *last ^= 1;
     client.write_payload(&mutated)?;
     assert_eq!(
         client.read_payload()?.first(),
@@ -1411,7 +1431,7 @@ fn rsa_pss_and_sha1_signatures_are_rejected_for_sha256() -> Result<(), Box<dyn s
         let policy = ServerAuthPolicy::new(3)?.with_authorized_key(&auth_blob)?;
         let (mut client, driver) = connect_auth_pair(&config, policy)?;
         request_service(&mut client)?;
-        request_publickey_query(&mut client, auth::SSH_RSA_SHA2_256, &auth_blob)?;
+        request_publickey_query(&mut client, b"rsa-user", auth::SSH_RSA_SHA2_256, &auth_blob)?;
         let prefix = publickey_request(b"rsa-user", auth::SSH_RSA_SHA2_256, true, &auth_blob)?;
         let mut signed_writer = Writer::new();
         signed_writer.write_string(client.session_id())?;
@@ -1655,7 +1675,7 @@ fn server_keyboard_callback_completes_one_matching_round() -> Result<(), Box<dyn
     client.write_payload(&request.clone().into_bytes())?;
     assert_eq!(
         authenticator.handle_auth_packet(&request.into_bytes())?,
-        ServerAuthStep::PublicKeyQueryAccepted
+        ServerAuthStep::MethodProgress
     );
 
     let response = auth::encode_keyboard_interactive_response(&["correct response".to_owned()])?;
@@ -1723,7 +1743,9 @@ fn keyboard_interactive_sends_one_matching_response() -> Result<(), Box<dyn std:
         Some(PlaintextDrop::Wiped)
     );
     assert!(seen_prompt.get());
-    assert_eq!(authenticator.attempts(), 2);
+    // One method request is one attempt; the info-request/response round is
+    // charged against the keyboard-interactive round cap instead.
+    assert_eq!(authenticator.attempts(), 1);
     let server = driver.take_server().ok_or("server transport was lost")?;
     assert!(!server.is_authenticated());
     if let Some(error) = driver.take_error() {
@@ -1758,6 +1780,572 @@ fn keyboard_interactive_rejects_an_info_request_with_33_prompts()
     Ok(())
 }
 
+fn password_request(username: &str, password: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut writer = Writer::new();
+    writer.write_byte(auth::SSH_MSG_USERAUTH_REQUEST);
+    writer.write_string(username)?;
+    writer.write_string(auth::SSH_CONNECTION_SERVICE)?;
+    writer.write_string(auth::SSH_PASSWORD_METHOD)?;
+    writer.write_boolean(false);
+    writer.write_string(password)?;
+    Ok(writer.into_bytes())
+}
+
+fn complete_service<S>(
+    client: &mut ClientTransport<S>,
+    authenticator: &mut auth::ServerAuthenticator<'_, S>,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    S: Read + Write,
+{
+    let mut request = Writer::new();
+    request.write_byte(auth::SSH_MSG_SERVICE_REQUEST);
+    request.write_string(auth::SSH_USERAUTH_SERVICE)?;
+    client.write_payload(&request.into_bytes())?;
+    assert_eq!(authenticator.step()?, ServerAuthStep::ServiceAccepted);
+    assert_eq!(
+        client.read_payload()?.first(),
+        Some(&auth::SSH_MSG_SERVICE_ACCEPT)
+    );
+    Ok(())
+}
+
+#[test]
+fn unsolicited_gssapi_messages_fail_closed_before_and_after_service()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(225));
+    let (_client, driver) = connect_paused_auth_pair(&config)?;
+    let mut server = driver.take_server().ok_or("server transport was lost")?;
+    let policy = ServerAuthPolicy::new(2)?
+        .with_gssapi_token_callback(b"test-mechanism", |_token| {
+            neotales_ssh::gssapi::GssapiMechanismResult::accept()
+        });
+    let mut authenticator = auth::ServerAuthenticator::new(&mut server, &policy);
+
+    let packets = [
+        vec![auth::SSH_MSG_USERAUTH_GSSAPI_RESPONSE, 0, 0, 0, 1, b'x'],
+        vec![auth::SSH_MSG_USERAUTH_GSSAPI_TOKEN, 0, 0, 0, 1, b'x'],
+        vec![auth::SSH_MSG_USERAUTH_GSSAPI_EXCHANGE_COMPLETE],
+        vec![
+            neotales_ssh::gssapi::SSH_MSG_USERAUTH_GSSAPI_MIC,
+            0,
+            0,
+            0,
+            1,
+            b'x',
+        ],
+    ];
+    // Pre-service: no method-specific message is valid yet.
+    for packet in &packets {
+        assert_eq!(
+            authenticator.handle_auth_packet(packet).unwrap_err(),
+            AuthError::UnexpectedMessage
+        );
+        assert_eq!(
+            authenticator.handle_gssapi_packet(packet).unwrap_err(),
+            AuthError::UnexpectedMessage
+        );
+    }
+    assert_eq!(authenticator.attempts(), 0);
+    assert!(!authenticator.state().finished());
+    assert!(!authenticator.state().exhausted());
+
+    let mut service = Writer::new();
+    service.write_byte(auth::SSH_MSG_SERVICE_REQUEST);
+    service.write_string(auth::SSH_USERAUTH_SERVICE)?;
+    assert_eq!(
+        authenticator.handle_auth_packet(&service.into_bytes())?,
+        ServerAuthStep::ServiceAccepted
+    );
+
+    // Post-service but with no GSSAPI exchange in flight, every one of these is
+    // unsolicited and must not be counted as an attempt.
+    for packet in &packets {
+        assert_eq!(
+            authenticator.handle_auth_packet(packet).unwrap_err(),
+            AuthError::UnexpectedMessage
+        );
+        assert_eq!(
+            authenticator.handle_gssapi_packet(packet).unwrap_err(),
+            AuthError::UnexpectedMessage
+        );
+    }
+    assert_eq!(authenticator.attempts(), 0);
+    assert!(!authenticator.state().finished());
+    assert!(!authenticator.state().exhausted());
+    Ok(())
+}
+
+#[test]
+fn unsolicited_gssapi_token_returns_from_the_server_loop() -> Result<(), Box<dyn std::error::Error>>
+{
+    let config = ServerConfig::new(signer(226));
+    let (mut client, driver) = connect_paused_auth_pair(&config)?;
+    let mut server = driver.take_server().ok_or("server transport was lost")?;
+    let policy = ServerAuthPolicy::new(2)?
+        .with_gssapi_token_callback(b"test-mechanism", |_token| {
+            neotales_ssh::gssapi::GssapiMechanismResult::accept()
+        });
+
+    let mut service = Writer::new();
+    service.write_byte(auth::SSH_MSG_SERVICE_REQUEST);
+    service.write_string(auth::SSH_USERAUTH_SERVICE)?;
+    client.write_payload(&service.into_bytes())?;
+    // Message 61 with no pending exchange. If `run()` treated this as a
+    // benign failure it could loop until the attempt bound instead of
+    // returning on the first unsolicited packet.
+    client.write_payload(&[auth::SSH_MSG_USERAUTH_GSSAPI_TOKEN, 0, 0, 0, 1, b'x'])?;
+    assert_eq!(
+        auth::authenticate_server(&mut server, &policy).unwrap_err(),
+        AuthError::UnexpectedMessage
+    );
+    assert!(!server.is_authenticated());
+    Ok(())
+}
+
+#[test]
+fn username_is_pinned_and_switching_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(227));
+    let (mut client, driver) = connect_paused_auth_pair(&config)?;
+    let mut server = driver.take_server().ok_or("server transport was lost")?;
+    let policy = ServerAuthPolicy::new(4)?;
+    let policy = policy.with_password_callback(|password| password == "alice-secret");
+    let mut authenticator = auth::ServerAuthenticator::new(&mut server, &policy);
+    complete_service(&mut client, &mut authenticator)?;
+
+    client.write_payload(&password_request("alice", "wrong")?)?;
+    assert_eq!(authenticator.step()?, ServerAuthStep::Failure);
+    assert_eq!(
+        client.read_payload()?.first(),
+        Some(&auth::SSH_MSG_USERAUTH_FAILURE)
+    );
+    assert_eq!(
+        authenticator.state().username(),
+        Some(b"alice".as_slice()),
+        "the first request pins the username"
+    );
+    assert!(authenticator.state().has_pinned_username());
+
+    client.write_payload(&password_request("bob", "alice-secret")?)?;
+    assert_eq!(
+        authenticator.step().unwrap_err(),
+        AuthError::UsernameMismatch,
+        "a later request must not switch identity"
+    );
+    assert_eq!(
+        client.read_payload()?.first(),
+        Some(&auth::SSH_MSG_USERAUTH_FAILURE)
+    );
+    assert!(!authenticator.state().finished());
+    drop(authenticator);
+    assert!(!server.is_authenticated());
+    Ok(())
+}
+
+#[test]
+fn username_switching_after_partial_success_fails_closed() -> Result<(), Box<dyn std::error::Error>>
+{
+    let config = ServerConfig::new(signer(234));
+    let (mut client, driver) = connect_paused_auth_pair(&config)?;
+    let mut server = driver.take_server().ok_or("server transport was lost")?;
+    let policy = ServerAuthPolicy::new(4)?.with_password_decision_callback(|password| {
+        if password == "first" {
+            PasswordDecision::PartialSuccess
+        } else {
+            PasswordDecision::Reject
+        }
+    });
+    let mut authenticator = auth::ServerAuthenticator::new(&mut server, &policy);
+    complete_service(&mut client, &mut authenticator)?;
+
+    client.write_payload(&password_request("alice", "first")?)?;
+    assert_eq!(authenticator.step()?, ServerAuthStep::Failure);
+    let failure = client.read_payload()?;
+    assert_eq!(failure.first(), Some(&auth::SSH_MSG_USERAUTH_FAILURE));
+    let mut reader = neotales_ssh::Reader::new(&failure[1..]);
+    let _methods = reader.read_name_list()?;
+    assert!(
+        reader.read_boolean()?,
+        "the first factor is partial success"
+    );
+
+    // MFA must continue as the same account; a second username fails closed.
+    client.write_payload(&password_request("bob", "second")?)?;
+    assert_eq!(
+        authenticator.step().unwrap_err(),
+        AuthError::UsernameMismatch
+    );
+    assert!(!server.is_authenticated());
+    Ok(())
+}
+
+#[test]
+fn server_auth_success_reports_the_pinned_username() -> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(228));
+    let (mut client, driver) = connect_paused_auth_pair(&config)?;
+    let mut server = driver.take_server().ok_or("server transport was lost")?;
+    let policy = ServerAuthPolicy::new(2)?.with_password_callback(|password| password == "secret");
+
+    let mut service = Writer::new();
+    service.write_byte(auth::SSH_MSG_SERVICE_REQUEST);
+    service.write_string(auth::SSH_USERAUTH_SERVICE)?;
+    client.write_payload(&service.into_bytes())?;
+    client.write_payload(&password_request("alice", "secret")?)?;
+
+    let success = auth::authenticate_server(&mut server, &policy)?;
+    assert_eq!(success.username(), b"alice");
+    assert_eq!(success.username_str(), Some("alice"));
+    assert_eq!(success.attempts(), 1);
+    assert!(
+        !format!("{success:?}").contains("alice"),
+        "success diagnostics must redact the identity"
+    );
+    assert!(server.is_authenticated());
+    Ok(())
+}
+
+#[test]
+fn username_aware_password_verifier_allows_a_user_and_denies_another()
+-> Result<(), Box<dyn std::error::Error>> {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let policy = {
+        let seen = Rc::clone(&seen);
+        move |max_attempts: usize| {
+            let seen = Rc::clone(&seen);
+            ServerAuthPolicy::new(max_attempts).map(|policy| {
+                policy.with_user_password_verifier(move |username: &[u8], password: &[u8]| {
+                    seen.borrow_mut().push(username.to_vec());
+                    username == b"alice" && password == b"secret"
+                })
+            })
+        }
+    };
+
+    let config = ServerConfig::new(signer(229));
+    let (mut client, driver) = connect_auth_pair(&config, policy(2)?)?;
+    let mut authenticator = ClientAuthenticator::new(&mut client, "alice", 2)?;
+    assert_eq!(
+        authenticator
+            .authenticate(&[ClientAuthMethod::password("secret")])?
+            .method(),
+        AuthMethodKind::Password
+    );
+    let server = driver.take_server().ok_or("server transport was lost")?;
+    assert!(server.is_authenticated());
+    drop(authenticator);
+
+    let config = ServerConfig::new(signer(235));
+    let (mut client, driver) = connect_auth_pair(&config, policy(2)?)?;
+    let mut authenticator = ClientAuthenticator::new(&mut client, "bob", 2)?;
+    assert!(matches!(
+        authenticator.authenticate(&[ClientAuthMethod::password("secret")]),
+        Err(AuthError::AuthenticationFailed)
+    ));
+    let server = driver.take_server().ok_or("server transport was lost")?;
+    assert!(!server.is_authenticated());
+    assert_eq!(seen.borrow().len(), 2);
+    assert_eq!(seen.borrow()[0].as_slice(), b"alice");
+    assert_eq!(seen.borrow()[1].as_slice(), b"bob");
+    Ok(())
+}
+
+type SeenPublicKeys = Rc<RefCell<Vec<(Vec<u8>, String)>>>;
+
+#[test]
+fn username_aware_public_key_verifier_receives_the_username_and_algorithm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let seen: SeenPublicKeys = Rc::new(RefCell::new(Vec::new()));
+    let blob = signer(236).public_key_blob()?;
+    let make_policy = |max_attempts: usize, seen: &SeenPublicKeys| {
+        let seen = Rc::clone(seen);
+        let expected = blob.clone();
+        ServerAuthPolicy::new(max_attempts)
+            .and_then(|policy| policy.with_authorized_key(&expected))
+            .map(|policy| {
+                policy.with_user_public_key_verifier(
+                    move |username: &[u8], algorithm: &str, key: &[u8]| {
+                        seen.borrow_mut()
+                            .push((username.to_vec(), algorithm.to_owned()));
+                        username == b"alice" && key == expected.as_slice()
+                    },
+                )
+            })
+    };
+
+    let config = ServerConfig::new(signer(237));
+    let (mut client, driver) = connect_auth_pair(&config, make_policy(2, &seen)?)?;
+    let mut authenticator = ClientAuthenticator::new(&mut client, "alice", 2)?;
+    assert_eq!(
+        authenticator
+            .authenticate(&[ClientAuthMethod::public_key(PublicKeySigner::ed25519(
+                signer(236),
+            ))])?
+            .method(),
+        AuthMethodKind::PublicKey
+    );
+    let server = driver.take_server().ok_or("server transport was lost")?;
+    assert!(server.is_authenticated());
+    drop(authenticator);
+
+    let config = ServerConfig::new(signer(238));
+    let (mut client, driver) = connect_auth_pair(&config, make_policy(2, &seen)?)?;
+    let mut authenticator = ClientAuthenticator::new(&mut client, "bob", 2)?;
+    assert!(matches!(
+        authenticator.authenticate(&[ClientAuthMethod::public_key(PublicKeySigner::ed25519(
+            signer(236)
+        ))]),
+        Err(AuthError::AuthenticationFailed)
+    ));
+    let server = driver.take_server().ok_or("server transport was lost")?;
+    assert!(!server.is_authenticated());
+
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], (b"alice".to_vec(), "ssh-ed25519".to_owned()));
+    assert_eq!(seen[1], (b"bob".to_vec(), "ssh-ed25519".to_owned()));
+    Ok(())
+}
+
+#[test]
+fn publickey_query_still_returns_public_key_query_accepted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(239));
+    let (mut client, driver) = connect_paused_auth_pair(&config)?;
+    let mut server = driver.take_server().ok_or("server transport was lost")?;
+    let blob = signer(240).public_key_blob()?;
+    let policy = ServerAuthPolicy::new(2)?.with_authorized_key(&blob)?;
+    let mut authenticator = auth::ServerAuthenticator::new(&mut server, &policy);
+    complete_service(&mut client, &mut authenticator)?;
+
+    let query = publickey_request(b"alice", auth::SSH_ED25519, false, &blob)?;
+    assert_eq!(
+        authenticator.handle_auth_packet(&query)?,
+        ServerAuthStep::PublicKeyQueryAccepted
+    );
+    Ok(())
+}
+
+#[test]
+fn gssapi_token_steps_return_method_progress() -> Result<(), Box<dyn std::error::Error>> {
+    use neotales_ssh::gssapi::{
+        GssapiError, GssapiMechanismResult, GssapiMicMechanism, GssapiToken, GssapiTokenMechanism,
+        GssapiUserAuthRequest,
+    };
+
+    struct FakeMechanism;
+    impl GssapiTokenMechanism for FakeMechanism {
+        fn mechanism(&self) -> &[u8] {
+            b"test-mechanism"
+        }
+        fn exchange(&self, _token: &[u8]) -> GssapiMechanismResult {
+            GssapiMechanismResult::accept()
+        }
+    }
+    impl GssapiMicMechanism for FakeMechanism {
+        fn get_mic(&self, data: &[u8]) -> Result<Vec<u8>, GssapiError> {
+            Ok(data.to_vec())
+        }
+        fn verify_mic(&self, data: &[u8], mic: &[u8]) -> Result<(), GssapiError> {
+            if data == mic {
+                Ok(())
+            } else {
+                Err(GssapiError::CallbackRejected)
+            }
+        }
+    }
+
+    let config = ServerConfig::new(signer(241));
+    let (mut client, driver) = connect_paused_auth_pair(&config)?;
+    let mut server = driver.take_server().ok_or("server transport was lost")?;
+    let policy = ServerAuthPolicy::new(2)?.with_gssapi_mic_mechanism(FakeMechanism);
+    let mut authenticator = auth::ServerAuthenticator::new(&mut server, &policy);
+    complete_service(&mut client, &mut authenticator)?;
+
+    let request = GssapiUserAuthRequest::try_new(b"user", [b"test-mechanism"])?.encode()?;
+    assert_eq!(
+        authenticator.handle_auth_packet(&request)?,
+        ServerAuthStep::MethodProgress
+    );
+    let token = GssapiToken::new(b"client-token").encode()?;
+    assert_eq!(
+        authenticator.handle_auth_packet(&token)?,
+        ServerAuthStep::MethodProgress
+    );
+    Ok(())
+}
+
+struct MultiRoundKeyboard {
+    challenge: auth::KeyboardInteractiveChallenge,
+    rounds: Cell<usize>,
+    accept_after: usize,
+}
+
+impl auth::KeyboardInteractiveCallback for MultiRoundKeyboard {
+    fn decide(
+        &self,
+        _username: &str,
+        _responses: &[String],
+    ) -> auth::KeyboardInteractiveServerDecision {
+        auth::KeyboardInteractiveServerDecision::Challenge(self.challenge.clone())
+    }
+
+    fn verify(
+        &self,
+        _username: &str,
+        responses: &[String],
+    ) -> auth::KeyboardInteractiveServerDecision {
+        let rounds = self.rounds.get() + 1;
+        self.rounds.set(rounds);
+        if rounds >= self.accept_after && responses.len() == 1 && responses[0] == "answer" {
+            auth::KeyboardInteractiveServerDecision::Accept
+        } else {
+            auth::KeyboardInteractiveServerDecision::Challenge(self.challenge.clone())
+        }
+    }
+}
+
+fn multi_round_keyboard(accept_after: usize) -> MultiRoundKeyboard {
+    MultiRoundKeyboard {
+        challenge: auth::KeyboardInteractiveChallenge::new(
+            "mfa",
+            "round",
+            [KeyboardInteractivePrompt::new("token", false)],
+        ),
+        rounds: Cell::new(0),
+        accept_after,
+    }
+}
+
+fn keyboard_interactive_request(username: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut writer = Writer::new();
+    writer.write_byte(auth::SSH_MSG_USERAUTH_REQUEST);
+    writer.write_string(username)?;
+    writer.write_string(auth::SSH_CONNECTION_SERVICE)?;
+    writer.write_string(auth::SSH_KEYBOARD_INTERACTIVE_METHOD)?;
+    writer.write_string("")?;
+    writer.write_string("")?;
+    Ok(writer.into_bytes())
+}
+
+#[test]
+fn multi_round_keyboard_interactive_client_succeeds_with_one_attempt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(242));
+    let (mut client, driver) = connect_keyboard_rounds_pair(&config, 4)?;
+    let mut authenticator = ClientAuthenticator::new(&mut client, "mfa-user", 1)?;
+    let result = authenticator.authenticate(&[ClientAuthMethod::keyboard_interactive(
+        |_prompts: &[KeyboardInteractivePrompt]| vec!["answer".to_owned()],
+    )])?;
+    assert_eq!(result.method(), AuthMethodKind::KeyboardInteractive);
+    assert_eq!(
+        authenticator.attempts(),
+        1,
+        "challenge rounds must not consume the method attempt budget"
+    );
+    let server = driver.take_server().ok_or("server transport was lost")?;
+    // The scripted peer writes message 52 directly without a transport-level
+    // `mark_authenticated`, as in `keyboard_interactive_sends_one_matching_response`.
+    assert!(!server.is_authenticated());
+    if let Some(error) = driver.take_error() {
+        return Err(Box::new(error));
+    }
+    Ok(())
+}
+
+#[test]
+fn server_keyboard_interactive_accepts_four_rounds_with_one_attempt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(244));
+    let (mut client, driver) = connect_paused_auth_pair(&config)?;
+    let mut server = driver.take_server().ok_or("server transport was lost")?;
+    let policy =
+        ServerAuthPolicy::new(1)?.with_keyboard_interactive_policy(multi_round_keyboard(4));
+    let mut authenticator = auth::ServerAuthenticator::new(&mut server, &policy);
+    complete_service(&mut client, &mut authenticator)?;
+
+    assert_eq!(
+        authenticator.handle_auth_packet(&keyboard_interactive_request("mfa-user")?)?,
+        ServerAuthStep::MethodProgress
+    );
+    for round in 0..4 {
+        assert_eq!(
+            client.read_payload()?.first(),
+            Some(&auth::SSH_MSG_USERAUTH_INFO_REQUEST),
+            "each round must be a fresh challenge"
+        );
+        let response = auth::encode_keyboard_interactive_response(&["answer".to_owned()])?;
+        let step = authenticator.handle_keyboard_interactive_response(&response)?;
+        if round < 3 {
+            assert_eq!(step, ServerAuthStep::MethodProgress);
+        } else {
+            assert_eq!(step, ServerAuthStep::Authenticated);
+        }
+    }
+    assert_eq!(authenticator.attempts(), 1);
+    assert!(authenticator.state().finished());
+    drop(authenticator);
+    assert!(server.is_authenticated());
+    Ok(())
+}
+
+#[test]
+fn server_keyboard_interactive_round_cap_is_separate_from_attempts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(245));
+    let (mut client, driver) = connect_paused_auth_pair(&config)?;
+    let mut server = driver.take_server().ok_or("server transport was lost")?;
+    let policy = ServerAuthPolicy::new(1)?
+        .with_keyboard_interactive_policy(multi_round_keyboard(usize::MAX));
+    let mut authenticator = auth::ServerAuthenticator::new(&mut server, &policy);
+    complete_service(&mut client, &mut authenticator)?;
+    assert_eq!(
+        authenticator.handle_auth_packet(&keyboard_interactive_request("mfa-user")?)?,
+        ServerAuthStep::MethodProgress
+    );
+
+    let response = auth::encode_keyboard_interactive_response(&["answer".to_owned()])?;
+    let mut error = None;
+    for _ in 0..64 {
+        match authenticator.handle_keyboard_interactive_response(&response) {
+            Ok(step) => assert_eq!(step, ServerAuthStep::MethodProgress),
+            Err(reported) => {
+                error = Some(reported);
+                break;
+            }
+        }
+    }
+    assert_eq!(error, Some(AuthError::AttemptsExhausted));
+    assert_eq!(
+        authenticator.attempts(),
+        1,
+        "the round cap is independent of the request budget"
+    );
+    assert!(!authenticator.state().finished());
+    drop(authenticator);
+    assert!(!server.is_authenticated());
+    Ok(())
+}
+
+#[test]
+fn keyboard_interactive_rounds_beyond_the_cap_fail_closed() -> Result<(), Box<dyn std::error::Error>>
+{
+    let config = ServerConfig::new(signer(243));
+    let (mut client, driver) = connect_keyboard_rounds_pair(&config, 40)?;
+    let mut authenticator = ClientAuthenticator::new(&mut client, "mfa-user", 1)?;
+    assert_eq!(
+        authenticator
+            .authenticate(&[ClientAuthMethod::keyboard_interactive(
+                |_prompts: &[KeyboardInteractivePrompt]| vec!["answer".to_owned()],
+            )])
+            .unwrap_err(),
+        AuthError::AttemptsExhausted,
+        "the client round cap must terminate an endless challenge loop"
+    );
+    let server = driver.take_server().ok_or("server transport was lost")?;
+    assert!(!server.is_authenticated());
+    Ok(())
+}
+
 fn request_service<S>(client: &mut ClientTransport<S>) -> Result<(), Box<dyn std::error::Error>>
 where
     S: Read + Write,
@@ -1773,13 +2361,14 @@ where
 
 fn request_publickey_query<S>(
     client: &mut ClientTransport<S>,
+    username: &[u8],
     algorithm: &str,
     key_blob: &[u8],
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>>
 where
     S: Read + Write,
 {
-    let request = publickey_request(b"alice", algorithm, false, key_blob)?;
+    let request = publickey_request(username, algorithm, false, key_blob)?;
     client.write_payload(&request)?;
     let response = client.read_payload()?;
     assert_eq!(response.first(), Some(&auth::SSH_MSG_USERAUTH_PK_OK));
@@ -1808,11 +2397,14 @@ fn fixed_rsa_signer() -> Result<RsaAuthSigner, Box<dyn std::error::Error>> {
 }
 
 fn fixed_rsa_private_key() -> Result<rsa::PrivateKey, Box<dyn std::error::Error>> {
+    // SEC-C2: auth::RsaPublicKey refuses moduli below 2048 bits, so this fixed
+    // fixture is a 2048-bit key (two 1024-bit primes) rather than the old
+    // 1024-bit pair.
     let p = rsa::BoxedUint::from_be_slice_vartime(&hex_bytes(
-        "00fd2e217a58d0fda766b6ae4f3a088b0a081c18e7a5b5035466a87c5926a8b90c2d8b18e3eecb91b4bb4f749dc528599446b26df51910cb43917234486a28cf07",
+        "dcf9459b95f3d9f583c434db753c5f760b38f624447fbb8adfac03bc6a51869a339d0a25e00e8dfb1a4e05555107cfeb6bf240572136934ce1d64faf184143dfda4516e81f714385b5e2527c959886b60d24376ba38d08fc113b2079b466bf3140486f0c005da87efae792454c8982047d0ecd25705d284efc77a82eda150221",
     )?);
     let q = rsa::BoxedUint::from_be_slice_vartime(&hex_bytes(
-        "00ccd0ae1cdb32ec05fe6e7a3704f8661e301147571d4fffedf49f676f47bfab1aa197f8fe01bee547c2aee05775b708c5c2dfad737d294571068e126be5536f71",
+        "d774dfeddee087038826d1315166cfa6176e756b37ed3e2929e68c6129fda6cb8060557f42f6848b2e9146fe88277907bcf56d7dac6c6c031fd80b3015c0c2b7c65020046d08364b3387aad51a00b81b9a4c83be2daf440ac184cfee913712eea60ccdfa4112b1ed05c9751d6483fd137b871ef78a33b9a22903ca69aa408623",
     )?);
     Ok(rsa::PrivateKey::from_p_q(
         p,
