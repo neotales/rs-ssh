@@ -212,11 +212,11 @@ mod linux {
         request.write_uint32(u32::MAX);
         sftp::write_packet(&mut raw, request.as_bytes()).unwrap();
         let response = sftp::read_packet(&mut raw).unwrap();
-        assert_eq!(response[0], sftp::SSH_FXP_STATUS);
-        assert_eq!(
-            u32::from_be_bytes(response[5..9].try_into().unwrap()),
-            sftp::SSH_FX_FAILURE
-        );
+        // The payload is capped to MAX_SFTP_PACKET_SIZE - 9 instead of failing,
+        // so a legal large read still returns the available file bytes.
+        assert_eq!(response[0], sftp::SSH_FXP_DATA);
+        let mut reader = neotales_ssh::Reader::new(&response[5..]);
+        assert_eq!(reader.read_string_bytes().unwrap(), b"data");
         raw.write_all(
             &u32::try_from(MAX_SFTP_PACKET_SIZE + 1)
                 .unwrap()
@@ -303,5 +303,35 @@ mod linux {
         assert!(worker.join().unwrap().is_err());
         assert!(!root.path().join("malformed").exists());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rooted_sftp_rejects_a_fifo_without_opening_it() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("pipe");
+        let created = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|status| status.success());
+        if !created {
+            eprintln!("skipping FIFO assertion: mkfifo is unavailable");
+            return;
+        }
+        let (client, server) = pipe();
+        let mut server = RootedSftpServer::new(server, root.path()).unwrap();
+        let worker = std::thread::spawn(move || {
+            // INIT, then the rejected OPEN. Neither request may block.
+            server.serve_one().unwrap();
+            server.serve_one().unwrap();
+        });
+        let mut client = SftpClient::connect(client).unwrap();
+        assert_eq!(
+            client
+                .open("pipe", SftpOpenFlags::READ)
+                .unwrap_err()
+                .status_code(),
+            Some(sftp::SSH_FX_PERMISSION_DENIED)
+        );
+        worker.join().unwrap();
     }
 }

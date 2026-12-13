@@ -27,14 +27,52 @@ pub use rooted::RootedSftpServer;
 /// The maximum SFTP packet body, excluding its four-byte length prefix.
 pub const MAX_SFTP_PACKET_SIZE: usize = 16_777_216;
 
+/// Maximum `SSH_FXP_DATA` payload: the packet cap less the one-byte type,
+/// four-byte request id, and four-byte string length prefix.
+const MAX_SFTP_READ_DATA: usize = MAX_SFTP_PACKET_SIZE - 9;
+
+/// Default maximum concurrent open handles for [`SftpServer`].
+pub const DEFAULT_SFTP_MAX_OPEN_HANDLES: usize = 64;
+/// Default maximum number of files retained by [`SftpServer`].
+pub const DEFAULT_SFTP_MAX_FILES: usize = 1024;
+/// Default maximum size of one in-memory file for [`SftpServer`].
+pub const DEFAULT_SFTP_MAX_FILE_SIZE: usize = MAX_SFTP_PACKET_SIZE;
+/// Default maximum aggregate in-memory bytes for [`SftpServer`].
+pub const DEFAULT_SFTP_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
 /// SFTP v3 server backed solely by the caller-provided in-memory files.
+///
+/// Files, open handles, and total bytes are bounded by configurable limits; see
+/// [`Self::with_max_open_handles`], [`Self::with_max_files`],
+/// [`Self::with_max_file_size`], and [`Self::with_max_total_bytes`]. A request
+/// that would exceed a limit receives `SSH_FX_FAILURE` and leaves the server
+/// usable.
+///
+/// Positional writes never shrink a file: bytes outside the written range are
+/// preserved, and a write that starts beyond the current end fills the gap with
+/// zero bytes. A handle opened with `SSH_FXF_APPEND` writes at the current end
+/// of the file, ignoring the supplied offset. Handles enforce the access mode
+/// they were opened with (`SSH_FXF_READ`/`SSH_FXF_WRITE`) on later requests.
 #[derive(Debug)]
 pub struct SftpServer<T> {
     transport: T,
     files: std::collections::HashMap<Vec<u8>, Vec<u8>>,
-    handles: std::collections::HashMap<Vec<u8>, Vec<u8>>,
+    handles: std::collections::HashMap<Vec<u8>, Handle>,
     next_handle: u32,
     initialized: bool,
+    max_open_handles: usize,
+    max_files: usize,
+    max_file_size: usize,
+    max_total_bytes: usize,
+}
+
+/// Per-handle state for the in-memory server.
+#[derive(Clone, Debug)]
+struct Handle {
+    path: Vec<u8>,
+    can_read: bool,
+    can_write: bool,
+    append: bool,
 }
 
 impl<T: Read + Write> SftpServer<T> {
@@ -46,25 +84,69 @@ impl<T: Read + Write> SftpServer<T> {
             handles: std::collections::HashMap::new(),
             next_handle: 0,
             initialized: false,
+            max_open_handles: DEFAULT_SFTP_MAX_OPEN_HANDLES,
+            max_files: DEFAULT_SFTP_MAX_FILES,
+            max_file_size: DEFAULT_SFTP_MAX_FILE_SIZE,
+            max_total_bytes: DEFAULT_SFTP_MAX_TOTAL_BYTES,
         }
+    }
+
+    /// Sets the maximum number of concurrently open handles.
+    #[must_use]
+    pub fn with_max_open_handles(mut self, limit: usize) -> Self {
+        self.max_open_handles = limit;
+        self
+    }
+
+    /// Sets the maximum number of files the server will hold.
+    #[must_use]
+    pub fn with_max_files(mut self, limit: usize) -> Self {
+        self.max_files = limit;
+        self
+    }
+
+    /// Sets the maximum size of one in-memory file.
+    #[must_use]
+    pub fn with_max_file_size(mut self, limit: usize) -> Self {
+        self.max_file_size = limit;
+        self
+    }
+
+    /// Sets the maximum aggregate size of all in-memory files.
+    #[must_use]
+    pub fn with_max_total_bytes(mut self, limit: usize) -> Self {
+        self.max_total_bytes = limit;
+        self
     }
 
     /// Serves one request from the byte stream.
     ///
+    /// A response is flushed before returning so a buffered transport can send
+    /// the complete frame. A second `SSH_FXP_INIT` fails closed.
+    ///
     /// # Errors
-    /// Returns framing, protocol, or transport errors. Malformed frames are
-    /// rejected; unsupported requests receive an SFTP failure status.
+    /// Returns framing, protocol, or transport errors. Malformed frames and
+    /// trailing request bytes are rejected; unsupported requests receive an
+    /// SFTP failure status.
     pub fn serve_one(&mut self) -> Result<(), SftpError> {
         let request = read_packet(&mut self.transport)?;
         if request.first() == Some(&SSH_FXP_INIT) {
+            if self.initialized {
+                return Err(SftpError::AlreadyInitialized);
+            }
+            if request.len() != 5 {
+                return Err(SftpError::InvalidFrame);
+            }
             self.initialized = true;
-            return write_packet(&mut self.transport, &[SSH_FXP_VERSION, 0, 0, 0, 3]);
+            write_packet(&mut self.transport, &[SSH_FXP_VERSION, 0, 0, 0, 3])?;
+            return self.transport.flush().map_err(SftpError::from);
         }
         if !self.initialized {
             return Err(SftpError::NotInitialized);
         }
         let reply = self.handle_request(&request)?;
-        write_packet(&mut self.transport, &reply)
+        write_packet(&mut self.transport, &reply)?;
+        self.transport.flush().map_err(SftpError::from)
     }
 
     fn handle_request(&mut self, request: &[u8]) -> Result<Vec<u8>, SftpError> {
@@ -72,9 +154,10 @@ impl<T: Read + Write> SftpServer<T> {
         let id = read_u32(&mut r)?;
         let status = |code| Self::status_reply(id, code);
         let reply = match request[0] {
-            SSH_FXP_OPEN => self.handle_open(id, &mut r)?,
+            SSH_FXP_OPEN => return self.handle_open(id, &mut r),
             SSH_FXP_CLOSE => {
                 let handle = read_string(&mut r, MAX_SFTP_HANDLE_SIZE)?;
+                ensure_complete(&r)?;
                 if self.handles.remove(&handle).is_some() {
                     status(SSH_FX_OK)?
                 } else {
@@ -86,56 +169,20 @@ impl<T: Read + Write> SftpServer<T> {
                 let offset =
                     usize::try_from(read_u64(&mut r)?).map_err(|_| SftpError::InvalidFrame)?;
                 let data = read_string(&mut r, MAX_SFTP_PACKET_SIZE)?;
-                if !r.is_empty() {
-                    return Err(SftpError::InvalidFrame);
-                }
-                if let Some(path) = self.handles.get(&handle) {
-                    if let Some(file) = self.files.get_mut(path) {
-                        if offset <= file.len()
-                            && offset.saturating_add(data.len()) <= MAX_SFTP_PACKET_SIZE
-                        {
-                            file.resize(offset + data.len(), 0);
-                            file[offset..offset + data.len()].copy_from_slice(&data);
-                            status(SSH_FX_OK)?
-                        } else {
-                            status(SSH_FX_FAILURE)?
-                        }
-                    } else {
-                        status(SSH_FX_FAILURE)?
-                    }
-                } else {
-                    status(SSH_FX_FAILURE)?
-                }
+                ensure_complete(&r)?;
+                return self.handle_write(id, &handle, offset, &data);
             }
             SSH_FXP_READ => {
                 let handle = read_string(&mut r, MAX_SFTP_HANDLE_SIZE)?;
                 let offset =
                     usize::try_from(read_u64(&mut r)?).map_err(|_| SftpError::InvalidFrame)?;
                 let length = read_u32(&mut r)? as usize;
-                if let Some(path) = self.handles.get(&handle) {
-                    if let Some(file) = self.files.get(path) {
-                        if offset >= file.len() {
-                            status(SSH_FX_EOF)?
-                        } else {
-                            let mut p = PacketBuilder::with_capacity(64);
-                            p.push_byte(SSH_FXP_DATA);
-                            p.push_uint32(id);
-                            p.push_string(
-                                &file[offset..file.len().min(offset.saturating_add(length))],
-                                MAX_SFTP_PACKET_SIZE,
-                                SftpError::FrameTooLarge,
-                            )?;
-                            p.finish()?
-                        }
-                    } else {
-                        status(SSH_FX_FAILURE)?
-                    }
-                } else {
-                    status(SSH_FX_FAILURE)?
-                }
+                ensure_complete(&r)?;
+                return self.handle_read(id, &handle, offset, length);
             }
             SSH_FXP_STAT | SSH_FXP_LSTAT => {
                 let path = read_string(&mut r, MAX_SFTP_PATH_SIZE)?;
+                ensure_complete(&r)?;
                 if let Some(file) = self.files.get(&path) {
                     let mut p = PacketBuilder::with_capacity(24);
                     p.push_byte(SSH_FXP_ATTRS);
@@ -154,31 +201,141 @@ impl<T: Read + Write> SftpServer<T> {
         Ok(reply)
     }
 
+    fn handle_write(
+        &mut self,
+        id: u32,
+        handle: &[u8],
+        offset: usize,
+        data: &[u8],
+    ) -> Result<Vec<u8>, SftpError> {
+        let Some(state) = self.handles.get(handle).cloned() else {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        };
+        if !state.can_write {
+            return Self::status_reply(id, SSH_FX_PERMISSION_DENIED);
+        }
+        let Some(current_len) = self.files.get(&state.path).map(Vec::len) else {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        };
+        // A zero-length write is a no-op and never extends the file.
+        if data.is_empty() {
+            return Self::status_reply(id, SSH_FX_OK);
+        }
+        let offset = if state.append { current_len } else { offset };
+        let Some(end) = offset.checked_add(data.len()) else {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        };
+        if end > self.max_file_size {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        }
+        let new_len = end.max(current_len);
+        let growth = new_len - current_len;
+        let total: usize = self.files.values().map(Vec::len).sum();
+        if total
+            .checked_add(growth)
+            .is_none_or(|value| value > self.max_total_bytes)
+        {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        }
+        let Some(file) = self.files.get_mut(&state.path) else {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        };
+        // Grow without ever shrinking the bytes beyond the write range.
+        if end > file.len() {
+            file.resize(end, 0);
+        }
+        let Some(target) = file.get_mut(offset..end) else {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        };
+        target.copy_from_slice(data);
+        Self::status_reply(id, SSH_FX_OK)
+    }
+
+    fn handle_read(
+        &mut self,
+        id: u32,
+        handle: &[u8],
+        offset: usize,
+        length: usize,
+    ) -> Result<Vec<u8>, SftpError> {
+        let Some(state) = self.handles.get(handle).cloned() else {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        };
+        if !state.can_read {
+            return Self::status_reply(id, SSH_FX_PERMISSION_DENIED);
+        }
+        let Some(file) = self.files.get(&state.path) else {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        };
+        if offset >= file.len() {
+            return Self::status_reply(id, SSH_FX_EOF);
+        }
+        let length = length.min(MAX_SFTP_READ_DATA);
+        let end = file.len().min(offset.saturating_add(length));
+        let mut p = PacketBuilder::with_capacity(end - offset + 9);
+        p.push_byte(SSH_FXP_DATA);
+        p.push_uint32(id);
+        p.push_string(
+            &file[offset..end],
+            MAX_SFTP_READ_DATA,
+            SftpError::FrameTooLarge,
+        )?;
+        p.finish()
+    }
+
     fn handle_open(&mut self, id: u32, r: &mut Reader<'_>) -> Result<Vec<u8>, SftpError> {
         let path = read_string(r, MAX_SFTP_PATH_SIZE)?;
-        let flags = read_u32(r)?;
+        let raw_flags = read_u32(r)?;
         let _attrs = decode_attributes(r)?;
-        if !r.is_empty() || path.is_empty() || path.split(|b| *b == b'/').any(|part| part == b"..")
-        {
-            Self::status_reply(id, SSH_FX_PERMISSION_DENIED)
-        } else if !self.files.contains_key(&path) && flags & SSH_FXF_CREAT == 0 {
-            Self::status_reply(id, SSH_FX_NO_SUCH_FILE)
-        } else {
-            if flags & SSH_FXF_CREAT != 0 {
-                self.files.entry(path.clone()).or_default();
-            }
-            if flags & SSH_FXF_TRUNC != 0 {
-                self.files.insert(path.clone(), Vec::new());
-            }
-            let handle = self.next_handle.to_be_bytes().to_vec();
-            self.next_handle = self.next_handle.wrapping_add(1);
-            self.handles.insert(handle.clone(), path);
-            let mut p = PacketBuilder::with_capacity(32);
-            p.push_byte(SSH_FXP_HANDLE);
-            p.push_uint32(id);
-            p.push_string(&handle, MAX_SFTP_HANDLE_SIZE, SftpError::InvalidFrame)?;
-            p.finish()
+        ensure_complete(r)?;
+        if path.is_empty() || path.split(|b| *b == b'/').any(|part| part == b"..") {
+            return Self::status_reply(id, SSH_FX_PERMISSION_DENIED);
         }
+        let Ok(flags) = OpenPlan::parse(raw_flags) else {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        };
+        if self.handles.len() >= self.max_open_handles {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        }
+        let Some(next_handle) = self.next_handle.checked_add(1) else {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        };
+        let handle = self.next_handle.to_be_bytes().to_vec();
+        let exists = self.files.contains_key(&path);
+        // EXCL + CREAT must fail without opening or truncating an existing file.
+        if flags.create && flags.exclusive && exists {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        }
+        if !exists && !flags.create {
+            return Self::status_reply(id, SSH_FX_NO_SUCH_FILE);
+        }
+        if !exists && flags.create && self.files.len() >= self.max_files {
+            return Self::status_reply(id, SSH_FX_FAILURE);
+        }
+        if !exists && flags.create {
+            self.files.insert(path.clone(), Vec::new());
+        }
+        if flags.truncate
+            && exists
+            && let Some(file) = self.files.get_mut(&path)
+        {
+            file.clear();
+        }
+        self.next_handle = next_handle;
+        self.handles.insert(
+            handle.clone(),
+            Handle {
+                path,
+                can_read: flags.read,
+                can_write: flags.write,
+                append: flags.append,
+            },
+        );
+        let mut p = PacketBuilder::with_capacity(32);
+        p.push_byte(SSH_FXP_HANDLE);
+        p.push_uint32(id);
+        p.push_string(&handle, MAX_SFTP_HANDLE_SIZE, SftpError::InvalidFrame)?;
+        p.finish()
     }
 
     fn status_reply(id: u32, code: u32) -> Result<Vec<u8>, SftpError> {
@@ -189,6 +346,60 @@ impl<T: Read + Write> SftpServer<T> {
         p.push_string(b"", 64, SftpError::InvalidFrame)?;
         p.push_string(b"", 64, SftpError::InvalidFrame)?;
         p.finish()
+    }
+}
+
+fn ensure_complete(reader: &Reader<'_>) -> Result<(), SftpError> {
+    if reader.is_empty() {
+        Ok(())
+    } else {
+        Err(SftpError::InvalidFrame)
+    }
+}
+
+/// Validated v3 `OPEN` pflags shared by the in-memory and rooted servers.
+///
+/// The fields mirror the wire bits one-for-one; they are not independent
+/// boolean state, so the usual "too many bools" advice does not apply.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OpenPlan {
+    pub(crate) read: bool,
+    pub(crate) write: bool,
+    pub(crate) append: bool,
+    pub(crate) create: bool,
+    pub(crate) truncate: bool,
+    pub(crate) exclusive: bool,
+}
+
+impl OpenPlan {
+    /// Validates a raw pflags word against the v3 open contract.
+    ///
+    /// # Errors
+    /// Returns [`SftpError::InvalidOpenFlags`] for unknown bits, a missing
+    /// read/write mode, or an invalid combination.
+    pub(crate) fn parse(bits: u32) -> Result<Self, SftpError> {
+        if bits & !SftpOpenFlags::all_bits() != 0 {
+            return Err(SftpError::InvalidOpenFlags);
+        }
+        let read = bits & SSH_FXF_READ != 0;
+        let write = bits & SSH_FXF_WRITE != 0;
+        let append = bits & SSH_FXF_APPEND != 0;
+        let create = bits & SSH_FXF_CREAT != 0;
+        let truncate = bits & SSH_FXF_TRUNC != 0;
+        let exclusive = bits & SSH_FXF_EXCL != 0;
+        if (!read && !write) || (exclusive && !create) || (truncate && !write) || (append && !write)
+        {
+            return Err(SftpError::InvalidOpenFlags);
+        }
+        Ok(Self {
+            read,
+            write,
+            append,
+            create,
+            truncate,
+            exclusive,
+        })
     }
 }
 
@@ -565,6 +776,8 @@ pub enum SftpError {
     InvalidReadLength,
     /// The server returned a non-success status.
     Status(u32),
+    /// A prior transport or framing failure left the stream desynchronized.
+    Poisoned,
 }
 
 impl fmt::Debug for SftpError {
@@ -593,6 +806,7 @@ impl fmt::Debug for SftpError {
             Self::RequestIdExhausted => formatter.write_str("RequestIdExhausted"),
             Self::InvalidReadLength => formatter.write_str("InvalidReadLength"),
             Self::Status(code) => formatter.debug_tuple("Status").field(code).finish(),
+            Self::Poisoned => formatter.write_str("Poisoned"),
         }
     }
 }
@@ -631,6 +845,9 @@ impl fmt::Display for SftpError {
             Self::RequestIdExhausted => formatter.write_str("SFTP request id space is exhausted"),
             Self::InvalidReadLength => formatter.write_str("SFTP read length is invalid"),
             Self::Status(code) => write!(formatter, "SFTP server returned status {code}"),
+            Self::Poisoned => {
+                formatter.write_str("SFTP stream is desynchronized after a prior failure")
+            }
         }
     }
 }
@@ -902,10 +1119,12 @@ impl fmt::Debug for SftpExtendedAttribute {
 
 /// An SFTP v3 attribute block.
 ///
-/// `uid` and `gid` are represented separately, but the protocol emits both
-/// whenever either is present.  Likewise, `access_time` and `modify_time` are
-/// emitted together when either is present.  Extended pairs are retained but
-/// do not alter any of these typed fields.
+/// In v3 the wire fields are paired: `SSH_FILEXFER_ATTR_UIDGID` always carries
+/// both `uid` and `gid`, and `SSH_FILEXFER_ATTR_ACMODTIME` always carries both
+/// `access_time` and `modify_time`. Encoding is therefore strict: supplying
+/// only one member of either pair returns [`SftpError::InvalidAttributes`]
+/// instead of silently substituting zero for the missing member. Extended
+/// pairs are retained but do not alter any of these typed fields.
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct SftpAttributes {
     /// File size, when the SIZE flag was present.
@@ -1802,6 +2021,7 @@ pub struct SftpLimits {
 /// Use [`Self::initialize`] once, then issue synchronous operations or a bounded
 /// [`Self::begin_stat`]/[`Self::finish_stat`] batch. The client never negotiates
 /// a channel and never owns a network endpoint.
+#[allow(clippy::struct_excessive_bools)]
 pub struct SftpClient<T> {
     transport: T,
     initialized: bool,
@@ -1813,6 +2033,7 @@ pub struct SftpClient<T> {
     pending_stats: std::collections::BTreeSet<u32>,
     buffered_stats: std::collections::BTreeMap<u32, Vec<u8>>,
     pipeline_failed: bool,
+    poisoned: bool,
 }
 
 #[allow(clippy::missing_fields_in_debug)]
@@ -1825,6 +2046,7 @@ impl<T> fmt::Debug for SftpClient<T> {
             .field("extension_count", &self.extensions.len())
             .field("next_request_id", &self.next_request_id)
             .field("request_in_flight", &self.request_in_flight)
+            .field("poisoned", &self.poisoned)
             .finish()
     }
 }
@@ -1844,7 +2066,15 @@ impl<T> SftpClient<T> {
             pending_stats: std::collections::BTreeSet::new(),
             buffered_stats: std::collections::BTreeMap::new(),
             pipeline_failed: false,
+            poisoned: false,
         }
+    }
+
+    /// Returns whether a prior transport or framing failure desynchronized the
+    /// stream and disabled all later requests.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Returns whether VERSION negotiation has completed.
@@ -2054,6 +2284,9 @@ where
     /// # Errors
     /// Rejects invalid paths, a full/failed pipeline, id exhaustion, or I/O errors.
     pub fn begin_stat(&mut self, path: impl SftpBytes) -> Result<u32, SftpError> {
+        if self.poisoned {
+            return Err(SftpError::Poisoned);
+        }
         if !self.initialized {
             return Err(SftpError::NotInitialized);
         }
@@ -2074,7 +2307,9 @@ where
         packet.push_byte(SSH_FXP_STAT);
         packet.push_uint32(id);
         packet.push_string(path, MAX_SFTP_PATH_SIZE, SftpError::PathTooLong)?;
-        if let Err(error) = write_packet(&mut self.transport, &packet.finish()?) {
+        let body = packet.finish()?;
+        if let Err(error) = self.send_frame(&body) {
+            self.poisoned = true;
             return Err(self.fail_pipeline(error));
         }
         self.next_request_id = next;
@@ -2089,6 +2324,9 @@ where
     /// Unknown/duplicate peer ids and I/O or buffer-budget failures disable the
     /// pipeline. Attributes use the same metadata budgets as synchronous STAT.
     pub fn finish_stat(&mut self, id: u32) -> Result<SftpAttributes, SftpError> {
+        if self.poisoned {
+            return Err(SftpError::Poisoned);
+        }
         if self.pipeline_failed || !self.pending_stats.contains(&id) {
             return Err(SftpError::InvalidFrame);
         }
@@ -2098,7 +2336,10 @@ where
             loop {
                 let reply = match read_packet(&mut self.transport) {
                     Ok(reply) => reply,
-                    Err(error) => return Err(self.fail_pipeline(error)),
+                    Err(error) => {
+                        self.poisoned = true;
+                        return Err(self.fail_pipeline(error));
+                    }
                 };
                 let actual = match response_id(&reply) {
                     Ok(actual) => actual,
@@ -2174,6 +2415,9 @@ where
     ///
     /// Returns a transport, framing, version, or malformed-response error.
     pub fn initialize(&mut self) -> Result<(), SftpError> {
+        if self.poisoned {
+            return Err(SftpError::Poisoned);
+        }
         if self.initialized {
             return Err(SftpError::AlreadyInitialized);
         }
@@ -2182,8 +2426,17 @@ where
         }
 
         let init = [SSH_FXP_INIT, 0, 0, 0, 3];
-        write_packet(&mut self.transport, &init)?;
-        let response = read_packet(&mut self.transport)?;
+        if let Err(error) = self.send_frame(&init) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        let response = match read_packet(&mut self.transport) {
+            Ok(response) => response,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
+        };
         let packet_type = response.first().copied().ok_or(SftpError::InvalidFrame)?;
         if packet_type != SSH_FXP_VERSION {
             return Err(SftpError::UnexpectedResponse(packet_type));
@@ -2933,6 +3186,9 @@ where
     where
         F: FnOnce(u32) -> Result<Vec<u8>, SftpError>,
     {
+        if self.poisoned {
+            return Err(SftpError::Poisoned);
+        }
         if !self.initialized {
             return Err(SftpError::NotInitialized);
         }
@@ -2950,12 +3206,26 @@ where
         let next_id = id.checked_add(1).ok_or(SftpError::RequestIdExhausted)?;
         self.next_request_id = next_id;
         self.request_in_flight = true;
-        let result = write_packet(&mut self.transport, &body)
-            .and_then(|()| read_packet(&mut self.transport));
+        let response = match self.send_frame(&body).and_then(|()| self.read_frame()) {
+            Ok(response) => response,
+            Err(error) => {
+                self.request_in_flight = false;
+                self.poisoned = true;
+                return Err(error);
+            }
+        };
         self.request_in_flight = false;
-        let response = result?;
         validate_response_id(&response, id)?;
         Ok(response)
+    }
+
+    fn send_frame(&mut self, packet: &[u8]) -> Result<(), SftpError> {
+        write_packet(&mut self.transport, packet)?;
+        self.transport.flush().map_err(SftpError::from)
+    }
+
+    fn read_frame(&mut self) -> Result<Vec<u8>, SftpError> {
+        read_packet(&mut self.transport)
     }
 
     fn last_request_id(&self) -> u32 {
@@ -3441,6 +3711,13 @@ fn decode_attributes_with_budget(
 
 #[allow(clippy::map_identity)]
 fn encode_attributes(attributes: &SftpAttributes) -> Result<Vec<u8>, SftpError> {
+    // v3 pairs uid/gid and atime/mtime on the wire; never encode a missing
+    // member as a substitute zero.
+    if attributes.uid.is_some() != attributes.gid.is_some()
+        || attributes.access_time.is_some() != attributes.modify_time.is_some()
+    {
+        return Err(SftpError::InvalidAttributes);
+    }
     let mut flags = 0_u32;
     if attributes.size.is_some() {
         flags |= SSH_FILEXFER_ATTR_SIZE;

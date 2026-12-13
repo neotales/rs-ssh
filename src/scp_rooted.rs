@@ -12,10 +12,16 @@ use std::path::Path;
 ///
 /// The caller supplies both the root and the exact file path for each transfer;
 /// peer basenames never select a destination. The canonicalized root is pinned.
-/// `..`, absolute paths outside it, escaping symlinks, and special files are
-/// rejected using Linux `openat2`. Other platforms reject all links and require
-/// the caller to prevent concurrent directory modifications. No process,
-/// implicit host root, or home directory is used. Directory APIs stay in-memory.
+/// `..`, absolute paths outside it, escaping links, and special files are
+/// rejected. On Linux the root is pinned with `openat2` under
+/// `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS` and each file open is resolved
+/// atomically under `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`. Other Unix
+/// platforms check
+/// each component with `symlink_metadata` and open with
+/// `O_NOFOLLOW | O_NONBLOCK`, which is best-effort and not atomic against
+/// concurrent directory mutation. Windows rejects reparse points and NTFS
+/// alternate data streams (`:`) component by component. No process, implicit
+/// host root, or home directory is used. Directory APIs stay in-memory.
 #[derive(Debug)]
 pub struct RootedScpServer<T> {
     transport: T,

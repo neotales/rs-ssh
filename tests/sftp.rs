@@ -3,7 +3,12 @@
 // rather than a finding, and leaving it in makes the real count on the library
 // unreadable. Scoped to this file: an undocumented public item in the crate is
 // still reported.
-#![allow(missing_docs, unreachable_pub)]
+#![allow(
+    missing_docs,
+    unreachable_pub,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
 
 use neotales_ssh::sftp;
 
@@ -12,13 +17,17 @@ use std::io::{self, Cursor, Read, Write};
 
 use neotales_ssh::Writer;
 use sftp::{
-    MAX_SFTP_PACKET_SIZE, SFTP_VERSION, SSH_FX_EOF, SSH_FX_FAILURE, SSH_FXP_ATTRS, SSH_FXP_CLOSE,
-    SSH_FXP_DATA, SSH_FXP_FSTAT, SSH_FXP_HANDLE, SSH_FXP_INIT, SSH_FXP_LSTAT, SSH_FXP_MKDIR,
-    SSH_FXP_NAME, SSH_FXP_OPEN, SSH_FXP_OPENDIR, SSH_FXP_READ, SSH_FXP_READDIR, SSH_FXP_READLINK,
-    SSH_FXP_REALPATH, SSH_FXP_REMOVE, SSH_FXP_RENAME, SSH_FXP_RMDIR, SSH_FXP_SETSTAT, SSH_FXP_STAT,
-    SSH_FXP_STATUS, SSH_FXP_SYMLINK, SSH_FXP_VERSION, SSH_FXP_WRITE, SftpAttributes, SftpClient,
-    SftpError, SftpOpenFlags, SftpReadResult,
+    MAX_SFTP_PACKET_SIZE, SFTP_VERSION, SSH_FX_EOF, SSH_FX_FAILURE, SSH_FX_PERMISSION_DENIED,
+    SSH_FXF_APPEND, SSH_FXF_CREAT, SSH_FXF_EXCL, SSH_FXF_READ, SSH_FXF_TRUNC, SSH_FXF_WRITE,
+    SSH_FXP_ATTRS, SSH_FXP_CLOSE, SSH_FXP_DATA, SSH_FXP_FSTAT, SSH_FXP_HANDLE, SSH_FXP_INIT,
+    SSH_FXP_LSTAT, SSH_FXP_MKDIR, SSH_FXP_NAME, SSH_FXP_OPEN, SSH_FXP_OPENDIR, SSH_FXP_READ,
+    SSH_FXP_READDIR, SSH_FXP_READLINK, SSH_FXP_REALPATH, SSH_FXP_REMOVE, SSH_FXP_RENAME,
+    SSH_FXP_RMDIR, SSH_FXP_SETSTAT, SSH_FXP_STAT, SSH_FXP_STATUS, SSH_FXP_SYMLINK, SSH_FXP_VERSION,
+    SSH_FXP_WRITE, SftpAttributes, SftpClient, SftpError, SftpOpenFlags, SftpReadResult,
 };
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 #[test]
@@ -667,4 +676,715 @@ fn parse_strings(packet: &[u8], count: usize) -> Result<Vec<Vec<u8>>, Box<dyn Er
         values.push(reader.read_string_bytes()?);
     }
     Ok(values)
+}
+
+// ---------------------------------------------------------------------------
+// Shared behavioural suite for the in-memory `SftpServer` and the rooted
+// filesystem `RootedSftpServer`. Each case is driven with the same protocol
+// frames against both servers so the semantics cannot drift apart.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SharedInput {
+    bytes: Vec<u8>,
+    position: usize,
+}
+
+type SharedInputHandle = Arc<Mutex<SharedInput>>;
+type SharedOutput = Arc<Mutex<Vec<u8>>>;
+
+#[derive(Clone)]
+struct Wire {
+    input: SharedInputHandle,
+    output: SharedOutput,
+}
+
+impl Wire {
+    fn pair() -> (Self, SharedInputHandle, SharedOutput) {
+        let input = Arc::new(Mutex::new(SharedInput::default()));
+        let output = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                input: Arc::clone(&input),
+                output: Arc::clone(&output),
+            },
+            input,
+            output,
+        )
+    }
+}
+
+impl Read for Wire {
+    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        let mut input = self
+            .input
+            .lock()
+            .map_err(|_| io::Error::other("input lock poisoned"))?;
+        let available = input.bytes.len() - input.position;
+        let count = available.min(target.len());
+        target[..count].copy_from_slice(&input.bytes[input.position..input.position + count]);
+        input.position += count;
+        Ok(count)
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut output = self
+            .output
+            .lock()
+            .map_err(|_| io::Error::other("output lock poisoned"))?;
+        output.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+trait ServerUnderTest {
+    fn serve(&mut self) -> Result<(), SftpError>;
+}
+
+impl<T: Read + Write> ServerUnderTest for sftp::SftpServer<T> {
+    fn serve(&mut self) -> Result<(), SftpError> {
+        self.serve_one()
+    }
+}
+
+impl<T: Read + Write> ServerUnderTest for sftp::RootedSftpServer<T> {
+    fn serve(&mut self) -> Result<(), SftpError> {
+        self.serve_one()
+    }
+}
+
+struct Driver {
+    server: Box<dyn ServerUnderTest>,
+    input: Arc<Mutex<SharedInput>>,
+    output: Arc<Mutex<Vec<u8>>>,
+    offset: usize,
+}
+
+impl Driver {
+    fn new(
+        server: impl ServerUnderTest + 'static,
+        input: Arc<Mutex<SharedInput>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    ) -> Self {
+        Self {
+            server: Box::new(server),
+            input,
+            output,
+            offset: 0,
+        }
+    }
+
+    fn send_only(&mut self, body: &[u8]) -> Result<(), SftpError> {
+        let frame = sftp::encode_packet(body)?;
+        {
+            let mut input = self.input.lock().map_err(|_| SftpError::InvalidFrame)?;
+            input.bytes.extend_from_slice(&frame);
+        }
+        self.server.serve()
+    }
+
+    fn request(&mut self, body: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+        self.send_only(body)?;
+        let output = self.output.lock().map_err(|_| "output lock poisoned")?;
+        let response = next_frame(&output[self.offset..])?;
+        self.offset += 4 + response.len();
+        Ok(response)
+    }
+}
+
+type CaseResult = Result<(), Box<dyn Error>>;
+
+fn memory_driver() -> Driver {
+    memory_driver_config(|server| server)
+}
+
+fn memory_driver_config(
+    configure: impl FnOnce(sftp::SftpServer<Wire>) -> sftp::SftpServer<Wire>,
+) -> Driver {
+    let (wire, input, output) = Wire::pair();
+    let server = configure(sftp::SftpServer::new(wire, HashMap::new()));
+    Driver::new(server, input, output)
+}
+
+fn rooted_driver(root: &Path) -> Driver {
+    rooted_driver_config(root, |server| server)
+}
+
+fn rooted_driver_config(
+    root: &Path,
+    configure: impl FnOnce(sftp::RootedSftpServer<Wire>) -> sftp::RootedSftpServer<Wire>,
+) -> Driver {
+    let (wire, input, output) = Wire::pair();
+    let server = configure(sftp::RootedSftpServer::new(wire, root).expect("root"));
+    Driver::new(server, input, output)
+}
+
+fn both(case: impl Fn(&mut Driver) -> CaseResult) -> CaseResult {
+    let mut memory = memory_driver();
+    case(&mut memory)?;
+    let root = tempfile::tempdir()?;
+    let mut rooted = rooted_driver(root.path());
+    case(&mut rooted)?;
+    Ok(())
+}
+
+fn start(driver: &mut Driver) -> CaseResult {
+    let reply = driver.request(&init_body())?;
+    assert_eq!(reply, [SSH_FXP_VERSION, 0, 0, 0, 3]);
+    Ok(())
+}
+
+fn init_body() -> Vec<u8> {
+    vec![SSH_FXP_INIT, 0, 0, 0, 3]
+}
+
+fn open_body(id: u32, path: &[u8], flags: u32) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.write_byte(SSH_FXP_OPEN);
+    writer.write_uint32(id);
+    writer.write_string(path).expect("path");
+    writer.write_uint32(flags);
+    writer.write_uint32(0);
+    writer.into_bytes()
+}
+
+fn close_body(id: u32, handle: &[u8]) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.write_byte(SSH_FXP_CLOSE);
+    writer.write_uint32(id);
+    writer.write_string(handle).expect("handle");
+    writer.into_bytes()
+}
+
+fn read_body(id: u32, handle: &[u8], offset: u64, length: u32) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.write_byte(SSH_FXP_READ);
+    writer.write_uint32(id);
+    writer.write_string(handle).expect("handle");
+    writer.write_uint64(offset);
+    writer.write_uint32(length);
+    writer.into_bytes()
+}
+
+fn write_body(id: u32, handle: &[u8], offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.write_byte(SSH_FXP_WRITE);
+    writer.write_uint32(id);
+    writer.write_string(handle).expect("handle");
+    writer.write_uint64(offset);
+    writer.write_string(data).expect("data");
+    writer.into_bytes()
+}
+
+fn expect_status(body: &[u8]) -> u32 {
+    assert_eq!(body.first(), Some(&SSH_FXP_STATUS), "expected STATUS");
+    let bytes: [u8; 4] = body[5..9].try_into().expect("status code");
+    u32::from_be_bytes(bytes)
+}
+
+fn expect_handle(body: &[u8]) -> Vec<u8> {
+    assert_eq!(body.first(), Some(&SSH_FXP_HANDLE), "expected HANDLE");
+    let mut reader = neotales_ssh::Reader::new(&body[5..]);
+    reader.read_string_bytes().expect("handle bytes")
+}
+
+fn expect_data(body: &[u8]) -> Vec<u8> {
+    assert_eq!(body.first(), Some(&SSH_FXP_DATA), "expected DATA");
+    let mut reader = neotales_ssh::Reader::new(&body[5..]);
+    reader
+        .read_string_with_limit(MAX_SFTP_PACKET_SIZE)
+        .map(<[u8]>::to_vec)
+        .expect("data bytes")
+}
+
+fn open_handle(
+    driver: &mut Driver,
+    id: u32,
+    path: &[u8],
+    flags: u32,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok(expect_handle(&driver.request(&open_body(id, path, flags))?))
+}
+
+fn open_status(
+    driver: &mut Driver,
+    id: u32,
+    path: &[u8],
+    flags: u32,
+) -> Result<u32, Box<dyn Error>> {
+    Ok(expect_status(&driver.request(&open_body(id, path, flags))?))
+}
+
+fn close_handle(driver: &mut Driver, id: u32, handle: &[u8]) -> CaseResult {
+    let reply = driver.request(&close_body(id, handle))?;
+    assert_eq!(expect_status(&reply), 0);
+    Ok(())
+}
+
+fn write_ok(driver: &mut Driver, id: u32, handle: &[u8], offset: u64, data: &[u8]) -> CaseResult {
+    let reply = driver.request(&write_body(id, handle, offset, data))?;
+    assert_eq!(expect_status(&reply), 0, "write at {offset} failed");
+    Ok(())
+}
+
+fn write_status(
+    driver: &mut Driver,
+    id: u32,
+    handle: &[u8],
+    offset: u64,
+    data: &[u8],
+) -> Result<u32, Box<dyn Error>> {
+    Ok(expect_status(
+        &driver.request(&write_body(id, handle, offset, data))?,
+    ))
+}
+
+fn read_data(
+    driver: &mut Driver,
+    id: u32,
+    handle: &[u8],
+    offset: u64,
+    length: u32,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok(expect_data(
+        &driver.request(&read_body(id, handle, offset, length))?,
+    ))
+}
+
+fn read_status(
+    driver: &mut Driver,
+    id: u32,
+    handle: &[u8],
+    offset: u64,
+    length: u32,
+) -> Result<u32, Box<dyn Error>> {
+    Ok(expect_status(
+        &driver.request(&read_body(id, handle, offset, length))?,
+    ))
+}
+
+#[test]
+fn positional_writes_preserve_bytes_outside_the_written_range() -> CaseResult {
+    both(|driver| {
+        start(driver)?;
+        let handle = open_handle(
+            driver,
+            0,
+            b"file",
+            SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+        )?;
+        write_ok(driver, 1, &handle, 0, b"abcdef")?;
+        // Mid-file overwrite: the old implementation shrank the file to 4 bytes.
+        write_ok(driver, 2, &handle, 2, b"XY")?;
+        // Prefix overwrite.
+        write_ok(driver, 3, &handle, 0, b"12")?;
+        // Zero-length writes are no-ops and must not extend the file.
+        write_ok(driver, 4, &handle, 0, b"")?;
+        write_ok(driver, 5, &handle, 100, b"")?;
+        // An extending write leaves a zero-filled gap.
+        write_ok(driver, 6, &handle, 8, b"zz")?;
+        assert_eq!(read_data(driver, 7, &handle, 0, 64)?, b"12XYef\0\0zz");
+        close_handle(driver, 8, &handle)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn append_handles_ignore_the_supplied_offset() -> CaseResult {
+    both(|driver| {
+        start(driver)?;
+        let handle = open_handle(
+            driver,
+            0,
+            b"append",
+            SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_APPEND,
+        )?;
+        write_ok(driver, 1, &handle, 0, b"abc")?;
+        write_ok(driver, 2, &handle, 0, b"def")?;
+        write_ok(driver, 3, &handle, 2, b"-")?;
+        assert_eq!(read_data(driver, 4, &handle, 0, 64)?, b"abcdef-");
+        close_handle(driver, 5, &handle)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn exclusive_create_fails_without_truncating_an_existing_file() -> CaseResult {
+    both(|driver| {
+        start(driver)?;
+        let handle = open_handle(
+            driver,
+            0,
+            b"keep",
+            SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+        )?;
+        write_ok(driver, 1, &handle, 0, b"keep")?;
+        close_handle(driver, 2, &handle)?;
+        let status = open_status(
+            driver,
+            3,
+            b"keep",
+            SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL | SSH_FXF_TRUNC,
+        )?;
+        assert_eq!(status, SSH_FX_FAILURE);
+        let handle = open_handle(driver, 4, b"keep", SSH_FXF_READ)?;
+        assert_eq!(read_data(driver, 5, &handle, 0, 16)?, b"keep");
+        close_handle(driver, 6, &handle)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn handle_access_modes_are_enforced() -> CaseResult {
+    both(|driver| {
+        start(driver)?;
+        let handle = open_handle(
+            driver,
+            0,
+            b"mode",
+            SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+        )?;
+        write_ok(driver, 1, &handle, 0, b"data")?;
+        close_handle(driver, 2, &handle)?;
+
+        let reader = open_handle(driver, 3, b"mode", SSH_FXF_READ)?;
+        assert_eq!(
+            write_status(driver, 4, &reader, 0, b"x")?,
+            SSH_FX_PERMISSION_DENIED
+        );
+        close_handle(driver, 5, &reader)?;
+
+        let writer = open_handle(driver, 6, b"mode", SSH_FXF_WRITE)?;
+        assert_eq!(
+            read_status(driver, 7, &writer, 0, 4)?,
+            SSH_FX_PERMISSION_DENIED
+        );
+        close_handle(driver, 8, &writer)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn unknown_and_inconsistent_open_flags_are_rejected() -> CaseResult {
+    both(|driver| {
+        start(driver)?;
+        for (id, flags) in [
+            (0, 0x40),
+            (1, 0),
+            (2, SSH_FXF_WRITE | SSH_FXF_EXCL),
+            (3, SSH_FXF_READ | SSH_FXF_TRUNC),
+            (4, SSH_FXF_READ | SSH_FXF_APPEND),
+        ] {
+            assert_eq!(
+                open_status(driver, id, b"flags", flags)?,
+                SSH_FX_FAILURE,
+                "flags {flags:#x} were accepted"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn repeated_init_and_trailing_request_bytes_are_rejected() -> CaseResult {
+    both(|driver| {
+        start(driver)?;
+        assert!(driver.send_only(&init_body()).is_err());
+        Ok(())
+    })?;
+
+    both(|driver| {
+        start(driver)?;
+        let handle = open_handle(
+            driver,
+            0,
+            b"frame",
+            SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT,
+        )?;
+        let mut trailing_open = open_body(1, b"other", SSH_FXF_WRITE | SSH_FXF_CREAT);
+        trailing_open.push(0xaa);
+        assert!(driver.send_only(&trailing_open).is_err());
+        for mut body in [
+            close_body(2, &handle),
+            read_body(3, &handle, 0, 4),
+            write_body(4, &handle, 0, b"x"),
+        ] {
+            body.push(0xbb);
+            assert!(driver.send_only(&body).is_err());
+        }
+        // The valid handle and file are untouched by the rejected frames.
+        assert_eq!(read_status(driver, 5, &handle, 0, 4)?, SSH_FX_EOF);
+        close_handle(driver, 6, &handle)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn read_at_the_packet_size_is_capped_to_the_frame_payload() -> CaseResult {
+    const CHUNK: usize = 1024 * 1024;
+    both(|driver| {
+        start(driver)?;
+        let handle = open_handle(
+            driver,
+            0,
+            b"large",
+            SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+        )?;
+        let chunk = vec![0x5a_u8; CHUNK];
+        let writes = MAX_SFTP_PACKET_SIZE / CHUNK;
+        for index in 0..writes {
+            let id = u32::try_from(index + 1)?;
+            let offset = u64::try_from(index * CHUNK)?;
+            write_ok(driver, id, &handle, offset, &chunk)?;
+        }
+        let read_id = u32::try_from(writes + 1)?;
+        let data = read_data(
+            driver,
+            read_id,
+            &handle,
+            0,
+            u32::try_from(MAX_SFTP_PACKET_SIZE)?,
+        )?;
+        assert_eq!(data.len(), MAX_SFTP_PACKET_SIZE - 9);
+        let tail = read_data(
+            driver,
+            read_id + 1,
+            &handle,
+            u64::try_from(MAX_SFTP_PACKET_SIZE - 9)?,
+            u32::try_from(MAX_SFTP_PACKET_SIZE)?,
+        )?;
+        assert_eq!(tail.len(), 9);
+        close_handle(driver, read_id + 2, &handle)?;
+        Ok(())
+    })
+}
+
+fn handle_cap_steps(driver: &mut Driver) -> CaseResult {
+    start(driver)?;
+    let first = open_handle(
+        driver,
+        0,
+        b"one",
+        SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT,
+    )?;
+    let second = open_handle(
+        driver,
+        1,
+        b"two",
+        SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT,
+    )?;
+    assert_eq!(
+        open_status(driver, 2, b"three", SSH_FXF_WRITE | SSH_FXF_CREAT)?,
+        SSH_FX_FAILURE
+    );
+    close_handle(driver, 3, &first)?;
+    let third = open_handle(driver, 4, b"three", SSH_FXF_WRITE | SSH_FXF_CREAT)?;
+    close_handle(driver, 5, &second)?;
+    close_handle(driver, 6, &third)?;
+    Ok(())
+}
+
+#[test]
+fn concurrent_handle_cap_is_enforced_by_both_servers() -> CaseResult {
+    let mut memory = memory_driver_config(|server| server.with_max_open_handles(2));
+    handle_cap_steps(&mut memory)?;
+    let root = tempfile::tempdir()?;
+    let mut rooted = rooted_driver_config(root.path(), |server| server.with_max_open_handles(2));
+    handle_cap_steps(&mut rooted)
+}
+
+#[test]
+fn file_count_and_byte_caps_bound_the_in_memory_server() -> CaseResult {
+    let mut driver = memory_driver_config(|server| server.with_max_files(1));
+    start(&mut driver)?;
+    let first = open_handle(
+        &mut driver,
+        0,
+        b"one",
+        SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT,
+    )?;
+    assert_eq!(
+        open_status(&mut driver, 1, b"two", SSH_FXF_WRITE | SSH_FXF_CREAT)?,
+        SSH_FX_FAILURE
+    );
+    // An existing file still opens while a new one is refused.
+    let existing = open_handle(&mut driver, 2, b"one", SSH_FXF_READ)?;
+    close_handle(&mut driver, 3, &first)?;
+    close_handle(&mut driver, 4, &existing)?;
+
+    // Single-file size cap.
+    let mut driver = memory_driver_config(|server| server.with_max_file_size(4));
+    start(&mut driver)?;
+    let handle = open_handle(
+        &mut driver,
+        0,
+        b"sized",
+        SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT,
+    )?;
+    write_ok(&mut driver, 1, &handle, 0, b"abcd")?;
+    assert_eq!(
+        write_status(&mut driver, 2, &handle, 4, b"e")?,
+        SSH_FX_FAILURE
+    );
+    assert_eq!(read_data(&mut driver, 3, &handle, 0, 8)?, b"abcd");
+    close_handle(&mut driver, 4, &handle)?;
+
+    // Aggregate byte cap across all files.
+    let mut driver =
+        memory_driver_config(|server| server.with_max_file_size(8).with_max_total_bytes(6));
+    start(&mut driver)?;
+    let first = open_handle(
+        &mut driver,
+        0,
+        b"first",
+        SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT,
+    )?;
+    write_ok(&mut driver, 1, &first, 0, b"abcd")?;
+    let second = open_handle(
+        &mut driver,
+        2,
+        b"second",
+        SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT,
+    )?;
+    assert_eq!(
+        write_status(&mut driver, 3, &second, 0, b"wxyz")?,
+        SSH_FX_FAILURE
+    );
+    write_ok(&mut driver, 4, &first, 4, b"ef")?;
+    assert_eq!(
+        write_status(&mut driver, 5, &first, 6, b"g")?,
+        SSH_FX_FAILURE
+    );
+    assert_eq!(read_data(&mut driver, 6, &first, 0, 8)?, b"abcdef");
+    close_handle(&mut driver, 7, &first)?;
+    close_handle(&mut driver, 8, &second)?;
+    Ok(())
+}
+
+#[test]
+fn incomplete_attribute_pairs_are_rejected_instead_of_zero_filled() {
+    for attributes in [
+        SftpAttributes::new().with_uid(Some(1)),
+        SftpAttributes::new().with_gid(Some(2)),
+        SftpAttributes::new().with_access_time(Some(3)),
+        SftpAttributes::new().with_modify_time(Some(4)),
+        SftpAttributes::new().with_times(Some(5), None),
+    ] {
+        assert!(matches!(
+            attributes.encode(),
+            Err(SftpError::InvalidAttributes)
+        ));
+    }
+    let encoded = SftpAttributes::new()
+        .with_ids(Some(1), Some(2))
+        .with_times(Some(3), Some(4))
+        .encode()
+        .expect("paired attributes");
+    let decoded = SftpAttributes::decode(&encoded).expect("decode");
+    assert_eq!((decoded.uid, decoded.gid), (Some(1), Some(2)));
+    assert_eq!(
+        (decoded.access_time, decoded.modify_time),
+        (Some(3), Some(4))
+    );
+}
+
+#[test]
+fn partial_io_poisons_the_client_and_blocks_desynchronized_requests() -> Result<(), Box<dyn Error>>
+{
+    let mut responses = version_response()?;
+    // No bytes after VERSION: the first request writes successfully but its
+    // reply read hits EOF, leaving the stream desynchronized.
+    let mut client = SftpClient::new(ScriptedStream::new(responses.clone()));
+    client.initialize()?;
+    assert!(client.open(b"file", SftpOpenFlags::READ).is_err());
+    assert!(client.is_poisoned());
+    let before = client.transport().output.len();
+    assert!(matches!(client.close(b"h"), Err(SftpError::Poisoned)));
+    assert_eq!(client.transport().output.len(), before);
+
+    // A framing failure while reading also poisons the client.
+    responses.extend(u32::try_from(MAX_SFTP_PACKET_SIZE + 1)?.to_be_bytes());
+    let mut client = SftpClient::new(ScriptedStream::new(responses));
+    client.initialize()?;
+    assert!(matches!(
+        client.open(b"file", SftpOpenFlags::READ),
+        Err(SftpError::FrameTooLarge)
+    ));
+    assert!(client.is_poisoned());
+    assert!(matches!(client.stat(b"file"), Err(SftpError::Poisoned)));
+    Ok(())
+}
+
+#[cfg(unix)]
+struct BufferedDuplex {
+    reader: std::os::unix::net::UnixStream,
+    writer: io::BufWriter<std::os::unix::net::UnixStream>,
+}
+
+#[cfg(unix)]
+impl BufferedDuplex {
+    fn new(stream: std::os::unix::net::UnixStream) -> io::Result<Self> {
+        Ok(Self {
+            reader: stream.try_clone()?,
+            writer: io::BufWriter::new(stream),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Read for BufferedDuplex {
+    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(target)
+    }
+}
+
+#[cfg(unix)]
+impl Write for BufferedDuplex {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn buffered_transports_round_trip_at_turn_boundaries() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let (client_stream, server_stream) = UnixStream::pair()?;
+    for stream in [&client_stream, &server_stream] {
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    }
+    let server = std::thread::spawn(move || {
+        let transport = BufferedDuplex::new(server_stream).expect("buffered server");
+        let mut server = sftp::SftpServer::new(transport, HashMap::new());
+        for _ in 0..5 {
+            server.serve_one().expect("server frame");
+        }
+    });
+    let mut client = SftpClient::connect(BufferedDuplex::new(client_stream)?)?;
+    let handle = client.open(
+        b"buffered",
+        SftpOpenFlags::READ | SftpOpenFlags::WRITE | SftpOpenFlags::CREAT,
+    )?;
+    client.write(&handle, 0, b"buffered")?;
+    assert_eq!(
+        client.read(&handle, 0, 32)?,
+        SftpReadResult::Data(b"buffered".to_vec())
+    );
+    client.close(&handle)?;
+    drop(client);
+    server.join().map_err(|_| "server thread panicked")?;
+    Ok(())
 }

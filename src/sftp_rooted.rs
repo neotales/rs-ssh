@@ -1,10 +1,9 @@
 use super::{
-    MAX_SFTP_HANDLE_SIZE, MAX_SFTP_PACKET_SIZE, MAX_SFTP_PATH_SIZE, PacketBuilder, SSH_FX_EOF,
-    SSH_FX_FAILURE, SSH_FX_NO_SUCH_FILE, SSH_FX_OK, SSH_FX_OP_UNSUPPORTED,
-    SSH_FX_PERMISSION_DENIED, SSH_FXF_APPEND, SSH_FXF_CREAT, SSH_FXF_EXCL, SSH_FXF_READ,
-    SSH_FXF_TRUNC, SSH_FXF_WRITE, SSH_FXP_CLOSE, SSH_FXP_DATA, SSH_FXP_HANDLE, SSH_FXP_INIT,
-    SSH_FXP_OPEN, SSH_FXP_READ, SSH_FXP_VERSION, SSH_FXP_WRITE, SftpError, SftpServer,
-    decode_attributes, read_packet, read_string, read_u32, read_u64, write_packet,
+    MAX_SFTP_HANDLE_SIZE, MAX_SFTP_PACKET_SIZE, MAX_SFTP_PATH_SIZE, MAX_SFTP_READ_DATA, OpenPlan,
+    PacketBuilder, SSH_FX_EOF, SSH_FX_FAILURE, SSH_FX_NO_SUCH_FILE, SSH_FX_OK,
+    SSH_FX_OP_UNSUPPORTED, SSH_FX_PERMISSION_DENIED, SSH_FXP_CLOSE, SSH_FXP_DATA, SSH_FXP_HANDLE,
+    SSH_FXP_INIT, SSH_FXP_OPEN, SSH_FXP_READ, SSH_FXP_VERSION, SSH_FXP_WRITE, SftpError,
+    SftpServer, decode_attributes, read_packet, read_string, read_u32, read_u64, write_packet,
 };
 use crate::transfer_root::{
     RootedTransferError, TransferAccess, TransferOpenOptions, TransferRoot,
@@ -15,21 +14,46 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+/// Default maximum concurrent open handles for [`RootedSftpServer`].
+const DEFAULT_MAX_OPEN_HANDLES: usize = 64;
+
 /// Explicit filesystem-backed SFTP v3 server over a caller-owned byte stream.
 ///
 /// Relative paths are beneath the canonicalized caller-supplied root; absolute
-/// paths must be beneath that same root. `..`, escaping symlinks, and special
-/// files are rejected. Linux uses `openat2`; other platforms reject all links
-/// and require the caller to prevent concurrent directory modifications.
-/// Open handles pin files, not pathnames; dropping the server closes all handles.
-/// Only OPEN, READ, WRITE and CLOSE are implemented. No home or host root is used.
+/// paths must be beneath that same root. `..`, escaping links, and special
+/// files are rejected. On Linux the root is pinned with `openat2` under
+/// `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, and every file open is
+/// resolved atomically in the same call under
+/// `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`. Non-regular targets are opened
+/// with `O_NONBLOCK` and then rejected before any read or write. Other Unix
+/// platforms walk each component with
+/// `symlink_metadata`, require directories before the final component and a
+/// regular file at it, and open with `O_NOFOLLOW | O_NONBLOCK`; this is
+/// best-effort and not atomic against concurrent mutation of the root's
+/// directories. Windows rejects reparse points and NTFS alternate data streams
+/// (`:`) component by component; that is likewise not atomic.
+///
+/// Open handles pin files, not pathnames; dropping the server closes all
+/// handles. Only OPEN, READ, WRITE and CLOSE are implemented. Concurrent open
+/// handles are bounded (default 64) and tunable with
+/// [`Self::with_max_open_handles`], and handle ids are allocated with checked
+/// arithmetic instead of wrapping. No home or host root is used.
 #[derive(Debug)]
 pub struct RootedSftpServer<T> {
     transport: T,
     root: TransferRoot,
-    handles: HashMap<Vec<u8>, File>,
+    handles: HashMap<Vec<u8>, RootedHandle>,
     next_handle: u64,
     initialized: bool,
+    max_open_handles: usize,
+}
+
+/// Per-handle state for the rooted server.
+#[derive(Debug)]
+struct RootedHandle {
+    file: File,
+    can_read: bool,
+    can_write: bool,
 }
 
 impl<T: Read + Write> RootedSftpServer<T> {
@@ -44,10 +68,24 @@ impl<T: Read + Write> RootedSftpServer<T> {
             handles: HashMap::new(),
             next_handle: 0,
             initialized: false,
+            max_open_handles: DEFAULT_MAX_OPEN_HANDLES,
         })
     }
 
+    /// Sets the maximum number of concurrently open handles.
+    ///
+    /// A client that reaches the limit receives `SSH_FX_FAILURE` for further
+    /// opens, keeping the adapter bounded instead of exhausting file descriptors.
+    #[must_use]
+    pub fn with_max_open_handles(mut self, limit: usize) -> Self {
+        self.max_open_handles = limit;
+        self
+    }
+
     /// Serves one bounded request. File errors become SFTP statuses.
+    ///
+    /// The response is flushed before returning so a buffered transport sends
+    /// the complete frame. A second `SSH_FXP_INIT` fails closed.
     ///
     /// # Errors
     /// Returns protocol/framing or transport errors. Writes are not transactional;
@@ -59,7 +97,8 @@ impl<T: Read + Write> RootedSftpServer<T> {
                 return Err(SftpError::InvalidFrame);
             }
             self.initialized = true;
-            return write_packet(&mut self.transport, &[SSH_FXP_VERSION, 0, 0, 0, 3]);
+            write_packet(&mut self.transport, &[SSH_FXP_VERSION, 0, 0, 0, 3])?;
+            return self.transport.flush().map_err(SftpError::from);
         }
         if !self.initialized {
             return Err(SftpError::NotInitialized);
@@ -80,45 +119,53 @@ impl<T: Read + Write> RootedSftpServer<T> {
             Err(SftpError::Status(code)) => status(id, code)?,
             Err(error) => return Err(error),
         };
-        write_packet(&mut self.transport, &reply)
+        write_packet(&mut self.transport, &reply)?;
+        self.transport.flush().map_err(SftpError::from)
     }
 
     fn request(&mut self, kind: u8, id: u32, r: &mut Reader<'_>) -> Result<Vec<u8>, SftpError> {
         match kind {
             SSH_FXP_OPEN => {
                 let path = read_string(r, MAX_SFTP_PATH_SIZE)?;
-                let flags = read_u32(r)?;
+                let raw_flags = read_u32(r)?;
                 let _attrs = decode_attributes(r)?;
                 complete(r)?;
-                if flags & !0x3f != 0
-                    || flags & (SSH_FXF_READ | SSH_FXF_WRITE) == 0
-                    || (flags & (SSH_FXF_CREAT | SSH_FXF_TRUNC | SSH_FXF_APPEND) != 0
-                        && flags & SSH_FXF_WRITE == 0)
-                    || (flags & SSH_FXF_EXCL != 0 && flags & SSH_FXF_CREAT == 0)
-                {
+                let Ok(flags) = OpenPlan::parse(raw_flags) else {
+                    return status(id, SSH_FX_FAILURE);
+                };
+                if self.handles.len() >= self.max_open_handles {
+                    return status(id, SSH_FX_FAILURE);
+                }
+                let Some(next_handle) = self.next_handle.checked_add(1) else {
+                    return status(id, SSH_FX_FAILURE);
+                };
+                let handle = self.next_handle.to_be_bytes().to_vec();
+                if self.handles.contains_key(&handle) {
                     return status(id, SSH_FX_FAILURE);
                 }
                 let options = TransferOpenOptions {
-                    access: match flags & (SSH_FXF_READ | SSH_FXF_WRITE) {
-                        SSH_FXF_READ => TransferAccess::Read,
-                        SSH_FXF_WRITE => TransferAccess::Write,
+                    access: match (flags.read, flags.write) {
+                        (true, false) => TransferAccess::Read,
+                        (false, true) => TransferAccess::Write,
                         _ => TransferAccess::ReadWrite,
                     },
-                    create: flags & SSH_FXF_CREAT != 0,
-                    exclusive: flags & SSH_FXF_EXCL != 0,
-                    append: flags & SSH_FXF_APPEND != 0,
+                    create: flags.create,
+                    exclusive: flags.exclusive,
+                    append: flags.append,
                 };
-                let next = self
-                    .next_handle
-                    .checked_add(1)
-                    .ok_or(SftpError::Status(SSH_FX_FAILURE))?;
                 let file = self.root.open(&path, options)?;
-                if flags & SSH_FXF_TRUNC != 0 {
+                if flags.truncate {
                     file.set_len(0)?;
                 }
-                let handle = self.next_handle.to_be_bytes().to_vec();
-                self.next_handle = next;
-                self.handles.insert(handle.clone(), file);
+                self.next_handle = next_handle;
+                self.handles.insert(
+                    handle.clone(),
+                    RootedHandle {
+                        file,
+                        can_read: flags.read,
+                        can_write: flags.write,
+                    },
+                );
                 let mut p = PacketBuilder::with_capacity(32);
                 p.push_byte(SSH_FXP_HANDLE);
                 p.push_uint32(id);
@@ -147,31 +194,29 @@ impl<T: Read + Write> RootedSftpServer<T> {
                     (0, read_string(r, MAX_SFTP_PACKET_SIZE)?)
                 };
                 complete(r)?;
-                if length > MAX_SFTP_PACKET_SIZE - 9 {
+                let Some(state) = self.handles.get_mut(&handle) else {
                     return status(id, SSH_FX_FAILURE);
+                };
+                if (kind == SSH_FXP_READ && !state.can_read)
+                    || (kind == SSH_FXP_WRITE && !state.can_write)
+                {
+                    return status(id, SSH_FX_PERMISSION_DENIED);
                 }
-                let file = self
-                    .handles
-                    .get_mut(&handle)
-                    .ok_or(SftpError::Status(SSH_FX_FAILURE))?;
-                file.seek(SeekFrom::Start(offset))?;
+                state.file.seek(SeekFrom::Start(offset))?;
                 if kind == SSH_FXP_WRITE {
-                    file.write_all(&data)?;
+                    state.file.write_all(&data)?;
                     status(id, SSH_FX_OK)
                 } else {
+                    let length = length.min(MAX_SFTP_READ_DATA);
                     let mut data = vec![0; length];
-                    let count = file.read(&mut data)?;
+                    let count = state.file.read(&mut data)?;
                     if count == 0 && length != 0 {
                         return status(id, SSH_FX_EOF);
                     }
                     let mut p = PacketBuilder::with_capacity(count + 9);
                     p.push_byte(SSH_FXP_DATA);
                     p.push_uint32(id);
-                    p.push_string(
-                        &data[..count],
-                        MAX_SFTP_PACKET_SIZE - 9,
-                        SftpError::FrameTooLarge,
-                    )?;
+                    p.push_string(&data[..count], MAX_SFTP_READ_DATA, SftpError::FrameTooLarge)?;
                     p.finish()
                 }
             }

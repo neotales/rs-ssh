@@ -1,4 +1,13 @@
 //! Shared, descriptor-relative filesystem boundary for explicit disk adapters.
+//!
+//! Linux resolves every path with the atomic `openat2` syscall under
+//! `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS` (and `RESOLVE_BENEATH` for
+//! transfers). Other Unix platforms validate each component with
+//! `symlink_metadata` and then open with `O_NOFOLLOW | O_NONBLOCK`; that check
+//! is best-effort because it is not atomic against concurrent mutation of the
+//! root's directories. Windows validates components for reparse points and
+//! rejects NTFS alternate data streams (`:`) and control bytes; that check is
+//! likewise not atomic.
 
 use std::fs::File;
 use std::io;
@@ -12,9 +21,6 @@ use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 
 /// Failure to construct an explicit rooted file-transfer adapter.
 pub enum RootedTransferError {
-    /// Secure rooted filesystem access is not implemented on this platform.
-    /// No filesystem operation has been performed.
-    UnsupportedPlatform,
     /// Opening the root failed.
     Io(io::Error),
 }
@@ -22,7 +28,6 @@ pub enum RootedTransferError {
 impl std::fmt::Debug for RootedTransferError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::UnsupportedPlatform => "UnsupportedPlatform",
             Self::Io(_) => "Io",
         })
     }
@@ -31,7 +36,6 @@ impl std::fmt::Debug for RootedTransferError {
 impl std::fmt::Display for RootedTransferError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::UnsupportedPlatform => "rooted file transfers are unsupported on this platform",
             Self::Io(_) => "opening the file-transfer root failed",
         })
     }
@@ -40,7 +44,6 @@ impl std::fmt::Display for RootedTransferError {
 impl std::error::Error for RootedTransferError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::UnsupportedPlatform => None,
             Self::Io(error) => Some(error),
         }
     }
@@ -68,6 +71,11 @@ pub(crate) struct TransferOpenOptions {
     pub(crate) append: bool,
 }
 
+/// Pinned, canonicalized directory used by the rooted disk adapters.
+///
+/// On Linux the directory descriptor is the only path base. On other platforms
+/// [`Self::path`] is revalidated component by component before each open, which
+/// cannot be atomic against a concurrent directory swap.
 pub(crate) struct TransferRoot {
     path: PathBuf,
     #[cfg(target_os = "linux")]
@@ -106,19 +114,37 @@ impl TransferRoot {
         } else {
             path
         };
-        // Reject all links, including Windows junctions and other reparse points.
-        // This validation is not atomic with open; callers must prevent concurrent
-        // modification of the root's directories on platforms without openat2.
+        // Reject links, Windows reparse points, alternate data streams, and
+        // special files before opening. This is not atomic with open; callers
+        // must prevent concurrent modification of the root on platforms without
+        // openat2.
         let mut current = self.path.clone();
         let mut components = relative.components().peekable();
         while let Some(component) = components.next() {
-            if !matches!(component, Component::Normal(_) | Component::CurDir) {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            current.push(component.as_os_str());
+            let name = match component {
+                Component::Normal(name) => name,
+                Component::CurDir => continue,
+                _ => return Err(io::ErrorKind::PermissionDenied.into()),
+            };
+            let name = name
+                .to_str()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            validate_windows_component(name)?;
+            current.push(name);
+            let is_final = components.peek().is_none();
             match std::fs::symlink_metadata(&current) {
                 Ok(metadata) => {
-                    if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+                    let file_type = metadata.file_type();
+                    if file_type.is_symlink() || is_reparse_point(&metadata) {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    if is_final {
+                        // A FIFO, device, or directory must be rejected before
+                        // `open`, which could otherwise block or touch a driver.
+                        if !file_type.is_file() {
+                            return Err(io::ErrorKind::PermissionDenied.into());
+                        }
+                    } else if !file_type.is_dir() {
                         return Err(io::ErrorKind::PermissionDenied.into());
                     }
                     if !current.canonicalize()?.starts_with(&self.path) {
@@ -126,9 +152,7 @@ impl TransferRoot {
                     }
                 }
                 Err(error)
-                    if error.kind() == io::ErrorKind::NotFound
-                        && components.peek().is_none()
-                        && options.create => {}
+                    if error.kind() == io::ErrorKind::NotFound && is_final && options.create => {}
                 Err(error) => return Err(error),
             }
         }
@@ -144,6 +168,13 @@ impl TransferRoot {
         .append(options.append)
         .create(options.create)
         .create_new(options.create && options.exclusive);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Even if a component is swapped after the checks above, the open
+            // itself refuses to follow a symlink and does not block on a FIFO.
+            open.custom_flags(nofollow_nonblock_flags());
+        }
         let file = open.open(current)?;
         if !file.metadata()?.is_file() {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -204,6 +235,8 @@ impl TransferRoot {
         // The kernel resolves every component beneath the pinned directory in one
         // operation. Canonicalize-then-open alone would permit symlink-swap races.
         // Absolute symlinks are conservatively rejected even if they point inside.
+        // `O_NONBLOCK` makes opening a swapped-in FIFO return immediately; the
+        // regular-file check below then rejects it. Regular files ignore it.
         let fd = openat2(
             &self.directory,
             relative,
@@ -225,6 +258,53 @@ impl TransferRoot {
     }
 }
 
+/// Validates one path component for Windows semantics on every platform.
+///
+/// Rejects the alternate-data-stream separator `:`, NUL, and all control
+/// characters. The helper is platform-independent so it can be tested on Linux
+/// even though only non-Linux opens call it.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn validate_windows_component(component: &str) -> io::Result<()> {
+    if component.is_empty() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    for character in component.chars() {
+        if character == ':' || character == '\0' || character.is_control() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
+}
+
+/// `O_NOFOLLOW | O_NONBLOCK` for non-Linux Unix targets.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn nofollow_nonblock_flags() -> i32 {
+    // Values from the platform C headers. Unknown targets fall back to the
+    // component checks only, which are documented as best-effort.
+    if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )) {
+        0x0100 | 0x0004
+    } else if cfg!(any(target_os = "solaris", target_os = "illumos")) {
+        0x2_0000 | 0x80
+    } else if cfg!(target_os = "aix") {
+        0x0100_0000 | 0x0004
+    } else if cfg!(target_os = "hurd") {
+        0x10_0000 | 0x0008
+    } else if cfg!(target_os = "haiku") {
+        0x0008_0000 | 0x0000_0080
+    } else if cfg!(target_os = "nto") {
+        0o010000 | 0o000200
+    } else {
+        0
+    }
+}
+
 #[cfg(windows)]
 fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -234,4 +314,41 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn is_reparse_point(_: &std::fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_components_reject_alternate_data_streams_and_control_bytes() {
+        assert!(validate_windows_component("file.txt").is_ok());
+        for component in ["file.txt:hidden", ":", "", "a\0b", "a\nb", "a\tb", "a\rb"] {
+            assert!(
+                validate_windows_component(component).is_err(),
+                "accepted {component:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_rejects_a_fifo_without_blocking() {
+        use rustix::fs::{Mode, mkfifoat};
+
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("pipe");
+        mkfifoat(rustix::fs::CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        let root = TransferRoot::new(root.path()).unwrap();
+        let error = root
+            .open(
+                b"pipe",
+                TransferOpenOptions {
+                    access: TransferAccess::Read,
+                    ..TransferOpenOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
 }
