@@ -1115,7 +1115,7 @@ fn native_openssh_mldsa44_ed25519_pq() -> Result<(), Error> {
         program("ssh-agent"),
         program("ssh-add"),
     ) else {
-        if peer_required() {
+        if peer_required() || pq_required() {
             return Err(
                 "NEOTALES_SSH_E2E_REQUIRE_DOCKER=1 but sshd, ssh-keygen, ssh, ssh-agent or ssh-add is missing"
                     .into(),
