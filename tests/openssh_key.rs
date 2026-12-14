@@ -16,7 +16,10 @@ mod openssh_key;
 use std::error::Error;
 
 use ed25519_dalek::SigningKey;
-use neotales_ssh::ecdsa_hostkey::EcdsaSigner;
+use neotales_ssh::ecdsa_hostkey::{
+    EcdsaP384PublicKey, EcdsaP384Signer, EcdsaP521PublicKey, EcdsaP521Signer, EcdsaSigner,
+    verify_p384_host_key_signature, verify_p521_host_key_signature,
+};
 use neotales_ssh::hostkey::Ed25519Signer;
 use neotales_ssh::{Reader, Writer};
 use neotales_x509::openssh_bcrypt::derive_key;
@@ -350,6 +353,251 @@ fn accepts_a_valid_ecdsa_scalar_with_its_canonical_short_mpint_encoding()
 
     assert_eq!(parsed.ecdsa_secret(), Some(&scalar));
     assert_eq!(parsed.public_blob(), public_blob);
+    Ok(())
+}
+
+/// Extracts the SEC1 point (third field) from an ECDSA public blob.
+fn ecdsa_point(blob: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut reader = Reader::new(blob);
+    reader.read_string()?;
+    reader.read_string()?;
+    let point = reader.read_string()?.to_vec();
+    assert!(reader.is_empty());
+    Ok(point)
+}
+
+/// Builds an `openssh-key-v1` container for an ECDSA key. `scalar` is the
+/// mpint magnitude written into the private section (it may be shorter than
+/// the padded secret); `public_blob` is the outer blob and `declared_point`
+/// the point repeated in the private section, which the mismatch tests vary
+/// independently.
+fn ecdsa_openssh_fixture(
+    algorithm: &[u8],
+    curve: &[u8],
+    public_blob: &[u8],
+    declared_point: &[u8],
+    scalar: &[u8],
+    encrypted: bool,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut private = Writer::new();
+    private.write_uint32(0x1357_9bdf);
+    private.write_uint32(0x1357_9bdf);
+    private.write_string(algorithm)?;
+    private.write_string(curve)?;
+    private.write_string(declared_point)?;
+    positive_mpint(&mut private, scalar)?;
+    private.write_string(COMMENT)?;
+    let block = if encrypted {
+        AES_BLOCK_SIZE
+    } else {
+        NONE_BLOCK_SIZE
+    };
+    let mut section = pad_private_section(private.into_bytes(), block);
+    let mut options = Writer::new();
+    let (cipher, kdf) = if encrypted {
+        let derived = derive_key(PASSPHRASE, SALT, ROUNDS, 48)?;
+        let mut cipher =
+            ctr::Ctr128BE::<aes::Aes256>::new_from_slices(&derived[..32], &derived[32..])?;
+        cipher.apply_keystream(&mut section);
+        options.write_string(SALT)?;
+        options.write_u32(ROUNDS);
+        (b"aes256-ctr".as_slice(), b"bcrypt".as_slice())
+    } else {
+        (b"none".as_slice(), b"none".as_slice())
+    };
+    container(cipher, kdf, options.as_bytes(), 1, public_blob, &section)
+}
+
+#[test]
+fn p384_openssh_key_parses_unencrypted_and_encrypted_and_signs() -> Result<(), Box<dyn Error>> {
+    let scalar = [0x2a_u8; 48];
+    let signer = EcdsaP384Signer::from_private_bytes(scalar)?;
+    let public_blob = signer.public_key_blob()?;
+    let point = ecdsa_point(&public_blob)?;
+    for encrypted in [false, true] {
+        let fixture = ecdsa_openssh_fixture(
+            b"ecdsa-sha2-nistp384",
+            b"nistp384",
+            &public_blob,
+            &point,
+            &scalar,
+            encrypted,
+        )?;
+        let mut passphrase = if encrypted {
+            PASSPHRASE.to_vec()
+        } else {
+            Vec::new()
+        };
+        let parsed = parse_openssh_private_key(&fixture, &mut passphrase)?;
+        assert_eq!(parsed.ecdsa_p384_secret(), Some(&scalar));
+        assert_eq!(parsed.public_blob(), public_blob);
+        assert_eq!(parsed.comment(), COMMENT);
+        assert!(passphrase.iter().all(|byte| *byte == 0));
+        // Signing round-trip from the parsed secret.
+        let secret = parsed
+            .ecdsa_p384_secret()
+            .ok_or(OpenSshKeyError::InvalidPrivateKey)?;
+        let parsed_signer = EcdsaP384Signer::from_slice(secret.as_slice())?;
+        let signature = parsed_signer.sign_exchange_hash(b"exchange-hash")?;
+        let public_key = EcdsaP384PublicKey::from_blob(&public_blob)?;
+        verify_p384_host_key_signature(&public_key, &signature, b"exchange-hash")?;
+        // And through `import_openssh`.
+        let mut pass = if encrypted {
+            PASSPHRASE.to_vec()
+        } else {
+            Vec::new()
+        };
+        let imported = neotales_ssh::private_key::import_openssh(&fixture, &mut pass)?;
+        assert_eq!(imported.algorithm(), "ecdsa-sha2-nistp384");
+        assert_eq!(imported.public_key_blob()?, public_blob);
+    }
+    Ok(())
+}
+
+#[test]
+fn p521_openssh_key_parses_unencrypted_and_encrypted_and_signs() -> Result<(), Box<dyn Error>> {
+    let mut scalar = [0x09_u8; 66];
+    scalar[0] = 1;
+    scalar[1] = 2;
+    let signer = EcdsaP521Signer::from_private_bytes(scalar)?;
+    let public_blob = signer.public_key_blob()?;
+    let point = ecdsa_point(&public_blob)?;
+    for encrypted in [false, true] {
+        let fixture = ecdsa_openssh_fixture(
+            b"ecdsa-sha2-nistp521",
+            b"nistp521",
+            &public_blob,
+            &point,
+            &scalar,
+            encrypted,
+        )?;
+        let mut passphrase = if encrypted {
+            PASSPHRASE.to_vec()
+        } else {
+            Vec::new()
+        };
+        let parsed = parse_openssh_private_key(&fixture, &mut passphrase)?;
+        assert_eq!(parsed.ecdsa_p521_secret(), Some(&scalar));
+        assert_eq!(parsed.public_blob(), public_blob);
+        assert_eq!(parsed.comment(), COMMENT);
+        let secret = parsed
+            .ecdsa_p521_secret()
+            .ok_or(OpenSshKeyError::InvalidPrivateKey)?;
+        let parsed_signer = EcdsaP521Signer::from_slice(secret.as_slice())?;
+        let signature = parsed_signer.sign_exchange_hash(b"exchange-hash")?;
+        let public_key = EcdsaP521PublicKey::from_blob(&public_blob)?;
+        verify_p521_host_key_signature(&public_key, &signature, b"exchange-hash")?;
+        let mut pass = if encrypted {
+            PASSPHRASE.to_vec()
+        } else {
+            Vec::new()
+        };
+        let imported = neotales_ssh::private_key::import_openssh(&fixture, &mut pass)?;
+        assert_eq!(imported.algorithm(), "ecdsa-sha2-nistp521");
+        assert_eq!(imported.public_key_blob()?, public_blob);
+    }
+    Ok(())
+}
+
+#[test]
+fn p384_and_p521_short_scalars_are_left_padded() -> Result<(), Box<dyn Error>> {
+    // P-384: scalar 7 encodes as a one-byte mpint but must parse back into
+    // the full 48-byte left-padded secret.
+    let mut scalar384 = [0_u8; 48];
+    scalar384[47] = 7;
+    let signer384 = EcdsaP384Signer::from_private_bytes(scalar384)?;
+    let blob384 = signer384.public_key_blob()?;
+    let fixture384 = ecdsa_openssh_fixture(
+        b"ecdsa-sha2-nistp384",
+        b"nistp384",
+        &blob384,
+        &ecdsa_point(&blob384)?,
+        &[7],
+        false,
+    )?;
+    let mut passphrase = Vec::new();
+    let parsed384 = parse_openssh_private_key(&fixture384, &mut passphrase)?;
+    assert_eq!(parsed384.ecdsa_p384_secret(), Some(&scalar384));
+
+    // P-521: scalar 42, one-byte mpint, 66-byte padded secret.
+    let mut scalar521 = [0_u8; 66];
+    scalar521[65] = 42;
+    let signer521 = EcdsaP521Signer::from_private_bytes(scalar521)?;
+    let blob521 = signer521.public_key_blob()?;
+    let fixture521 = ecdsa_openssh_fixture(
+        b"ecdsa-sha2-nistp521",
+        b"nistp521",
+        &blob521,
+        &ecdsa_point(&blob521)?,
+        &[42],
+        true,
+    )?;
+    let mut passphrase = PASSPHRASE.to_vec();
+    let parsed521 = parse_openssh_private_key(&fixture521, &mut passphrase)?;
+    assert_eq!(parsed521.ecdsa_p521_secret(), Some(&scalar521));
+    Ok(())
+}
+
+#[test]
+fn p384_and_p521_mismatched_public_point_is_rejected() -> Result<(), Box<dyn Error>> {
+    // Outer blob from a different key than the private scalar.
+    let scalar384 = [0x2a_u8; 48];
+    let signer384 = EcdsaP384Signer::from_private_bytes(scalar384)?;
+    let blob384 = signer384.public_key_blob()?;
+    let point384 = ecdsa_point(&blob384)?;
+    let other384 = EcdsaP384Signer::from_private_bytes([0x2b_u8; 48])?.public_key_blob()?;
+    // Declared point (original) does not match the outer blob's point.
+    let fixture = ecdsa_openssh_fixture(
+        b"ecdsa-sha2-nistp384",
+        b"nistp384",
+        &other384,
+        &point384,
+        &scalar384,
+        false,
+    )?;
+    let mut passphrase = Vec::new();
+    assert_eq!(
+        parse_openssh_private_key(&fixture, &mut passphrase).err(),
+        Some(OpenSshKeyError::PublicKeyMismatch)
+    );
+    // Declared point matches the outer blob, but the scalar derives a
+    // different public key.
+    let fixture = ecdsa_openssh_fixture(
+        b"ecdsa-sha2-nistp384",
+        b"nistp384",
+        &blob384,
+        &point384,
+        &[0x2b_u8; 48],
+        false,
+    )?;
+    let mut passphrase = Vec::new();
+    assert_eq!(
+        parse_openssh_private_key(&fixture, &mut passphrase).err(),
+        Some(OpenSshKeyError::PublicKeyMismatch)
+    );
+
+    // P-521: outer blob from a different key.
+    let mut scalar521 = [0_u8; 66];
+    scalar521[65] = 9;
+    let signer521 = EcdsaP521Signer::from_private_bytes(scalar521)?;
+    let blob521 = signer521.public_key_blob()?;
+    let point521 = ecdsa_point(&blob521)?;
+    let mut other_scalar = [0_u8; 66];
+    other_scalar[65] = 10;
+    let other521 = EcdsaP521Signer::from_private_bytes(other_scalar)?.public_key_blob()?;
+    let fixture = ecdsa_openssh_fixture(
+        b"ecdsa-sha2-nistp521",
+        b"nistp521",
+        &other521,
+        &point521,
+        &scalar521,
+        true,
+    )?;
+    let mut passphrase = PASSPHRASE.to_vec();
+    assert_eq!(
+        parse_openssh_private_key(&fixture, &mut passphrase).err(),
+        Some(OpenSshKeyError::PublicKeyMismatch)
+    );
     Ok(())
 }
 

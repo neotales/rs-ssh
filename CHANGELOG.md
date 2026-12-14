@@ -36,6 +36,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `exec_streaming` path for unbounded output.
 - Crate-root re-exports listed in the migration guide, so callers can name
   every type a public signature hands out.
+- OpenSSH `openssh-key-v1` import now covers ECDSA P-384 and P-521 (in
+  addition to Ed25519, RSA, and P-256, plus composite `ssh-mldsa44-ed25519`
+  and `ssh-mldsa87-p384` with `mldsa`), for unencrypted and
+  bcrypt/AES-256-CTR containers, with the parsed scalar verified against the
+  public blob.
+- SSH agent signing accepts the composite PQ keys `ssh-mldsa44-ed25519` and
+  `ssh-mldsa87-p384` with flag 0, alongside Ed25519, RSA, and ECDSA
+  P-256/P-384/P-521.
+- `connect_with_known_hosts` negotiates and verifies ECDSA P-256/P-384/P-521
+  and RSA SHA-2 (`rsa-sha2-512`/`rsa-sha2-256`) host certificates alongside
+  Ed25519 and composite PQ certificates; the server can present them through
+  `ServerConfig::with_ecdsa_host_certificate`,
+  `with_ecdsa_p384_host_certificate`, `with_ecdsa_p521_host_certificate`, and
+  `with_rsa_host_certificate`.
 
 ### Changed
 

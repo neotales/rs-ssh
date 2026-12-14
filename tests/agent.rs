@@ -261,6 +261,46 @@ fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// Composite PQ keys sign under their own format identifier with flag 0,
+/// exactly like Ed25519 and ECDSA: both the `AgentClient::sign` flag selection
+/// (this file's copy of `agent.rs`) and `AgentKeySigner::new` (the library's,
+/// via `auth.rs`) must accept them.
+#[cfg(feature = "mldsa")]
+#[test]
+fn composite_pq_keys_sign_with_flag_zero() -> Result<(), Box<dyn Error>> {
+    for algorithm in [
+        b"ssh-mldsa44-ed25519".as_slice(),
+        b"ssh-mldsa87-p384".as_slice(),
+    ] {
+        let key = key_blob(algorithm, &[0x77; 8])?;
+        let signature_blob = [0x63, 0x6f, 0x6d, 0x70];
+        // `AgentClient::sign` selects flag 0 for the composite key type.
+        let mut client = AgentClient::new(ScriptedAgent::new(sign_response(&signature_blob)?));
+        let signature = client.sign(&key, b"composite-data")?;
+        assert_eq!(signature, signature_blob);
+        let transport = client.into_inner();
+        let (_, payload) = next_request(&transport.output, &mut 0)?;
+        let mut request = Reader::new(&payload);
+        assert_eq!(request.read_byte()?, SSH_AGENTC_SIGN_REQUEST);
+        assert_eq!(request.read_string_bytes()?, key);
+        assert_eq!(request.read_string_bytes()?, b"composite-data");
+        assert_eq!(request.read_uint32()?, 0);
+        assert!(request.is_empty());
+
+        // `AgentKeySigner::new` records the same algorithm and flag 0, and
+        // signs through the (library) agent client.
+        let library_client = neotales_ssh::agent::AgentClient::new(ScriptedAgent::new(
+            sign_response(&signature_blob)?,
+        ));
+        let signer = neotales_ssh::AgentKeySigner::new(library_client, &key)?;
+        assert_eq!(signer.algorithm(), std::str::from_utf8(algorithm)?);
+        assert_eq!(signer.flags(), 0);
+        assert_eq!(signer.key_blob(), key.as_slice());
+        assert_eq!(signer.sign(b"composite-data")?, signature_blob);
+    }
+    Ok(())
+}
+
 #[test]
 fn socket_path_uses_the_last_explicit_auth_sock_and_ignores_the_process() {
     let environment = [

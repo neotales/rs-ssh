@@ -297,7 +297,9 @@ where
     ///
     /// The first SSH string in `key_blob` must be exactly `ssh-ed25519`,
     /// `ssh-rsa`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, or
-    /// `ecdsa-sha2-nistp521`. Ed25519 and ECDSA use flag 0
+    /// `ecdsa-sha2-nistp521`. With the `mldsa` feature,
+    /// `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` are also accepted.
+    /// Ed25519, ECDSA, and the composite PQ keys use flag 0
     /// because their signature format identifier is the key type name; RSA
     /// requests SHA-256 with flag 2. The data is sent unchanged; this client
     /// does not hash it.
@@ -567,6 +569,8 @@ fn default_signing_flags(key_blob: &[u8]) -> Result<u32, AgentError> {
         | b"ecdsa-sha2-nistp256"
         | b"ecdsa-sha2-nistp384"
         | b"ecdsa-sha2-nistp521" => Ok(0),
+        #[cfg(feature = "mldsa")]
+        b"ssh-mldsa44-ed25519" | b"ssh-mldsa87-p384" => Ok(0),
         b"ssh-rsa" => Ok(SSH_AGENT_RSA_SHA2_256),
         _ => Err(AgentError::UnsupportedKey),
     }

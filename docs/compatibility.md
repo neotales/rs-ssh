@@ -58,6 +58,8 @@ host keys it actually holds. RSA host keys below 2048 bits are refused.
 | `rsa-sha2-512`, `rsa-sha2-256` | yes, filtered to configured keys | `ServerConfig::with_rsa_host_key` | none | n/a |
 | `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` | yes, filtered to configured keys | `ServerConfig::with_ecdsa_host_key`, `with_ecdsa_p384_host_key`, `with_ecdsa_p521_host_key` | none | n/a |
 | `ssh-ed25519-cert-v01@openssh.com` | no | `ServerConfig::with_host_certificate`, `connect_with_known_hosts` | none | n/a |
+| `ecdsa-sha2-nistp256-cert-v01@openssh.com`, `ecdsa-sha2-nistp384-cert-v01@openssh.com`, `ecdsa-sha2-nistp521-cert-v01@openssh.com` | no | `ServerConfig::with_ecdsa_host_certificate`, `with_ecdsa_p384_host_certificate`, `with_ecdsa_p521_host_certificate`, `connect_with_known_hosts` | none | n/a |
+| `rsa-sha2-512-cert-v01@openssh.com`, `rsa-sha2-256-cert-v01@openssh.com` | no | `ServerConfig::with_rsa_host_certificate`, `connect_with_known_hosts` | none | n/a |
 | `ssh-mldsa-44`, `ssh-mldsa-65`, `ssh-mldsa-87` | no | `with_mldsa_host_keys()`, `ServerConfig::with_mldsa_host_key` | `mldsa` (default) | n/a |
 | `ssh-mldsa44-ed25519-cert`, `ssh-mldsa87-p384-cert` | no | certificate trust APIs below | `mldsa` (default) | n/a |
 | `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com` | no | `with_security_key_verifier(...)` on either config | none | n/a |
@@ -67,7 +69,11 @@ Host-key trust is always an explicit caller decision. The Ed25519-only
 `connect` path rejects other key types. Use `connect_with_host_keys` for an
 algorithm-aware trust callback and `connect_with_known_hosts` for CA marker,
 principal, and time checks on host certificates. An unknown host key is
-refused by default.
+refused by default. `connect_with_known_hosts` negotiates and verifies
+Ed25519, ECDSA P-256/P-384/P-521, RSA SHA-2, and (with `mldsa`) composite PQ
+host certificates. RSA certificate blobs always carry the key type
+`ssh-rsa-cert-v01@openssh.com` while the negotiated and signature algorithm
+is `rsa-sha2-512` or `rsa-sha2-256`; the 2048-bit RSA floor applies.
 
 ## Ciphers and MACs
 
@@ -120,11 +126,11 @@ handle finished streams, not SSH packet streams.
 
 | Capability | Algorithms and formats | Notes |
 | --- | --- | --- |
-| OpenSSH binary private key (`openssh_key`, `private_key::import_openssh`) | Ed25519, RSA, ECDSA P-256. Composite `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` with `mldsa` | Unencrypted and `bcrypt` plus `aes256-ctr` encrypted containers. RSA moduli below 2048 bits are refused as invalid public or private keys before RSA arithmetic. The parser validates the full RSA private key, including `d` and the CRT coefficient `iqmp`. Encrypted headers above the `neotales-x509` bcrypt work budget fail with a KDF work-limit error, never as a wrong passphrase. Passphrases are wiped on success and failure |
-| PKCS#8 DER (`private_key::import_pkcs8_der`) | Ed25519, RSA, ECDSA P-256, P-384, and P-521 | Unencrypted DER only, at most 1 MiB. No PEM armor, no encrypted PKCS#8, no default path, and no key export. Larger-curve OpenSSH containers stay unsupported here, use PKCS#8 DER for P-384 and P-521 |
+| OpenSSH binary private key (`openssh_key`, `private_key::import_openssh`) | Ed25519, RSA, ECDSA P-256, P-384, and P-521. Composite `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` with `mldsa` | Unencrypted and `bcrypt` plus `aes256-ctr` encrypted containers. RSA moduli below 2048 bits are refused as invalid public or private keys before RSA arithmetic. The parser validates the full RSA private key, including `d` and the CRT coefficient `iqmp`. Encrypted headers above the `neotales-x509` bcrypt work budget fail with a KDF work-limit error, never as a wrong passphrase. Passphrases are wiped on success and failure |
+| PKCS#8 DER (`private_key::import_pkcs8_der`) | Ed25519, RSA, ECDSA P-256, P-384, and P-521 | Unencrypted DER only, at most 1 MiB. No PEM armor, no encrypted PKCS#8, no default path, and no key export. The OpenSSH container import above covers the same curves |
 | OpenSSH v01 certificates (`cert`, via `neotales-x509` 0.1.0) | Ed25519, RSA, ECDSA, and ML-DSA and composite names with `mldsa` | Verification takes an explicit `VerificationPolicy` with CA, role, principal, and Unix-seconds time. The 2048-bit RSA floor applies to certificate keys. Host certificates verify through `connect_with_known_hosts` (CA marker, principal, time, CA signature). User certificates use `PublicKeySigner::ed25519_certificate` and `UserCertificateTrust`. Critical options, including source-address and force-command, are rejected unless the policy allows them. No system clock is read and no certificate is issued |
 | Callback security keys (`security_key`, `ClientAuthMethod::public_key`) | `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com` | Host verification opts in with `ClientConfig::with_security_key_verifier(...)`. `SecurityKeySigner` carries a public blob and handle to a caller callback. The server requires an authorized blob plus `ServerAuthPolicy::with_security_key_verifier(...)`. The verifier owns the cryptographic check and the application, presence, and counter policy. `ResidentKeyEnrollment` delegates one enrollment request to the caller. No device, USB access, or credential file is claimed |
-| Agent (RFC 9987, `agent`, `agent_server`) | Identity enumeration and signing for Ed25519, RSA, and ECDSA P-256, P-384, and P-521 keys | `AgentClient::sign` maps the key algorithm to its flags. ECDSA keys and Ed25519 use flag 0, RSA defaults to SHA-256, and `sign_with_flags` can request SHA-512. `AgentServer` is an in-process keyring built from explicit Ed25519 and RSA signers. `agent::connect_pipe` opens only a caller-supplied Windows pipe path in the `\\.\pipe\` namespace with impersonation SQOS flags. No environment lookup or guessed pipe name exists |
+| Agent (RFC 9987, `agent`, `agent_server`) | Identity enumeration and signing for Ed25519, RSA, ECDSA P-256, P-384, and P-521 keys, and composite `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` keys with `mldsa` | `AgentClient::sign` maps the key algorithm to its flags. ECDSA keys, Ed25519, and the composite PQ keys use flag 0 (the agent signs under the key's own format identifier), RSA defaults to SHA-256, and `sign_with_flags` can request SHA-512. `AgentServer` is an in-process keyring built from explicit Ed25519 and RSA signers. `agent::connect_pipe` opens only a caller-supplied Windows pipe path in the `\\.\pipe\` namespace with impersonation SQOS flags. No environment lookup or guessed pipe name exists |
 
 ML-DSA sizes follow draft-sfluhrer-ssh-mldsa-08. Raw public keys are 1312,
 1952, and 2592 bytes for ML-DSA-44, 65, and 87. Raw signatures are 2420, 3309,
@@ -192,7 +198,7 @@ NEOTALES_SSH_E2E=1 cargo +1.100.0 test -p neotales-ssh --all-features -- --ignor
 
 Results from that run:
 
-- `neotales-ssh-e2e` — **7 passed, 0 failed**: `native_openssh` and
+- `neotales-ssh-e2e` — **9 passed, 0 failed**: `native_openssh` and
   `testcontainers_openssh` (pinned host-key acceptance/rejection and
   authorized/unauthorized public-key authentication against the native
   `sshd` and the digest-pinned container); `reverse_openssh_client_ed25519`
@@ -202,8 +208,16 @@ Results from that run:
   `curve25519-sha256`, `curve25519-sha256@libssh.org`, and
   `mlkem768x25519-sha256`, with `exec` before and after the rekey on the
   same connection); `native_openssh_server_rekey_limit` (server-initiated
-  rekey under `RekeyLimit 64K`); and `native_openssh_delayed_compression`
-  (delayed `zlib@openssh.com` against a live `sshd`).
+  rekey under `RekeyLimit 64K`); `native_openssh_delayed_compression`
+  (delayed `zlib@openssh.com` against a live `sshd`);
+  `native_openssh_p384_identity_and_host_cert` (real P-384 host certificate
+  verified through `connect_with_known_hosts` `@cert-authority`, and real
+  `ssh-keygen` P-384 user keys — unencrypted and passphrase-protected —
+  imported through `import_openssh`, authenticated, and run with `exec`);
+  and `native_openssh_mldsa44_ed25519_pq` (real `ssh-mldsa44-ed25519` host
+  and user keys from `ssh-keygen`, authenticated both by direct
+  `import_openssh` import and through a real `ssh-agent`/`ssh-add` via
+  `AgentKeySigner`, each with an `exec`).
 - `neotales-ssh -- --ignored` — **22 passed, 0 failed** across the ignored
   lanes in this package: `dh_group16` (2), `openssh_channels` (7),
   `openssh_identities` (4), `openssh_interop` (5),

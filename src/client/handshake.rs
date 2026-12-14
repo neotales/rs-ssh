@@ -662,7 +662,9 @@ impl ClientConfig {
     }
 
     /// Connects using `known_hosts` raw-key or CA trust, with explicit Unix time
-    /// for certificate validation. Offers Ed25519 certificates before raw keys.
+    /// for certificate validation. Offers host certificates (composite PQ with
+    /// the `mldsa` feature, then Ed25519, ECDSA P-384/P-256/P-521, and RSA SHA-2)
+    /// before raw keys.
     /// Host principal, validity and CA signature must match. All critical
     /// options are rejected. Unknown hosts/CAs never prompt or mutate the store.
     ///
@@ -679,27 +681,29 @@ impl ClientConfig {
         let mut config = self.clone();
         // ML-DSA composite certificate names are advertised only when the
         // `mldsa` feature is compiled in; without it this client cannot
-        // verify such a host key, so it must never offer the names.
+        // verify such a host key, so it must never offer the names. The
+        // certificate names are prepended in preference order: composite PQ
+        // certificates first, then Ed25519, ECDSA P-384/P-256/P-521, and RSA
+        // SHA-2 certificates.
         let cert_algs: &[&str] = &[
-            neotales_ssh::cert::SSH_ED25519_CERT_V01,
-            #[cfg(feature = "mldsa")]
-            neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
             #[cfg(feature = "mldsa")]
             neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT,
+            #[cfg(feature = "mldsa")]
+            neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
+            neotales_ssh::cert::SSH_ED25519_CERT_V01,
+            neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01,
+            neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP256_CERT_V01,
+            neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP521_CERT_V01,
+            "rsa-sha2-512-cert-v01@openssh.com",
+            "rsa-sha2-256-cert-v01@openssh.com",
         ];
-        for &cert_alg in cert_algs {
-            if !config
-                .kexinit
-                .server_host_key_algorithms
-                .iter()
-                .any(|entry| entry == cert_alg)
-            {
-                config
-                    .kexinit
-                    .server_host_key_algorithms
-                    .insert(0, cert_alg.to_owned());
+        let mut offered: Vec<String> = cert_algs.iter().map(|name| (*name).to_owned()).collect();
+        for entry in &config.kexinit.server_host_key_algorithms {
+            if !offered.iter().any(|name| name == entry) {
+                offered.push(entry.clone());
             }
         }
+        config.kexinit.server_host_key_algorithms = offered;
         config.connect_with_host_keys(stream, |key| -> Result<(), ()> {
             if let HostPublicKey::Certificate(blob) = key {
                 neotales_ssh::cert::verify_host_certificate(blob, hosts, host, port, now)

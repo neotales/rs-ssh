@@ -222,8 +222,9 @@ impl Write for CaptureIo {
 }
 
 /// `connect_with_known_hosts` must offer only the certificate host-key
-/// algorithms the active feature set can verify: the Ed25519 certificate
-/// always, and the ML-DSA composite certificates only with `mldsa`.
+/// algorithms the active feature set can verify: the composite PQ
+/// certificates only with `mldsa`, then Ed25519, ECDSA, and RSA SHA-2
+/// certificates, ahead of the default raw-key proposal.
 #[test]
 fn known_hosts_proposal_advertises_only_supported_certificate_algorithms()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -263,36 +264,213 @@ fn known_hosts_proposal_advertises_only_supported_certificate_algorithms()
     let packet = decode_packet_default(&captured[banner_end..packet_end])?;
     let proposal = KexInit::decode(&packet.payload)?;
     let offered = &proposal.server_host_key_algorithms;
-    assert!(
-        offered
-            .iter()
-            .any(|name| name == neotales_ssh::cert::SSH_ED25519_CERT_V01),
-        "the Ed25519 certificate algorithm is always offered: {offered:?}"
+    // The complete expected proposal: every supported host-certificate name
+    // prepended in preference order (composite PQ certificates only with
+    // `mldsa`), followed by the default raw host-key proposal.
+    let mut expected: Vec<String> = Vec::new();
+    #[cfg(feature = "mldsa")]
+    expected.extend(
+        [
+            neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT,
+            neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
+        ]
+        .iter()
+        .map(|name| (*name).to_owned()),
+    );
+    expected.extend(
+        [
+            neotales_ssh::cert::SSH_ED25519_CERT_V01,
+            neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01,
+            neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP256_CERT_V01,
+            neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP521_CERT_V01,
+            "rsa-sha2-512-cert-v01@openssh.com",
+            "rsa-sha2-256-cert-v01@openssh.com",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned()),
     );
     #[cfg(feature = "mldsa")]
-    for name in [
-        neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT,
-        neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
-    ] {
-        assert!(
-            offered.iter().any(|entry| entry == name),
-            "{name} is offered with the mldsa feature: {offered:?}"
-        );
-    }
-    #[cfg(not(feature = "mldsa"))]
-    for name in [
-        neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT,
-        neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
-    ] {
-        assert!(
-            !offered.iter().any(|entry| entry == name),
-            "{name} must not be offered without the mldsa feature: {offered:?}"
-        );
-    }
+    expected.extend(
+        ["ssh-mldsa44-ed25519", "ssh-mldsa87-p384"]
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
+    expected.extend(
+        [
+            "ssh-ed25519",
+            "rsa-sha2-512",
+            "rsa-sha2-256",
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp384",
+            "ecdsa-sha2-nistp521",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned()),
+    );
+    assert_eq!(offered, &expected);
     #[cfg(not(feature = "mldsa"))]
     assert!(
         offered.iter().all(|name| !name.contains("mldsa")),
         "no ML-DSA algorithm of any kind is offered without the feature: {offered:?}"
     );
+    Ok(())
+}
+
+/// Connects to a server built from `config` (already carrying its host
+/// certificate) and reports whether `connect_with_known_hosts` accepted,
+/// asserting the presented host key is exactly `certificate`.
+fn connect_with_config(
+    config: ServerConfig,
+    certificate: &[u8],
+    ca: u8,
+    principal: &str,
+    now: u64,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || -> Result<bool, String> {
+        let (stream, _) = listener.accept().map_err(|error| error.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| error.to_string())?;
+        Ok(config.accept(stream).is_ok())
+    });
+    let stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let result =
+        ClientConfig::new().connect_with_known_hosts(stream, &hosts(ca)?, principal, 22, now);
+    let accepted = result.is_ok();
+    if let Ok(client) = &result {
+        assert_eq!(
+            client
+                .host_public_key()
+                .ok_or("missing certificate")?
+                .to_blob()?,
+            certificate
+        );
+    }
+    drop(result);
+    assert_eq!(server.join().map_err(|_| "server panicked")??, accepted);
+    Ok(accepted)
+}
+
+fn principals_field(principal: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut principals = Writer::new();
+    principals.write_string(principal)?;
+    Ok(principals.into_bytes())
+}
+
+#[test]
+fn p384_host_certificate_handshake_verifies() -> Result<(), Box<dyn std::error::Error>> {
+    use neotales_ssh::ecdsa_hostkey::EcdsaP384Signer;
+
+    let host_signer = EcdsaP384Signer::from_private_bytes([0x11_u8; 48])?;
+    let blob = host_signer.public_key_blob()?;
+    let mut subject = neotales_ssh::Reader::new(&blob);
+    subject.read_string()?;
+    let curve = subject.read_string()?.to_vec();
+    let point = subject.read_string()?.to_vec();
+    assert!(subject.is_empty());
+    let mut writer = Writer::new();
+    writer.write_string(neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01)?;
+    writer.write_string(&[1_u8; 32])?;
+    writer.write_string(&curve)?;
+    writer.write_string(&point)?;
+    writer.write_uint64(1);
+    writer.write_uint32(CertificateType::Host.as_u32());
+    writer.write_string("fixture")?;
+    writer.write_string(&principals_field("peer.example")?)?;
+    writer.write_uint64(100);
+    writer.write_uint64(300);
+    writer.write_string(b"")?;
+    writer.write_string(b"")?;
+    writer.write_string(b"")?;
+    writer.write_string(&signer(32).public_key_blob()?)?;
+    let signature = signer(32).sign_exchange_hash(writer.as_bytes())?;
+    writer.write_string(&signature)?;
+    let certificate = writer.into_bytes();
+
+    let config = ServerConfig::new(signer(31)).with_ecdsa_p384_host_certificate(&certificate, {
+        // Rebuild the subject signer; the parsed one was consumed above only
+        // through its blob, so a fresh identical signer signs identically.
+        EcdsaP384Signer::from_private_bytes([0x11_u8; 48])?
+    })?;
+    assert!(connect_with_config(
+        config,
+        &certificate,
+        32,
+        "peer.example",
+        200
+    )?);
+    let config = ServerConfig::new(signer(31)).with_ecdsa_p384_host_certificate(&certificate, {
+        EcdsaP384Signer::from_private_bytes([0x11_u8; 48])?
+    })?;
+    assert!(!connect_with_config(
+        config,
+        &certificate,
+        33,
+        "peer.example",
+        200
+    )?);
+    Ok(())
+}
+
+#[test]
+fn rsa2048_host_certificate_handshake_verifies() -> Result<(), Box<dyn std::error::Error>> {
+    use neotales_ssh::rsa_hostkey::RsaHostSigner;
+    use rsa::traits::PublicKeyParts as _;
+
+    fn positive_mpint(writer: &mut Writer, bytes: &[u8]) -> Result<(), neotales_ssh::Error> {
+        let mut encoded = Vec::new();
+        if bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
+            encoded.push(0);
+        }
+        encoded.extend_from_slice(bytes);
+        writer.write_mpint(&encoded)
+    }
+
+    let key = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        2048,
+    )?;
+    let mut writer = Writer::new();
+    // The RSA v01 certificate blob algorithm: the SHA-2 variant is negotiated
+    // (`rsa-sha2-512-cert-v01@openssh.com`), not carried in the blob.
+    writer.write_string(neotales_ssh::cert::SSH_RSA_CERT_V01)?;
+    writer.write_string(&[1_u8; 32])?;
+    positive_mpint(&mut writer, &key.e_bytes())?;
+    positive_mpint(&mut writer, &key.n_bytes())?;
+    writer.write_uint64(1);
+    writer.write_uint32(CertificateType::Host.as_u32());
+    writer.write_string("fixture")?;
+    writer.write_string(&principals_field("peer.example")?)?;
+    writer.write_uint64(100);
+    writer.write_uint64(300);
+    writer.write_string(b"")?;
+    writer.write_string(b"")?;
+    writer.write_string(b"")?;
+    writer.write_string(&signer(32).public_key_blob()?)?;
+    let signature = signer(32).sign_exchange_hash(writer.as_bytes())?;
+    writer.write_string(&signature)?;
+    let certificate = writer.into_bytes();
+
+    let config = ServerConfig::new(signer(31))
+        .with_rsa_host_certificate(&certificate, RsaHostSigner::from_private_key(key.clone())?)?;
+    assert!(connect_with_config(
+        config,
+        &certificate,
+        32,
+        "peer.example",
+        200
+    )?);
+    let config = ServerConfig::new(signer(31))
+        .with_rsa_host_certificate(&certificate, RsaHostSigner::from_private_key(key)?)?;
+    assert!(!connect_with_config(
+        config,
+        &certificate,
+        33,
+        "peer.example",
+        200
+    )?);
     Ok(())
 }

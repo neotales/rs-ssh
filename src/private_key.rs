@@ -53,7 +53,9 @@ pub fn import_pkcs8_der(bytes: &[u8]) -> Result<PublicKeySigner, AuthError> {
     Err(AuthError::InvalidKey)
 }
 
-/// Imports one binary OpenSSH Ed25519, RSA, or P-256 identity into userauth.
+/// Imports one binary OpenSSH Ed25519, RSA, NIST P-256, P-384, or P-521
+/// identity into userauth. With the `mldsa` feature, composite
+/// `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` containers are also accepted.
 /// Unencrypted and bcrypt/AES-256-CTR containers share the existing parser.
 /// The mutable passphrase is wiped on success and failure. No disk is read.
 ///
@@ -72,6 +74,16 @@ pub fn import_openssh(bytes: &[u8], passphrase: &mut [u8]) -> Result<PublicKeySi
         OpenSshPrivateKey::Ecdsa { secret, .. } => EcdsaSigner::from_slice(secret.as_slice())
             .map(PublicKeySigner::ecdsa)
             .map_err(|_| AuthError::InvalidKey),
+        OpenSshPrivateKey::EcdsaP384 { secret, .. } => {
+            EcdsaP384Signer::from_slice(secret.as_slice())
+                .map(PublicKeySigner::ecdsa_p384)
+                .map_err(|_| AuthError::InvalidKey)
+        }
+        OpenSshPrivateKey::EcdsaP521 { secret, .. } => {
+            EcdsaP521Signer::from_slice(secret.as_slice())
+                .map(PublicKeySigner::ecdsa_p521)
+                .map_err(|_| AuthError::InvalidKey)
+        }
         OpenSshPrivateKey::Rsa { p, q, e, .. } => {
             let p_prec = u32::try_from(p.len().saturating_mul(8).max(8))
                 .map_err(|_| AuthError::InvalidKey)?;

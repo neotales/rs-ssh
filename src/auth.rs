@@ -639,8 +639,9 @@ impl fmt::Debug for AgentKeySigner {
 
 /// The key algorithm and agent flags word implied by a public-key blob.
 ///
-/// Ed25519 and ECDSA sign with their own format identifier, so their flags word
-/// is zero. RSA has no single key type, so the SHA-2 variant has to be requested
+/// Ed25519, ECDSA, and (with `mldsa`) the composite PQ keys sign with their own
+/// format identifier, so their flags word is zero. RSA has no single key type,
+/// so the SHA-2 variant has to be requested
 /// explicitly: OpenSSH's `agent_decode_alg` maps `SSH_AGENT_RSA_SHA2_256` to
 /// `rsa-sha2-256` and returns null otherwise, which selects the SHA-1
 /// signature this crate does not accept.
@@ -663,6 +664,14 @@ fn agent_signing_flags(key_blob: &[u8]) -> Result<(&'static str, u32), AuthError
     }
     if algorithm == SSH_ECDSA_SHA2_NISTP521.as_bytes() {
         return Ok((SSH_ECDSA_SHA2_NISTP521, 0));
+    }
+    #[cfg(feature = "mldsa")]
+    if algorithm == neotales_ssh::cert::SSH_MLDSA44_ED25519.as_bytes() {
+        return Ok((neotales_ssh::cert::SSH_MLDSA44_ED25519, 0));
+    }
+    #[cfg(feature = "mldsa")]
+    if algorithm == neotales_ssh::cert::SSH_MLDSA87_P384.as_bytes() {
+        return Ok((neotales_ssh::cert::SSH_MLDSA87_P384, 0));
     }
     Err(AuthError::InvalidKey)
 }

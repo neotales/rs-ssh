@@ -2,8 +2,9 @@
 //!
 //! This module handles the unencrypted container and the `bcrypt` plus
 //! `aes256-ctr` encrypted container. It accepts one Ed25519, RSA, or NIST
-//! P-256 ECDSA key. With the `mldsa` feature it also accepts the composite
-//! OpenSSH 10.6+ keys `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384`. The
+//! P-256, P-384, or P-521 ECDSA key. With the `mldsa` feature it also accepts
+//! the composite OpenSSH 10.6+ keys `ssh-mldsa44-ed25519` and
+//! `ssh-mldsa87-p384`. The
 //! returned private components are held in zeroizing containers so that a
 //! caller can pass them to the existing signers without making another
 //! unprotected copy.
@@ -23,7 +24,10 @@ use crypto_bigint::ConcatenatingMul as _;
 
 #[cfg(feature = "mldsa")]
 use neotales_ssh::composite_hostkey::{CompositeAlgorithm, CompositePublicKey, CompositeSigner};
-use neotales_ssh::ecdsa_hostkey::{ECDSA_SECRET_SCALAR_LENGTH, EcdsaSigner};
+use neotales_ssh::ecdsa_hostkey::{
+    ECDSA_P384_SECRET_SCALAR_LENGTH, ECDSA_P521_SECRET_SCALAR_LENGTH, ECDSA_SECRET_SCALAR_LENGTH,
+    EcdsaP384PublicKey, EcdsaP384Signer, EcdsaP521PublicKey, EcdsaP521Signer, EcdsaSigner,
+};
 use neotales_ssh::{Error as WireError, Reader, Writer};
 use neotales_x509::openssh_bcrypt::{self, OpenSshBcryptError};
 use {
@@ -41,6 +45,8 @@ const KDF_BCRYPT: &[u8] = b"bcrypt";
 const SSH_ED25519: &[u8] = b"ssh-ed25519";
 const SSH_RSA: &[u8] = b"ssh-rsa";
 const SSH_ECDSA_SHA2_NISTP256: &[u8] = b"ecdsa-sha2-nistp256";
+const SSH_ECDSA_SHA2_NISTP384: &[u8] = b"ecdsa-sha2-nistp384";
+const SSH_ECDSA_SHA2_NISTP521: &[u8] = b"ecdsa-sha2-nistp521";
 #[cfg(feature = "mldsa")]
 const SSH_MLDSA44_ED25519: &[u8] = b"ssh-mldsa44-ed25519";
 #[cfg(feature = "mldsa")]
@@ -50,6 +56,8 @@ const COMPOSITE_SEED_LENGTH: usize = 32;
 #[cfg(feature = "mldsa")]
 const P384_SCALAR_LENGTH: usize = 48;
 const ECDSA_CURVE_NISTP256: &[u8] = b"nistp256";
+const ECDSA_CURVE_NISTP384: &[u8] = b"nistp384";
+const ECDSA_CURVE_NISTP521: &[u8] = b"nistp521";
 const ED25519_SEED_LENGTH: usize = 32;
 const ED25519_PRIVATE_LENGTH: usize = 64;
 const NONE_BLOCK_SIZE: usize = 8;
@@ -163,9 +171,10 @@ impl std::error::Error for OpenSshKeyError {}
 
 /// One parsed private key from an `openssh-key-v1` file.
 ///
-/// The `Ed25519`, `Rsa`, and `Ecdsa` variants expose the exact SSH public-key
-/// blob and the raw comment bytes. RSA moduli below 2048 bits are refused,
-/// and RSA private keys pass full validation of `d` and the CRT coefficient
+/// The `Ed25519`, `Rsa`, `Ecdsa`, `EcdsaP384`, and `EcdsaP521` variants expose
+/// the exact SSH public-key blob and the raw comment bytes. RSA moduli below
+/// 2048 bits are refused, and RSA private keys pass full validation of `d`
+/// and the CRT coefficient
 /// `iqmp`. With the `mldsa` feature the `Composite` variant carries an
 /// `ssh-mldsa44-ed25519` or `ssh-mldsa87-p384` signer. Private components
 /// are zeroizing values and are redacted from this type's debug
@@ -182,15 +191,28 @@ pub enum OpenSshPrivateKey {
         comment: Vec<u8>,
     },
     /// A NIST P-256 ECDSA secret scalar and the matching SSH public-key blob.
-    ///
-    /// The curve is the only one this variant covers. A key file on another
-    /// NIST curve parses as [`OpenSshKeyError::UnsupportedKeyType`] rather than
-    /// being reported as something this crate can sign with, because the
-    /// signer it would have to hand the scalar to does not exist.
     Ecdsa {
         /// The 32-byte P-256 private scalar.
         secret: Zeroizing<[u8; ECDSA_SECRET_SCALAR_LENGTH]>,
         /// The complete `ecdsa-sha2-nistp256` public-key blob.
+        public_blob: Vec<u8>,
+        /// The raw OpenSSH comment bytes.
+        comment: Vec<u8>,
+    },
+    /// A NIST P-384 ECDSA secret scalar and the matching SSH public-key blob.
+    EcdsaP384 {
+        /// The 48-byte P-384 private scalar.
+        secret: Zeroizing<[u8; ECDSA_P384_SECRET_SCALAR_LENGTH]>,
+        /// The complete `ecdsa-sha2-nistp384` public-key blob.
+        public_blob: Vec<u8>,
+        /// The raw OpenSSH comment bytes.
+        comment: Vec<u8>,
+    },
+    /// A NIST P-521 ECDSA secret scalar and the matching SSH public-key blob.
+    EcdsaP521 {
+        /// The 66-byte P-521 private scalar.
+        secret: Zeroizing<[u8; ECDSA_P521_SECRET_SCALAR_LENGTH]>,
+        /// The complete `ecdsa-sha2-nistp521` public-key blob.
         public_blob: Vec<u8>,
         /// The raw OpenSSH comment bytes.
         comment: Vec<u8>,
@@ -251,6 +273,8 @@ impl OpenSshPrivateKey {
         match self {
             Self::Ed25519 { public_blob, .. }
             | Self::Ecdsa { public_blob, .. }
+            | Self::EcdsaP384 { public_blob, .. }
+            | Self::EcdsaP521 { public_blob, .. }
             | Self::Rsa { public_blob, .. } => public_blob,
             #[cfg(feature = "mldsa")]
             Self::Composite { public_blob, .. } => public_blob,
@@ -269,6 +293,8 @@ impl OpenSshPrivateKey {
         match self {
             Self::Ed25519 { comment, .. }
             | Self::Ecdsa { comment, .. }
+            | Self::EcdsaP384 { comment, .. }
+            | Self::EcdsaP521 { comment, .. }
             | Self::Rsa { comment, .. } => comment,
             #[cfg(feature = "mldsa")]
             Self::Composite { comment, .. } => comment,
@@ -280,7 +306,10 @@ impl OpenSshPrivateKey {
     pub fn seed(&self) -> Option<&[u8]> {
         match self {
             Self::Ed25519 { seed, .. } => Some(seed.as_slice()),
-            Self::Ecdsa { .. } | Self::Rsa { .. } => None,
+            Self::Ecdsa { .. }
+            | Self::EcdsaP384 { .. }
+            | Self::EcdsaP521 { .. }
+            | Self::Rsa { .. } => None,
             #[cfg(feature = "mldsa")]
             Self::Composite { .. } => None,
         }
@@ -291,7 +320,38 @@ impl OpenSshPrivateKey {
     pub fn ecdsa_secret(&self) -> Option<&[u8; ECDSA_SECRET_SCALAR_LENGTH]> {
         match self {
             Self::Ecdsa { secret, .. } => Some(&**secret),
-            Self::Ed25519 { .. } | Self::Rsa { .. } => None,
+            Self::Ed25519 { .. }
+            | Self::EcdsaP384 { .. }
+            | Self::EcdsaP521 { .. }
+            | Self::Rsa { .. } => None,
+            #[cfg(feature = "mldsa")]
+            Self::Composite { .. } => None,
+        }
+    }
+
+    /// Returns the P-384 secret scalar, or `None` for any other key type.
+    #[must_use]
+    pub fn ecdsa_p384_secret(&self) -> Option<&[u8; ECDSA_P384_SECRET_SCALAR_LENGTH]> {
+        match self {
+            Self::EcdsaP384 { secret, .. } => Some(&**secret),
+            Self::Ed25519 { .. }
+            | Self::Ecdsa { .. }
+            | Self::EcdsaP521 { .. }
+            | Self::Rsa { .. } => None,
+            #[cfg(feature = "mldsa")]
+            Self::Composite { .. } => None,
+        }
+    }
+
+    /// Returns the P-521 secret scalar, or `None` for any other key type.
+    #[must_use]
+    pub fn ecdsa_p521_secret(&self) -> Option<&[u8; ECDSA_P521_SECRET_SCALAR_LENGTH]> {
+        match self {
+            Self::EcdsaP521 { secret, .. } => Some(&**secret),
+            Self::Ed25519 { .. }
+            | Self::Ecdsa { .. }
+            | Self::EcdsaP384 { .. }
+            | Self::Rsa { .. } => None,
             #[cfg(feature = "mldsa")]
             Self::Composite { .. } => None,
         }
@@ -302,7 +362,10 @@ impl OpenSshPrivateKey {
     pub fn rsa_components(&self) -> Option<(&[u8], &[u8], &[u8])> {
         match self {
             Self::Rsa { p, q, e, .. } => Some((p.as_slice(), q.as_slice(), e.as_slice())),
-            Self::Ed25519 { .. } | Self::Ecdsa { .. } => None,
+            Self::Ed25519 { .. }
+            | Self::Ecdsa { .. }
+            | Self::EcdsaP384 { .. }
+            | Self::EcdsaP521 { .. } => None,
             #[cfg(feature = "mldsa")]
             Self::Composite { .. } => None,
         }
@@ -316,7 +379,11 @@ impl OpenSshPrivateKey {
     pub fn composite_signer(&self) -> Option<&CompositeSigner> {
         match self {
             Self::Composite { signer, .. } => Some(signer),
-            Self::Ed25519 { .. } | Self::Ecdsa { .. } | Self::Rsa { .. } => None,
+            Self::Ed25519 { .. }
+            | Self::Ecdsa { .. }
+            | Self::EcdsaP384 { .. }
+            | Self::EcdsaP521 { .. }
+            | Self::Rsa { .. } => None,
         }
     }
 }
@@ -334,6 +401,16 @@ impl fmt::Debug for OpenSshPrivateKey {
                 comment,
                 ..
             } => ("ecdsa-sha2-nistp256", public_blob.len(), comment.len()),
+            Self::EcdsaP384 {
+                public_blob,
+                comment,
+                ..
+            } => ("ecdsa-sha2-nistp384", public_blob.len(), comment.len()),
+            Self::EcdsaP521 {
+                public_blob,
+                comment,
+                ..
+            } => ("ecdsa-sha2-nistp521", public_blob.len(), comment.len()),
             Self::Rsa {
                 public_blob,
                 comment,
@@ -476,7 +553,12 @@ enum PublicKeyMaterial {
     Ed25519([u8; ED25519_SEED_LENGTH]),
     Ecdsa {
         point: Vec<u8>,
-        secret: Option<Zeroizing<[u8; ECDSA_SECRET_SCALAR_LENGTH]>>,
+    },
+    EcdsaP384 {
+        point: Vec<u8>,
+    },
+    EcdsaP521 {
+        point: Vec<u8>,
     },
     Rsa {
         e: Vec<u8>,
@@ -495,6 +577,12 @@ enum ParsedPrivate {
     },
     Ecdsa {
         secret: Zeroizing<[u8; ECDSA_SECRET_SCALAR_LENGTH]>,
+    },
+    EcdsaP384 {
+        secret: Zeroizing<[u8; ECDSA_P384_SECRET_SCALAR_LENGTH]>,
+    },
+    EcdsaP521 {
+        secret: Zeroizing<[u8; ECDSA_P521_SECRET_SCALAR_LENGTH]>,
     },
     Rsa {
         p: Zeroizing<Vec<u8>>,
@@ -587,19 +675,33 @@ fn parse_public_blob(blob: &[u8]) -> Result<PublicKeyMaterial, OpenSshKeyError> 
             PublicKeyMaterial::Rsa { e, n }
         }
         value if value == SSH_ECDSA_SHA2_NISTP256 => {
-            // The curve name is a second string in an `ecdsa-sha2-*` blob. Only
-            // P-256 is accepted, because it is the only curve whose signer
-            // exists; a key on another curve is reported as unsupported rather
-            // than parsed into something that could be handed to a signer.
+            // The curve name is a second string in an `ecdsa-sha2-*` blob.
             let curve = read_public_string(&mut reader)?;
             if curve != ECDSA_CURVE_NISTP256 {
                 return Err(OpenSshKeyError::UnsupportedKeyType);
             }
             let point = read_public_string(&mut reader)?.to_vec();
-            PublicKeyMaterial::Ecdsa {
-                point,
-                secret: None,
+            PublicKeyMaterial::Ecdsa { point }
+        }
+        value if value == SSH_ECDSA_SHA2_NISTP384 => {
+            let curve = read_public_string(&mut reader)?;
+            if curve != ECDSA_CURVE_NISTP384 {
+                return Err(OpenSshKeyError::UnsupportedKeyType);
             }
+            // Validate the whole blob (exact uncompressed SEC1 point and curve
+            // membership) through the P-384 public-key type.
+            EcdsaP384PublicKey::from_blob(blob).map_err(|_| OpenSshKeyError::InvalidPublicKey)?;
+            let point = read_public_string(&mut reader)?.to_vec();
+            PublicKeyMaterial::EcdsaP384 { point }
+        }
+        value if value == SSH_ECDSA_SHA2_NISTP521 => {
+            let curve = read_public_string(&mut reader)?;
+            if curve != ECDSA_CURVE_NISTP521 {
+                return Err(OpenSshKeyError::UnsupportedKeyType);
+            }
+            EcdsaP521PublicKey::from_blob(blob).map_err(|_| OpenSshKeyError::InvalidPublicKey)?;
+            let point = read_public_string(&mut reader)?.to_vec();
+            PublicKeyMaterial::EcdsaP521 { point }
         }
         #[cfg(feature = "mldsa")]
         value if value == SSH_MLDSA44_ED25519 => {
@@ -650,59 +752,7 @@ fn parse_private_section(
     }
 
     let key_type = read_string(&mut reader)?;
-    let private = match key_type {
-        value if value == SSH_ED25519 => match public_material {
-            PublicKeyMaterial::Ed25519(outer_public) => {
-                parse_ed25519_private(&mut reader, &outer_public)?
-            }
-            PublicKeyMaterial::Ecdsa { .. } | PublicKeyMaterial::Rsa { .. } => {
-                return Err(OpenSshKeyError::PublicKeyMismatch);
-            }
-            #[cfg(feature = "mldsa")]
-            PublicKeyMaterial::Composite { .. } => {
-                return Err(OpenSshKeyError::PublicKeyMismatch);
-            }
-        },
-        value if value == SSH_ECDSA_SHA2_NISTP256 => match public_material {
-            PublicKeyMaterial::Ecdsa { point, .. } => {
-                parse_ecdsa_private(&mut reader, &point, &public_blob)?
-            }
-            PublicKeyMaterial::Ed25519(_) | PublicKeyMaterial::Rsa { .. } => {
-                return Err(OpenSshKeyError::PublicKeyMismatch);
-            }
-            #[cfg(feature = "mldsa")]
-            PublicKeyMaterial::Composite { .. } => {
-                return Err(OpenSshKeyError::PublicKeyMismatch);
-            }
-        },
-        value if value == SSH_RSA => match public_material {
-            PublicKeyMaterial::Rsa { e, n } => parse_rsa_private(&mut reader, &e, &n)?,
-            PublicKeyMaterial::Ed25519(_) | PublicKeyMaterial::Ecdsa { .. } => {
-                return Err(OpenSshKeyError::PublicKeyMismatch);
-            }
-            #[cfg(feature = "mldsa")]
-            PublicKeyMaterial::Composite { .. } => {
-                return Err(OpenSshKeyError::PublicKeyMismatch);
-            }
-        },
-        #[cfg(feature = "mldsa")]
-        value if value == SSH_MLDSA44_ED25519 => match public_material {
-            PublicKeyMaterial::Composite {
-                algorithm: CompositeAlgorithm::MlDsa44Ed25519,
-                public_field,
-            } => parse_mldsa44_ed25519_private(&mut reader, &public_field, &public_blob)?,
-            _ => return Err(OpenSshKeyError::PublicKeyMismatch),
-        },
-        #[cfg(feature = "mldsa")]
-        value if value == SSH_MLDSA87_P384 => match public_material {
-            PublicKeyMaterial::Composite {
-                algorithm: CompositeAlgorithm::MlDsa87P384,
-                public_field,
-            } => parse_mldsa87_p384_private(&mut reader, &public_field, &public_blob)?,
-            _ => return Err(OpenSshKeyError::PublicKeyMismatch),
-        },
-        _ => return Err(OpenSshKeyError::UnsupportedKeyType),
-    };
+    let private = parse_typed_private(&mut reader, key_type, public_material, &public_blob)?;
 
     let comment = read_string_bytes(&mut reader)?;
     if !valid_padding(reader.remaining(), block_size) {
@@ -716,6 +766,16 @@ fn parse_private_section(
             comment,
         }),
         ParsedPrivate::Ecdsa { secret } => Ok(OpenSshPrivateKey::Ecdsa {
+            secret,
+            public_blob,
+            comment,
+        }),
+        ParsedPrivate::EcdsaP384 { secret } => Ok(OpenSshPrivateKey::EcdsaP384 {
+            secret,
+            public_blob,
+            comment,
+        }),
+        ParsedPrivate::EcdsaP521 { secret } => Ok(OpenSshPrivateKey::EcdsaP521 {
             secret,
             public_blob,
             comment,
@@ -736,6 +796,106 @@ fn parse_private_section(
     }
 }
 
+/// Parses the typed private fields for `key_type`, checking them against
+/// the outer public material. Kept out of `parse_private_section` because
+/// the dispatch already exceeds the per-function line budget.
+fn parse_typed_private(
+    reader: &mut Reader<'_>,
+    key_type: &[u8],
+    public_material: PublicKeyMaterial,
+    public_blob: &[u8],
+) -> Result<ParsedPrivate, OpenSshKeyError> {
+    Ok(match key_type {
+        value if value == SSH_ED25519 => match public_material {
+            PublicKeyMaterial::Ed25519(outer_public) => {
+                parse_ed25519_private(reader, &outer_public)?
+            }
+            PublicKeyMaterial::Ecdsa { .. }
+            | PublicKeyMaterial::EcdsaP384 { .. }
+            | PublicKeyMaterial::EcdsaP521 { .. }
+            | PublicKeyMaterial::Rsa { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+            #[cfg(feature = "mldsa")]
+            PublicKeyMaterial::Composite { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+        },
+        value if value == SSH_ECDSA_SHA2_NISTP256 => match public_material {
+            PublicKeyMaterial::Ecdsa { point } => parse_ecdsa_private(reader, &point, public_blob)?,
+            PublicKeyMaterial::Ed25519(_)
+            | PublicKeyMaterial::EcdsaP384 { .. }
+            | PublicKeyMaterial::EcdsaP521 { .. }
+            | PublicKeyMaterial::Rsa { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+            #[cfg(feature = "mldsa")]
+            PublicKeyMaterial::Composite { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+        },
+        value if value == SSH_ECDSA_SHA2_NISTP384 => match public_material {
+            PublicKeyMaterial::EcdsaP384 { point } => {
+                parse_ecdsa_p384_private(reader, &point, public_blob)?
+            }
+            PublicKeyMaterial::Ed25519(_)
+            | PublicKeyMaterial::Ecdsa { .. }
+            | PublicKeyMaterial::EcdsaP521 { .. }
+            | PublicKeyMaterial::Rsa { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+            #[cfg(feature = "mldsa")]
+            PublicKeyMaterial::Composite { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+        },
+        value if value == SSH_ECDSA_SHA2_NISTP521 => match public_material {
+            PublicKeyMaterial::EcdsaP521 { point } => {
+                parse_ecdsa_p521_private(reader, &point, public_blob)?
+            }
+            PublicKeyMaterial::Ed25519(_)
+            | PublicKeyMaterial::Ecdsa { .. }
+            | PublicKeyMaterial::EcdsaP384 { .. }
+            | PublicKeyMaterial::Rsa { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+            #[cfg(feature = "mldsa")]
+            PublicKeyMaterial::Composite { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+        },
+        value if value == SSH_RSA => match public_material {
+            PublicKeyMaterial::Rsa { e, n } => parse_rsa_private(reader, &e, &n)?,
+            PublicKeyMaterial::Ed25519(_)
+            | PublicKeyMaterial::Ecdsa { .. }
+            | PublicKeyMaterial::EcdsaP384 { .. }
+            | PublicKeyMaterial::EcdsaP521 { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+            #[cfg(feature = "mldsa")]
+            PublicKeyMaterial::Composite { .. } => {
+                return Err(OpenSshKeyError::PublicKeyMismatch);
+            }
+        },
+        #[cfg(feature = "mldsa")]
+        value if value == SSH_MLDSA44_ED25519 => match public_material {
+            PublicKeyMaterial::Composite {
+                algorithm: CompositeAlgorithm::MlDsa44Ed25519,
+                public_field,
+            } => parse_mldsa44_ed25519_private(reader, &public_field, public_blob)?,
+            _ => return Err(OpenSshKeyError::PublicKeyMismatch),
+        },
+        #[cfg(feature = "mldsa")]
+        value if value == SSH_MLDSA87_P384 => match public_material {
+            PublicKeyMaterial::Composite {
+                algorithm: CompositeAlgorithm::MlDsa87P384,
+                public_field,
+            } => parse_mldsa87_p384_private(reader, &public_field, public_blob)?,
+            _ => return Err(OpenSshKeyError::PublicKeyMismatch),
+        },
+        _ => return Err(OpenSshKeyError::UnsupportedKeyType),
+    })
+}
 fn parse_ed25519_private(
     reader: &mut Reader<'_>,
     outer_public: &[u8; ED25519_SEED_LENGTH],
@@ -808,6 +968,76 @@ fn parse_ecdsa_private(
         return Err(OpenSshKeyError::PublicKeyMismatch);
     }
     Ok(ParsedPrivate::Ecdsa { secret })
+}
+
+/// Parses the `ecdsa-sha2-nistp384` private fields and checks them, mirroring
+/// [`parse_ecdsa_private`] for the P-384 curve: the declared point must match
+/// the outer public blob, and the scalar-derived blob must equal the outer
+/// public blob.
+fn parse_ecdsa_p384_private(
+    reader: &mut Reader<'_>,
+    outer_point: &[u8],
+    public_blob: &[u8],
+) -> Result<ParsedPrivate, OpenSshKeyError> {
+    let curve = read_string(reader)?;
+    if curve != ECDSA_CURVE_NISTP384 {
+        return Err(OpenSshKeyError::UnsupportedKeyType);
+    }
+    let declared_point = read_string_bytes(reader)?;
+    if declared_point != outer_point {
+        return Err(OpenSshKeyError::PublicKeyMismatch);
+    }
+    // Equality with `outer_point` (already validated as an uncompressed
+    // P-384 point in `parse_public_blob`) validates the declared point.
+    let scalar = read_positive_mpint(reader)?;
+    let mut secret = Zeroizing::new([0_u8; ECDSA_P384_SECRET_SCALAR_LENGTH]);
+    if scalar.len() > ECDSA_P384_SECRET_SCALAR_LENGTH {
+        return Err(OpenSshKeyError::InvalidPrivateKey);
+    }
+    let scalar_start = ECDSA_P384_SECRET_SCALAR_LENGTH - scalar.len();
+    secret[scalar_start..].copy_from_slice(scalar);
+    let signer = EcdsaP384Signer::from_slice(secret.as_slice())
+        .map_err(|_error| OpenSshKeyError::InvalidPrivateKey)?;
+    let derived = signer
+        .public_key_blob()
+        .map_err(|_error| OpenSshKeyError::InvalidPrivateKey)?;
+    if derived != public_blob {
+        return Err(OpenSshKeyError::PublicKeyMismatch);
+    }
+    Ok(ParsedPrivate::EcdsaP384 { secret })
+}
+
+/// Parses the `ecdsa-sha2-nistp521` private fields and checks them, mirroring
+/// [`parse_ecdsa_private`] for the P-521 curve.
+fn parse_ecdsa_p521_private(
+    reader: &mut Reader<'_>,
+    outer_point: &[u8],
+    public_blob: &[u8],
+) -> Result<ParsedPrivate, OpenSshKeyError> {
+    let curve = read_string(reader)?;
+    if curve != ECDSA_CURVE_NISTP521 {
+        return Err(OpenSshKeyError::UnsupportedKeyType);
+    }
+    let declared_point = read_string_bytes(reader)?;
+    if declared_point != outer_point {
+        return Err(OpenSshKeyError::PublicKeyMismatch);
+    }
+    let scalar = read_positive_mpint(reader)?;
+    let mut secret = Zeroizing::new([0_u8; ECDSA_P521_SECRET_SCALAR_LENGTH]);
+    if scalar.len() > ECDSA_P521_SECRET_SCALAR_LENGTH {
+        return Err(OpenSshKeyError::InvalidPrivateKey);
+    }
+    let scalar_start = ECDSA_P521_SECRET_SCALAR_LENGTH - scalar.len();
+    secret[scalar_start..].copy_from_slice(scalar);
+    let signer = EcdsaP521Signer::from_slice(secret.as_slice())
+        .map_err(|_error| OpenSshKeyError::InvalidPrivateKey)?;
+    let derived = signer
+        .public_key_blob()
+        .map_err(|_error| OpenSshKeyError::InvalidPrivateKey)?;
+    if derived != public_blob {
+        return Err(OpenSshKeyError::PublicKeyMismatch);
+    }
+    Ok(ParsedPrivate::EcdsaP521 { secret })
 }
 
 #[cfg(feature = "mldsa")]

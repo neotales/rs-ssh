@@ -445,6 +445,170 @@ impl ServerConfig {
         Ok(self)
     }
 
+    /// Offers a NIST P-256 ECDSA host certificate paired with its subject signer.
+    ///
+    /// # Errors
+    /// Rejects other certificate algorithms/roles or a subject-key mismatch.
+    pub fn with_ecdsa_host_certificate(
+        mut self,
+        blob: &[u8],
+        signer: neotales_ssh::ecdsa_hostkey::EcdsaSigner,
+    ) -> Result<Self, HostKeyError> {
+        let certificate = neotales_ssh::cert::parse_certificate(blob)
+            .map_err(|_| HostKeyError::InvalidPublicKey)?;
+        if certificate.algorithm() != neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP256_CERT_V01
+            || certificate.certificate_type() != neotales_ssh::cert::CertificateType::Host
+            || certificate.subject_public_key_blob()
+                != signer
+                    .public_key_blob()
+                    .map_err(|_| HostKeyError::InvalidPublicKey)?
+        {
+            return Err(HostKeyError::InvalidPublicKey);
+        }
+        self.additional_signers
+            .push(Arc::new(HostSigner::EcdsaCertificate {
+                signer: Box::new(signer),
+                blob: blob.to_vec(),
+            }));
+        let name = neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP256_CERT_V01;
+        if !self
+            .kexinit
+            .server_host_key_algorithms
+            .iter()
+            .any(|entry| entry == name)
+        {
+            self.kexinit
+                .server_host_key_algorithms
+                .insert(0, name.to_owned());
+        }
+        Ok(self)
+    }
+
+    /// Offers a NIST P-384 ECDSA host certificate paired with its subject signer.
+    ///
+    /// # Errors
+    /// Rejects other certificate algorithms/roles or a subject-key mismatch.
+    pub fn with_ecdsa_p384_host_certificate(
+        mut self,
+        blob: &[u8],
+        signer: neotales_ssh::ecdsa_hostkey::EcdsaP384Signer,
+    ) -> Result<Self, HostKeyError> {
+        let certificate = neotales_ssh::cert::parse_certificate(blob)
+            .map_err(|_| HostKeyError::InvalidPublicKey)?;
+        if certificate.algorithm() != neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01
+            || certificate.certificate_type() != neotales_ssh::cert::CertificateType::Host
+            || certificate.subject_public_key_blob()
+                != signer
+                    .public_key_blob()
+                    .map_err(|_| HostKeyError::InvalidPublicKey)?
+        {
+            return Err(HostKeyError::InvalidPublicKey);
+        }
+        self.additional_signers
+            .push(Arc::new(HostSigner::EcdsaP384Certificate {
+                signer: Box::new(signer),
+                blob: blob.to_vec(),
+            }));
+        let name = neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01;
+        if !self
+            .kexinit
+            .server_host_key_algorithms
+            .iter()
+            .any(|entry| entry == name)
+        {
+            self.kexinit
+                .server_host_key_algorithms
+                .insert(0, name.to_owned());
+        }
+        Ok(self)
+    }
+
+    /// Offers a NIST P-521 ECDSA host certificate paired with its subject signer.
+    ///
+    /// # Errors
+    /// Rejects other certificate algorithms/roles or a subject-key mismatch.
+    pub fn with_ecdsa_p521_host_certificate(
+        mut self,
+        blob: &[u8],
+        signer: neotales_ssh::ecdsa_hostkey::EcdsaP521Signer,
+    ) -> Result<Self, HostKeyError> {
+        let certificate = neotales_ssh::cert::parse_certificate(blob)
+            .map_err(|_| HostKeyError::InvalidPublicKey)?;
+        if certificate.algorithm() != neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP521_CERT_V01
+            || certificate.certificate_type() != neotales_ssh::cert::CertificateType::Host
+            || certificate.subject_public_key_blob()
+                != signer
+                    .public_key_blob()
+                    .map_err(|_| HostKeyError::InvalidPublicKey)?
+        {
+            return Err(HostKeyError::InvalidPublicKey);
+        }
+        self.additional_signers
+            .push(Arc::new(HostSigner::EcdsaP521Certificate {
+                signer: Box::new(signer),
+                blob: blob.to_vec(),
+            }));
+        let name = neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP521_CERT_V01;
+        if !self
+            .kexinit
+            .server_host_key_algorithms
+            .iter()
+            .any(|entry| entry == name)
+        {
+            self.kexinit
+                .server_host_key_algorithms
+                .insert(0, name.to_owned());
+        }
+        Ok(self)
+    }
+
+    /// Offers an RSA host certificate paired with its subject signer.
+    ///
+    /// The certificate blob algorithm is `ssh-rsa-cert-v01@openssh.com`; both
+    /// `rsa-sha2-512-cert-v01@openssh.com` and
+    /// `rsa-sha2-256-cert-v01@openssh.com` are offered.
+    ///
+    /// # Errors
+    /// Rejects other certificate algorithms/roles or a subject-key mismatch.
+    pub fn with_rsa_host_certificate(
+        mut self,
+        blob: &[u8],
+        signer: neotales_ssh::rsa_hostkey::RsaHostSigner,
+    ) -> Result<Self, HostKeyError> {
+        let certificate = neotales_ssh::cert::parse_certificate(blob)
+            .map_err(|_| HostKeyError::InvalidPublicKey)?;
+        if certificate.algorithm() != neotales_ssh::cert::SSH_RSA_CERT_V01
+            || certificate.certificate_type() != neotales_ssh::cert::CertificateType::Host
+            || certificate.subject_public_key_blob()
+                != signer
+                    .public_key_blob()
+                    .map_err(|_| HostKeyError::InvalidPublicKey)?
+        {
+            return Err(HostKeyError::InvalidPublicKey);
+        }
+        self.additional_signers
+            .push(Arc::new(HostSigner::RsaCertificate {
+                signer: Box::new(signer),
+                blob: blob.to_vec(),
+            }));
+        for name in [
+            "rsa-sha2-256-cert-v01@openssh.com",
+            "rsa-sha2-512-cert-v01@openssh.com",
+        ] {
+            if !self
+                .kexinit
+                .server_host_key_algorithms
+                .iter()
+                .any(|entry| entry == name)
+            {
+                self.kexinit
+                    .server_host_key_algorithms
+                    .insert(0, name.to_owned());
+            }
+        }
+        Ok(self)
+    }
+
     /// Adds an RSA host key and offers both RSA SHA-2 signature algorithms.
     #[must_use]
     pub fn with_rsa_host_key(mut self, signer: neotales_ssh::rsa_hostkey::RsaHostSigner) -> Self {

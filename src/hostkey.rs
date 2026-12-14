@@ -96,12 +96,52 @@ where
         neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT => neotales_ssh::cert::SSH_MLDSA44_ED25519,
         #[cfg(feature = "mldsa")]
         neotales_ssh::cert::SSH_MLDSA87_P384_CERT => neotales_ssh::cert::SSH_MLDSA87_P384,
+        neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP256_CERT_V01 => {
+            neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP256
+        }
+        neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01 => {
+            neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384
+        }
+        neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP521_CERT_V01 => {
+            neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP521
+        }
+        // OpenSSH RSA v01 certificate blobs always carry the key type
+        // `ssh-rsa-cert-v01@openssh.com`, while the negotiated KEXINIT and
+        // signature algorithm is `rsa-sha2-512` or `rsa-sha2-256` (RFC 8332 /
+        // OpenSSH `PROTOCOL.certkeys`).
+        "rsa-sha2-512-cert-v01@openssh.com" => neotales_ssh::rsa_hostkey::SSH_RSA_SHA2_512,
+        "rsa-sha2-256-cert-v01@openssh.com" => neotales_ssh::rsa_hostkey::SSH_RSA_SHA2_256,
         _ => algorithm,
     };
     if Reader::new(signature).read_string()? != signature_algorithm.as_bytes() {
         return Err(HostKeyError::UnsupportedAlgorithm);
     }
-    let (key, legacy) = match algorithm {
+    let (key, legacy) =
+        verify_host_key_for_algorithm(algorithm, blob, signature, hash, security_key_verifier)?;
+    match catch_unwind(AssertUnwindSafe(|| trust(&key))) {
+        Ok(Ok(())) => Ok(VerifiedServerHostKey {
+            key,
+            algorithm: algorithm.to_owned(),
+            legacy,
+            security_key_verifier: security_key_verifier.cloned(),
+        }),
+        Ok(Err(_)) => Err(HostKeyError::TrustRejected),
+        Err(_) => Err(HostKeyError::VerifierPanicked),
+    }
+}
+
+/// Verifies the host key (or certificate subject key) for one negotiated
+/// algorithm, without applying application trust. Kept out of
+/// `verify_algorithm_host_key` because the dispatch already exceeds the
+/// per-function line budget.
+fn verify_host_key_for_algorithm(
+    algorithm: &str,
+    blob: &[u8],
+    signature: &[u8],
+    hash: &[u8],
+    security_key_verifier: Option<&crate::security_key::SecurityKeyVerifier>,
+) -> Result<(HostPublicKey, Option<VerifiedHostKey>), HostKeyError> {
+    Ok(match algorithm {
         #[cfg(feature = "mldsa")]
         neotales_ssh::cert::SSH_MLDSA44_ED25519 | neotales_ssh::cert::SSH_MLDSA87_P384 => {
             verify_composite_host_key(algorithm, blob, signature, hash)?
@@ -141,6 +181,18 @@ where
             verify_host_key_signature(&subject, signature, hash)?;
             (HostPublicKey::Certificate(blob.to_vec()), None)
         }
+        neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP256_CERT_V01 => {
+            verify_ecdsa_host_certificate(blob, signature, hash)?
+        }
+        neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01 => {
+            verify_ecdsa_p384_host_certificate(blob, signature, hash)?
+        }
+        neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP521_CERT_V01 => {
+            verify_ecdsa_p521_host_certificate(blob, signature, hash)?
+        }
+        "rsa-sha2-512-cert-v01@openssh.com" | "rsa-sha2-256-cert-v01@openssh.com" => {
+            verify_rsa_host_certificate(algorithm, blob, signature, hash)?
+        }
         SSH_ED25519 => {
             let verified = verify_and_trust_host_key(blob, signature, hash, |_| Ok::<(), ()>(()))?;
             (
@@ -173,19 +225,8 @@ where
             (HostPublicKey::EcdsaP521(key), None)
         }
         _ => return Err(HostKeyError::UnsupportedAlgorithm),
-    };
-    match catch_unwind(AssertUnwindSafe(|| trust(&key))) {
-        Ok(Ok(())) => Ok(VerifiedServerHostKey {
-            key,
-            algorithm: algorithm.to_owned(),
-            legacy,
-            security_key_verifier: security_key_verifier.cloned(),
-        }),
-        Ok(Err(_)) => Err(HostKeyError::TrustRejected),
-        Err(_) => Err(HostKeyError::VerifierPanicked),
-    }
+    })
 }
-
 /// Verifies an RSA host-key signature for the negotiated name.
 ///
 /// `ssh-rsa` means PKCS#1 v1.5 over SHA-1 and is reachable only with the
@@ -211,6 +252,121 @@ fn verify_rsa_host_key(
     neotales_ssh::rsa_hostkey::verify_host_key_signature(&key, signature, hash)
         .map_err(|_| HostKeyError::InvalidSignature)?;
     Ok((HostPublicKey::Rsa(key), None))
+}
+
+/// Parses a host certificate and checks its role and critical options.
+///
+/// Shared by the ECDSA and RSA certificate arms: only a host certificate with
+/// no critical options may proceed to subject-key possession verification,
+/// after which the caller returns the certificate blob so `trust` can run
+/// `verify_host_certificate`.
+fn parse_host_certificate(blob: &[u8]) -> Result<neotales_ssh::cert::Certificate, HostKeyError> {
+    let certificate =
+        neotales_ssh::cert::parse_certificate(blob).map_err(|_| HostKeyError::InvalidPublicKey)?;
+    if certificate.certificate_type() != neotales_ssh::cert::CertificateType::Host
+        || !certificate.critical_options().is_empty()
+    {
+        return Err(HostKeyError::TrustRejected);
+    }
+    Ok(certificate)
+}
+
+fn verify_ecdsa_host_certificate(
+    blob: &[u8],
+    signature: &[u8],
+    hash: &[u8],
+) -> Result<(HostPublicKey, Option<VerifiedHostKey>), HostKeyError> {
+    let certificate = parse_host_certificate(blob)?;
+    if certificate.algorithm() != neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP256_CERT_V01 {
+        return Err(HostKeyError::TrustRejected);
+    }
+    let subject = neotales_ssh::ecdsa_hostkey::EcdsaPublicKey::from_blob(
+        certificate.subject_public_key_blob(),
+    )
+    .map_err(|_| HostKeyError::InvalidPublicKey)?;
+    neotales_ssh::ecdsa_hostkey::verify_host_key_signature(&subject, signature, hash)
+        .map_err(|_| HostKeyError::InvalidSignature)?;
+    Ok((HostPublicKey::Certificate(blob.to_vec()), None))
+}
+
+fn verify_ecdsa_p384_host_certificate(
+    blob: &[u8],
+    signature: &[u8],
+    hash: &[u8],
+) -> Result<(HostPublicKey, Option<VerifiedHostKey>), HostKeyError> {
+    let certificate = parse_host_certificate(blob)?;
+    if certificate.algorithm() != neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01 {
+        return Err(HostKeyError::TrustRejected);
+    }
+    let subject = neotales_ssh::ecdsa_hostkey::EcdsaP384PublicKey::from_blob(
+        certificate.subject_public_key_blob(),
+    )
+    .map_err(|_| HostKeyError::InvalidPublicKey)?;
+    neotales_ssh::ecdsa_hostkey::verify_p384_host_key_signature(&subject, signature, hash)
+        .map_err(|_| HostKeyError::InvalidSignature)?;
+    Ok((HostPublicKey::Certificate(blob.to_vec()), None))
+}
+
+fn verify_ecdsa_p521_host_certificate(
+    blob: &[u8],
+    signature: &[u8],
+    hash: &[u8],
+) -> Result<(HostPublicKey, Option<VerifiedHostKey>), HostKeyError> {
+    let certificate = parse_host_certificate(blob)?;
+    if certificate.algorithm() != neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP521_CERT_V01 {
+        return Err(HostKeyError::TrustRejected);
+    }
+    let subject = neotales_ssh::ecdsa_hostkey::EcdsaP521PublicKey::from_blob(
+        certificate.subject_public_key_blob(),
+    )
+    .map_err(|_| HostKeyError::InvalidPublicKey)?;
+    neotales_ssh::ecdsa_hostkey::verify_p521_host_key_signature(&subject, signature, hash)
+        .map_err(|_| HostKeyError::InvalidSignature)?;
+    Ok((HostPublicKey::Certificate(blob.to_vec()), None))
+}
+
+/// Verifies an RSA host certificate negotiated as `rsa-sha2-512-cert-...` or
+/// `rsa-sha2-256-cert-...`.
+///
+/// The certificate blob's own algorithm is always
+/// `ssh-rsa-cert-v01@openssh.com`; the SHA-2 variant comes from the negotiated
+/// name. The signature-string check in [`verify_algorithm_host_key`] has
+/// already pinned the signature to that variant (`rsa-sha2-512` selects
+/// [`neotales_ssh::rsa_hostkey::RsaHostKeyAlgorithm::Sha512`], `rsa-sha2-256`
+/// selects `Sha256`), and `RsaPublicKey::from_blob` enforces the 2048-bit RSA
+/// floor on the subject key.
+fn verify_rsa_host_certificate(
+    algorithm: &str,
+    blob: &[u8],
+    signature: &[u8],
+    hash: &[u8],
+) -> Result<(HostPublicKey, Option<VerifiedHostKey>), HostKeyError> {
+    let expected = if algorithm == "rsa-sha2-512-cert-v01@openssh.com" {
+        neotales_ssh::rsa_hostkey::RsaHostKeyAlgorithm::Sha512
+    } else {
+        neotales_ssh::rsa_hostkey::RsaHostKeyAlgorithm::Sha256
+    };
+    let certificate = parse_host_certificate(blob)?;
+    if certificate.algorithm() != neotales_ssh::cert::SSH_RSA_CERT_V01 {
+        return Err(HostKeyError::TrustRejected);
+    }
+    let subject =
+        neotales_ssh::rsa_hostkey::RsaPublicKey::from_blob(certificate.subject_public_key_blob())
+            .map_err(|_| HostKeyError::InvalidPublicKey)?;
+    // The mapped signature algorithm name must be the expected SHA-2 variant;
+    // `verify_host_key_signature` then verifies with that hash internally.
+    if expected.name() != signature_algorithm_name(signature)? {
+        return Err(HostKeyError::UnsupportedAlgorithm);
+    }
+    neotales_ssh::rsa_hostkey::verify_host_key_signature(&subject, signature, hash)
+        .map_err(|_| HostKeyError::InvalidSignature)?;
+    Ok((HostPublicKey::Certificate(blob.to_vec()), None))
+}
+
+/// Returns the algorithm string naming a signature blob, without its body.
+fn signature_algorithm_name(signature: &[u8]) -> Result<String, HostKeyError> {
+    let name = Reader::new(signature).read_string()?;
+    String::from_utf8(name.to_vec()).map_err(|_| HostKeyError::UnsupportedAlgorithm)
 }
 
 #[cfg(feature = "mldsa")]
@@ -296,6 +452,22 @@ pub(crate) enum HostSigner {
     Ecdsa(Box<neotales_ssh::ecdsa_hostkey::EcdsaSigner>),
     EcdsaP384(Box<neotales_ssh::ecdsa_hostkey::EcdsaP384Signer>),
     EcdsaP521(Box<neotales_ssh::ecdsa_hostkey::EcdsaP521Signer>),
+    EcdsaCertificate {
+        signer: Box<neotales_ssh::ecdsa_hostkey::EcdsaSigner>,
+        blob: Vec<u8>,
+    },
+    EcdsaP384Certificate {
+        signer: Box<neotales_ssh::ecdsa_hostkey::EcdsaP384Signer>,
+        blob: Vec<u8>,
+    },
+    EcdsaP521Certificate {
+        signer: Box<neotales_ssh::ecdsa_hostkey::EcdsaP521Signer>,
+        blob: Vec<u8>,
+    },
+    RsaCertificate {
+        signer: Box<neotales_ssh::rsa_hostkey::RsaHostSigner>,
+        blob: Vec<u8>,
+    },
 }
 
 impl HostSigner {
@@ -322,6 +494,22 @@ impl HostSigner {
                 | (Self::Ecdsa(_), "ecdsa-sha2-nistp256")
                 | (Self::EcdsaP384(_), "ecdsa-sha2-nistp384")
                 | (Self::EcdsaP521(_), "ecdsa-sha2-nistp521")
+                | (
+                    Self::EcdsaCertificate { .. },
+                    neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP256_CERT_V01
+                )
+                | (
+                    Self::EcdsaP384Certificate { .. },
+                    neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01
+                )
+                | (
+                    Self::EcdsaP521Certificate { .. },
+                    neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP521_CERT_V01
+                )
+                | (
+                    Self::RsaCertificate { .. },
+                    "rsa-sha2-512-cert-v01@openssh.com" | "rsa-sha2-256-cert-v01@openssh.com"
+                )
         );
         #[cfg(feature = "legacy-algorithms")]
         if matches!((self, algorithm), (Self::Rsa(_), "ssh-rsa")) {
@@ -335,16 +523,23 @@ impl HostSigner {
             #[cfg(feature = "mldsa")]
             Self::Composite(signer) => signer.public_key_blob().map_err(map_composite_error),
             #[cfg(feature = "mldsa")]
-            Self::CompositeCertificate { blob, .. } | Self::Certificate { blob, .. } => {
-                Ok(blob.clone())
-            }
+            Self::CompositeCertificate { blob, .. }
+            | Self::Certificate { blob, .. }
+            | Self::EcdsaCertificate { blob, .. }
+            | Self::EcdsaP384Certificate { blob, .. }
+            | Self::EcdsaP521Certificate { blob, .. }
+            | Self::RsaCertificate { blob, .. } => Ok(blob.clone()),
             #[cfg(feature = "mldsa")]
             Self::Mldsa(signer) => signer
                 .public_key()
                 .to_blob()
                 .map_err(|_| HostKeyError::InvalidPublicKey),
             #[cfg(not(feature = "mldsa"))]
-            Self::Certificate { blob, .. } => Ok(blob.clone()),
+            Self::Certificate { blob, .. }
+            | Self::EcdsaCertificate { blob, .. }
+            | Self::EcdsaP384Certificate { blob, .. }
+            | Self::EcdsaP521Certificate { blob, .. }
+            | Self::RsaCertificate { blob, .. } => Ok(blob.clone()),
             Self::Ed25519(signer) => signer.public_key_blob(),
             Self::Rsa(signer) => signer
                 .public_key_blob()
@@ -391,15 +586,25 @@ impl HostSigner {
                     .sign_with_algorithm(hash, algorithm)
                     .map_err(|_| HostKeyError::SigningFailed)
             }
-            Self::Ecdsa(signer) => signer
+            Self::Ecdsa(signer) | Self::EcdsaCertificate { signer, .. } => signer
                 .sign_exchange_hash(hash)
                 .map_err(|_| HostKeyError::SigningFailed),
-            Self::EcdsaP384(signer) => signer
+            Self::EcdsaP384(signer) | Self::EcdsaP384Certificate { signer, .. } => signer
                 .sign_exchange_hash(hash)
                 .map_err(|_| HostKeyError::SigningFailed),
-            Self::EcdsaP521(signer) => signer
+            Self::EcdsaP521(signer) | Self::EcdsaP521Certificate { signer, .. } => signer
                 .sign_exchange_hash(hash)
                 .map_err(|_| HostKeyError::SigningFailed),
+            Self::RsaCertificate { signer, .. } => {
+                let algorithm = if algorithm == "rsa-sha2-512-cert-v01@openssh.com" {
+                    neotales_ssh::rsa_hostkey::RsaHostKeyAlgorithm::Sha512
+                } else {
+                    neotales_ssh::rsa_hostkey::RsaHostKeyAlgorithm::Sha256
+                };
+                signer
+                    .sign_with_algorithm(hash, algorithm)
+                    .map_err(|_| HostKeyError::SigningFailed)
+            }
         }
     }
 }
