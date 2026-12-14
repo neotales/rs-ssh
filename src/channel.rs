@@ -3019,10 +3019,26 @@ where
     ///
     /// Channel payloads are parsed completely before any window or lifecycle
     /// field is changed. The result is either one event or
-    /// [`ChannelDispatch::NoEvent`] when the payload was an ignorable RFC 4253
-    /// §11 message. This is the single-packet primitive a caller should use
-    /// when it is multiplexing SSH with another I/O source: one readable SSH
-    /// payload never causes a second read.
+    /// [`ChannelDispatch::NoEvent`] when the payload carried no event. This
+    /// is the single-packet primitive a caller should use when it is
+    /// multiplexing SSH with another I/O source.
+    ///
+    /// An ordinary packet, a transport-handled `SSH_MSG_PING` or
+    /// `SSH_MSG_EXT_INFO`, and an ignorable RFC 4253 §11 message
+    /// (`SSH_MSG_IGNORE`, `SSH_MSG_DEBUG`, `SSH_MSG_UNIMPLEMENTED`) each
+    /// consume **at most one** transport packet: the step returns instead of
+    /// looping into another read, so it never falls into a second blocking
+    /// read while the other I/O source needs service.
+    ///
+    /// The one exception is a peer-initiated `SSH_MSG_KEXINIT`: that step
+    /// drives the peer rekey exchange to completion — consuming only the
+    /// exchange's own packets and stopping at its boundary, with any
+    /// application packet behind it left for the next call — before
+    /// returning `ChannelDispatch::NoEvent`. Once `NoEvent` returns, the
+    /// transport is ready for channel writes again. If a nonblocking stream
+    /// would block part-way through the exchange, the `WouldBlock` error
+    /// propagates instead and the exchange stays active; call this again to
+    /// continue it rather than writing channel data in between.
     ///
     /// Global requests and their replies are events, not eventless control
     /// packets, because RFC 4254 §4 makes honouring a request a policy decision
@@ -3032,7 +3048,9 @@ where
     ///
     /// Returns a transport, wire, unknown-channel, state, flow-control, or
     /// unexpected-message error. A channel-specific violation marks that
-    /// channel failed without delivering an event.
+    /// channel failed without delivering an event. A nonblocking stream that
+    /// would block part-way through a peer-initiated rekey returns its
+    /// `WouldBlock` error here, with the exchange still active.
     pub fn dispatch_step(&mut self) -> Result<ChannelDispatch, ChannelError> {
         match self.dispatch_payload()? {
             Some(event) => Ok(ChannelDispatch::Event(event)),

@@ -839,6 +839,90 @@ fn server_rekey_returns_an_in_flight_pong_once() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// A PONG that arrives inside a peer-initiated exchange which
+/// `read_payload_step` drives to completion in the same step is committed
+/// when it is read, before the next exchange packet is read.
+#[test]
+fn server_read_payload_step_commits_a_retained_pong_before_the_next_rekey_packet()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = signer(64);
+    let expected_key = *signer.public_key();
+    let config = ServerConfig::new(signer);
+    let (mut server, mut peer) = complete_raw_initial(&config, expected_key, true)?;
+    let original_session_id = server.session_id().to_vec();
+    server.mark_authenticated();
+
+    // The peer initiates the rekey and queues its whole exchange — KEXINIT,
+    // a PONG, the method message, and NEWKEYS, all under the old keys —
+    // before the server reads anything. Completing the exchange in one
+    // step therefore reads the method message immediately after the PONG,
+    // with the next wire sequence number: retaining the PONG uncommitted
+    // would make that read fail, and delivering it afterwards must not
+    // commit it a second time.
+    peer.begin_rekey()?;
+    let mut client_kexinit = proposal(KEX_MLKEM768X25519_SHA256, AES128_CTR, HMAC_SHA2_256, false);
+    client_kexinit.cookie = [0x7a; 16];
+    let client_kexinit_payload = client_kexinit.encode()?;
+    peer.send_rekey(&client_kexinit_payload, 20)?;
+    let pong = TransportPing::Pong(b"mid-rekey".to_vec()).encode()?;
+    peer.send_application(&pong)?;
+    let client_kex = peer_sends_raw_mlkem_init(&mut peer, 0x88)?;
+    peer.send_rekey(&[21], 21)?;
+
+    assert_eq!(
+        server.read_payload_step()?,
+        None,
+        "the step completes the peer-initiated exchange and reports no payload"
+    );
+    assert!(!server.rekey_active());
+    assert_eq!(
+        server.inbound_sequence(),
+        0,
+        "the strict-KEX reset at NEWKEYS leaves the happily-synchronised counter at 0"
+    );
+    assert_eq!(server.read_payload()?, pong);
+    assert_eq!(
+        server.inbound_sequence(),
+        0,
+        "the retained PONG was committed when read, not again on delivery"
+    );
+
+    let server_kexinit = peer.receive_protected()?;
+    assert_eq!(server_kexinit.first(), Some(&20));
+    let context = KexContext::new(
+        &peer.client_version,
+        &peer.server_version,
+        client_kexinit_payload.as_slice(),
+        server_kexinit.as_slice(),
+        KEX_MLKEM768X25519_SHA256,
+    )?;
+    let reply = peer.receive_protected()?;
+    assert_eq!(reply.first(), Some(&31));
+    let completion = client_kex.complete(&context, &reply)?;
+    verify_host_key_signature(
+        &expected_key,
+        &completion.signature_blob,
+        &completion.exchange_hash,
+    )?;
+    let derived = derive_keys(
+        &completion.shared_secret,
+        &completion.exchange_hash,
+        &original_session_id,
+        raw_derivation_lengths(),
+    )?;
+    assert_eq!(peer.receive_protected()?, [21]);
+    peer.complete_rekey()?;
+    peer.install_rekey_protectors(&derived)?;
+    peer.send_application(&[50, 8])?;
+    assert_eq!(server.read_auth_packet()?, [50, 8]);
+    assert_eq!(
+        server.inbound_sequence(),
+        1,
+        "the first post-rekey packet follows the reset sequence exactly once"
+    );
+    Ok(())
+}
+
 /// A client rekey proposal whose first kex algorithm is not the one negotiation
 /// selects, so a `first_kex_packet_follows` guess is wrong.
 fn wrong_guess_proposal(cookie: [u8; 16]) -> KexInit {

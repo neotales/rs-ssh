@@ -1172,6 +1172,7 @@ where
             },
             rekey: None,
             retained_inbound_payload: None,
+            retained_inbound_sequence_committed: false,
             #[cfg(feature = "test-support")]
             protected_packets_read: Some(0),
         })
@@ -1693,11 +1694,21 @@ pub struct ServerTransport<S> {
     /// in-flight window, or a keepalive `SSH_MSG_PONG`. It is a
     /// [`PlaintextBytes`] because it can hold an authentication request: the
     /// retained copy is wiped on every drop, and a read method that returns it
-    /// hands the caller a separate copy. The packet's sequence number is not
-    /// committed until that read method returns it, and no further packet is
-    /// read while it is held, so arrival order is preserved and the hold is
-    /// bounded to one packet.
+    /// hands the caller a separate copy. A packet retained by
+    /// [`Self::advance_rekey`] is not committed until that read method returns
+    /// it, and no further packet is read while it is held, so arrival order is
+    /// preserved and the hold is bounded to one packet. The one exception is a
+    /// keepalive PONG retained by `read_payload_step` while it drives a
+    /// peer-initiated exchange to completion in the same step: the following
+    /// exchange packet is read in that same step, so the PONG's sequence
+    /// number is committed when it is read (see
+    /// `retained_inbound_sequence_committed`), before any further packet.
     retained_inbound_payload: Option<PlaintextBytes>,
+    /// Whether `retained_inbound_payload`'s sequence number was already
+    /// committed when the packet was read. Only the `read_payload_step`
+    /// PONG-retention path sets this; [`Self::take_retained_inbound_payload`]
+    /// commits every other retained packet exactly once.
+    retained_inbound_sequence_committed: bool,
     /// Every protected packet read after NEWKEYS, including `PING`,
     /// `EXT_INFO`, and rekey traffic. Monotonic across rekey sequence resets,
     /// so a caller can count packets without relying on the wire sequence
@@ -1903,7 +1914,7 @@ where
 
     /// Returns whether a post-establishment rekey is active.
     #[must_use]
-    pub fn rekey_active(&self) -> bool {
+    pub const fn rekey_active(&self) -> bool {
         self.rekey.is_some() || self.sequence.rekey_active()
     }
 
@@ -2082,6 +2093,7 @@ where
             // itself if it is dropped unread.
             self.retained_inbound_payload =
                 Some(PlaintextBytes::new(PlaintextSlot::RetainedInbound, payload));
+            self.retained_inbound_sequence_committed = false;
             return Ok(true);
         }
         self.process_rekey_payload(&payload)?;
@@ -2759,16 +2771,24 @@ where
             if message_type == neotales_ssh::keepalive::SSH_MSG_PONG {
                 if complete_rekey_in_step {
                     // Completing the exchange inside this step outranks
-                    // surfacing the PONG now: validate it, retain it
-                    // uncommitted for the next call, and keep driving the
-                    // exchange. The loop head stops at the NEWKEYS boundary
-                    // before the retained packet is delivered.
+                    // surfacing the PONG now: validate it, retain it for the
+                    // next call, and keep driving the exchange. The loop head
+                    // stops at the NEWKEYS boundary before the retained
+                    // packet is delivered. Its sequence number is committed
+                    // now, at the moment it is read: the next packet of the
+                    // exchange is read in this same step with the following
+                    // sequence number, so deferring the commit to delivery
+                    // would desynchronise every later packet. Delivery of
+                    // the retained PONG therefore does not commit it again
+                    // (see `take_retained_inbound_payload`).
                     if let Err(error) = neotales_ssh::keepalive::TransportPing::decode(&payload) {
                         let error = ServerTransportError::Transport(TransportError::Wire(error));
                         return Err(self.fail_rekey_closed(error));
                     }
+                    self.sequence.commit_inbound()?;
                     self.retained_inbound_payload =
                         Some(PlaintextBytes::new(PlaintextSlot::RetainedInbound, payload));
+                    self.retained_inbound_sequence_committed = true;
                     continue;
                 }
                 return self.accept_pong(payload).map(Some);
@@ -2821,11 +2841,16 @@ where
 
     /// Takes the inbound payload that [`Self::advance_rekey`] retained, if any.
     ///
-    /// The packet was read but not committed, so this is the single place that
-    /// commits it. Returning it before any other read keeps the peer's arrival
-    /// order, and `None` means nothing is retained. Every path here drops the
-    /// retained [`PlaintextBytes`], which wipes it; the caller gets a copy so
-    /// the transport never hands its own buffer on.
+    /// A packet retained by `advance_rekey` was read but not committed, so
+    /// this is the single place that commits it. The exception is a keepalive
+    /// PONG retained by `read_payload_step` while completing a peer-initiated
+    /// exchange in the same step: its sequence number was committed when it
+    /// was read, before the next exchange packet, so it is delivered here
+    /// without committing it a second time. Returning it before any other
+    /// read keeps the peer's arrival order, and `None` means nothing is
+    /// retained. Every path here drops the retained [`PlaintextBytes`], which
+    /// wipes it; the caller gets a copy so the transport never hands its own
+    /// buffer on.
     ///
     /// A retained application packet is subject to the authentication boundary
     /// exactly as the dispatch tail applies it. A retained `SSH_MSG_PONG` is
@@ -2836,6 +2861,8 @@ where
         allow_application: bool,
     ) -> Option<Result<Vec<u8>, ServerTransportError>> {
         let payload = self.retained_inbound_payload.take()?;
+        let already_committed = self.retained_inbound_sequence_committed;
+        self.retained_inbound_sequence_committed = false;
         let message_type = payload.as_slice().first().copied().unwrap_or_default();
         if message_type != neotales_ssh::keepalive::SSH_MSG_PONG
             && !allow_application
@@ -2845,7 +2872,7 @@ where
             let _ = self.sequence.fail_rekey();
             return Some(Err(ServerTransportError::UnauthenticatedMessage));
         }
-        if let Err(error) = self.sequence.commit_inbound() {
+        if !already_committed && let Err(error) = self.sequence.commit_inbound() {
             return Some(Err(error.into()));
         }
         Some(Ok(payload.as_slice().to_vec()))
@@ -3402,6 +3429,7 @@ where
         self.write_protector = None;
         self.rekey = None;
         self.retained_inbound_payload = None;
+        self.retained_inbound_sequence_committed = false;
         self.established = false;
         error
     }
@@ -3410,6 +3438,7 @@ where
         self.rekey = None;
         self.write_buffer.abort();
         self.retained_inbound_payload = None;
+        self.retained_inbound_sequence_committed = false;
         self.established = false;
         let _ = self.sequence.fail_rekey();
         error

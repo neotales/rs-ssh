@@ -4,11 +4,22 @@
 //! [`TcpTunnel::poll_tcp`] and route dispatched events to
 //! [`TcpTunnel::handle_event`]. Call [`ChannelConnection::dispatch_step`] (not
 //! the reading loop of `dispatch_one`) when a single SSH payload is ready:
-//! a step consumes at most one payload and reports an ignorable `IGNORE` or
-//! `DEBUG` packet as `ChannelDispatch::NoEvent`, so it can never fall into a
-//! second blocking read while TCP needs service. This module never reads the
-//! SSH stream itself, starts threads, or retries a bind. SSH writes retain the
-//! transport's synchronous blocking semantics.
+//! an ordinary packet, a transport-handled `SSH_MSG_PING` or
+//! `SSH_MSG_EXT_INFO`, and an ignorable `IGNORE`/`DEBUG`/`UNIMPLEMENTED`
+//! packet each consume at most one transport packet and are reported as an
+//! event or `ChannelDispatch::NoEvent` without looping into another read,
+//! so a step can never fall into a second blocking read while TCP needs
+//! service. The exception is a peer `SSH_MSG_KEXINIT`: that step drives the
+//! peer rekey exchange to completion before returning `NoEvent`, so when
+//! `NoEvent` returns the transport is ready for channel writes and
+//! [`TcpTunnel::poll_tcp`] may forward TCP bytes again; if a nonblocking
+//! stream would block part-way through the exchange, the step returns the
+//! error instead, the rekey stays active, and `poll_tcp` defers its SSH
+//! writes (including a cancellation CLOSE, which is marked pending and
+//! flushed by a later poll once the rekey completes) until a later step
+//! completes it. This module never reads the SSH stream itself, starts
+//! threads, or retries a bind. SSH writes retain the transport's
+//! synchronous blocking semantics.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -343,6 +354,11 @@ pub struct TcpTunnel {
     channel: ChannelId,
     pending: VecDeque<u8>,
     receive: Receive,
+    /// A `SSH_MSG_CHANNEL_CLOSE` owed for a cancellation that landed while a
+    /// rekey was active. The transport refuses application writes mid-rekey,
+    /// so the CLOSE is not attempted then; it is flushed by a later
+    /// [`Self::poll_tcp`] or [`Self::cancel`] retry once the rekey completes.
+    close_pending: bool,
 }
 
 impl TcpTunnel {
@@ -355,6 +371,7 @@ impl TcpTunnel {
             channel,
             pending: VecDeque::new(),
             receive: Receive::Open,
+            close_pending: false,
         }
     }
 
@@ -403,22 +420,61 @@ impl TcpTunnel {
     }
 
     /// Closes TCP immediately and sends CLOSE if the channel is established.
-    /// May discard buffered data. Repeated cancellation is harmless.
+    /// May discard buffered data. Repeated cancellation is harmless and
+    /// retries any deferred CLOSE.
+    ///
+    /// If a rekey is active, the transport refuses application writes, so
+    /// the CLOSE is not attempted mid-rekey: it is marked pending and this
+    /// method returns `Ok`. The next [`Self::poll_tcp`] or `cancel` retry
+    /// after the rekey completes flushes it, so the caller must keep
+    /// polling (and routing dispatch events) after cancelling during a
+    /// rekey, exactly as it must to finish a CLOSE for a pending open.
     ///
     /// # Errors
-    /// Returns an SSH write error after closing TCP (no rollback).
+    /// Returns an SSH write error after closing TCP (no rollback). A
+    /// rekey-active deferral is not an error.
     pub fn cancel<T: ChannelTransport>(
         &mut self,
         connection: &mut ChannelConnection<T>,
     ) -> io::Result<()> {
         self.stream = None;
         self.pending.clear();
-        if let Some(state) = connection.channel(self.channel)
-            && state.remote_id().is_some()
-            && !state.local_close_sent()
+        if connection
+            .channel(self.channel)
+            .is_some_and(|state| state.remote_id().is_some() && !state.local_close_sent())
         {
-            connection.send_close(self.channel).map_err(channel_error)?;
+            self.close_pending = true;
         }
+        self.flush_pending_close(connection)
+    }
+
+    /// Sends a CLOSE deferred by [`Self::cancel`] while a rekey was active.
+    ///
+    /// While `rekey_active()` holds, or while the channel still has no
+    /// remote id to address the CLOSE to, the CLOSE stays pending and this
+    /// returns `Ok` without touching the transport. Once the rekey has
+    /// completed it sends the CLOSE exactly once; a channel that has
+    /// already been closed (or reaped) clears the pending flag.
+    fn flush_pending_close<T: ChannelTransport>(
+        &mut self,
+        connection: &mut ChannelConnection<T>,
+    ) -> io::Result<()> {
+        if !self.close_pending {
+            return Ok(());
+        }
+        let Some(state) = connection.channel(self.channel) else {
+            self.close_pending = false;
+            return Ok(());
+        };
+        if state.local_close_sent() {
+            self.close_pending = false;
+            return Ok(());
+        }
+        if state.remote_id().is_none() || connection.transport().rekey_active() {
+            return Ok(());
+        }
+        connection.send_close(self.channel).map_err(channel_error)?;
+        self.close_pending = false;
         Ok(())
     }
 
@@ -598,7 +654,7 @@ impl TcpTunnel {
 mod tests {
     use super::*;
     use neotales_ssh::Writer;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
@@ -622,6 +678,38 @@ mod tests {
                 .borrow_mut()
                 .pop_front()
                 .ok_or(ChannelTransportError::closed())
+        }
+    }
+
+    /// A transport whose rekey state the test toggles directly. While the
+    /// flag is set, writes fail exactly as a real transport's application
+    /// writes are refused mid-rekey, so a CLOSE attempted in that window
+    /// surfaces as an error and as queued bytes here.
+    #[derive(Clone)]
+    struct RekeyGatedTransport {
+        incoming: Rc<RefCell<VecDeque<Vec<u8>>>>,
+        outgoing: Rc<RefCell<VecDeque<Vec<u8>>>>,
+        rekey_active: Rc<Cell<bool>>,
+    }
+
+    impl ChannelTransport for RekeyGatedTransport {
+        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
+            if self.rekey_active.get() {
+                return Err(ChannelTransportError::failed());
+            }
+            self.outgoing.borrow_mut().push_back(payload.to_vec());
+            Ok(())
+        }
+
+        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+            self.incoming
+                .borrow_mut()
+                .pop_front()
+                .ok_or(ChannelTransportError::closed())
+        }
+
+        fn rekey_active(&self) -> bool {
+            self.rekey_active.get()
         }
     }
 
@@ -885,6 +973,74 @@ mod tests {
         server.send_close(remote)?;
         pump(&mut client, &mut copies)?;
         assert_eq!(client.channel_count(), 0);
+        Ok(())
+    }
+
+    /// Regression: cancelling while a rekey refuses application writes must
+    /// not attempt the CLOSE mid-rekey. It is deferred and flushed once by
+    /// a later poll after the rekey completes.
+    #[test]
+    fn cancel_during_rekey_defers_close_until_rekey_completes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::test_serial::port_and_spawn();
+        let client_incoming = Rc::new(RefCell::new(VecDeque::new()));
+        let peer_incoming = Rc::new(RefCell::new(VecDeque::new()));
+        let rekey_active = Rc::new(Cell::new(false));
+        let mut client = ChannelConnection::new(RekeyGatedTransport {
+            incoming: client_incoming.clone(),
+            outgoing: peer_incoming.clone(),
+            rekey_active: rekey_active.clone(),
+        });
+        let mut server = ChannelConnection::new(MemoryTransport {
+            incoming: peer_incoming.clone(),
+            outgoing: client_incoming,
+        });
+        let mut listener = LocalListener::bind("127.0.0.1", 0, b"destination", 80)?;
+        let _origin = TcpStream::connect(listener.local_addr()?)?;
+        let mut copy = listener.poll_accept(&mut client)?.ok_or("no accept")?;
+        let ChannelEvent::OpenRequest(request) = next_event(&mut server)? else {
+            return Err("no direct open".into());
+        };
+        let remote = server.allocate_channel_id()?;
+        server.confirm_open(request.sender_channel(), remote)?;
+        let opened_event = match client.dispatch_step()? {
+            ChannelDispatch::Event(event) => event,
+            ChannelDispatch::NoEvent => return Err("client received no open confirmation".into()),
+        };
+        assert!(
+            matches!(opened_event, ChannelEvent::Opened(channel) if channel == copy.channel),
+            "client did not receive the open confirmation for this tunnel"
+        );
+        assert!(copy.handle_event(&mut client, &opened_event)?);
+
+        rekey_active.set(true);
+        assert!(client.transport().rekey_active());
+        copy.cancel(&mut client)?;
+        assert!(copy.is_finished());
+        assert_eq!(
+            peer_incoming.borrow().len(),
+            0,
+            "no CLOSE may be attempted while the rekey is active"
+        );
+        copy.poll_tcp(&mut client)?;
+        assert_eq!(
+            peer_incoming.borrow().len(),
+            0,
+            "polling during the rekey keeps the CLOSE deferred"
+        );
+
+        rekey_active.set(false);
+        copy.poll_tcp(&mut client)?;
+        assert!(
+            matches!(next_event(&mut server)?, ChannelEvent::Close { channel } if channel == remote),
+            "the deferred CLOSE is flushed once the rekey completes"
+        );
+        copy.cancel(&mut client)?;
+        assert_eq!(
+            peer_incoming.borrow().len(),
+            0,
+            "repeated cancellation after the flush sends no second CLOSE"
+        );
         Ok(())
     }
 

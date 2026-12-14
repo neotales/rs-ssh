@@ -158,6 +158,12 @@ pub enum ClientError {
         /// The maximum combined `stdout` + `stderr` byte count.
         limit: usize,
     },
+    /// Early output buffered during session setup exceeded the packet-count
+    /// limit.
+    EarlyQueueLimitExceeded {
+        /// The maximum number of buffered early output packets.
+        limit: usize,
+    },
     /// The peer declined the session request.
     RequestRejected,
     /// The verified host key was not trusted by the configured policy.
@@ -190,6 +196,12 @@ impl fmt::Display for ClientError {
                     "SSH command output exceeds the {limit}-byte limit"
                 )
             }
+            Self::EarlyQueueLimitExceeded { limit } => {
+                write!(
+                    formatter,
+                    "early output packet limit exceeded ({limit} packets)"
+                )
+            }
             Self::RequestRejected => formatter.write_str("SSH server rejected the session request"),
             Self::HostKeyUntrusted => formatter.write_str("SSH host key is not trusted"),
             Self::Timeout => formatter.write_str("SSH connection attempt timed out"),
@@ -216,6 +228,7 @@ impl std::error::Error for ClientError {
             Self::Proxy(error) => Some(error),
             Self::InvalidInput(_)
             | Self::OutputLimitExceeded { .. }
+            | Self::EarlyQueueLimitExceeded { .. }
             | Self::RequestRejected
             | Self::HostKeyUntrusted
             | Self::Timeout => None,
@@ -1835,7 +1848,7 @@ fn await_request_reply<T: ChannelTransport>(
                     grant_credit(sessions, state, data.len())?;
                 } else {
                     if state.early.len() >= MAX_EARLY_BUFFER_PACKETS {
-                        return Err(ClientError::OutputLimitExceeded {
+                        return Err(ClientError::EarlyQueueLimitExceeded {
                             limit: MAX_EARLY_BUFFER_PACKETS,
                         });
                     }
@@ -2826,11 +2839,16 @@ mod tests {
         assert!(
             matches!(
                 error,
-                ClientError::OutputLimitExceeded {
+                ClientError::EarlyQueueLimitExceeded {
                     limit: MAX_EARLY_BUFFER_PACKETS
                 }
             ),
             "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("early output packet limit exceeded ({MAX_EARLY_BUFFER_PACKETS} packets)"),
+            "a packet-count limit must not be described as a byte limit"
         );
         assert_eq!(state.early.len(), MAX_EARLY_BUFFER_PACKETS);
         let peer = sessions.into_inner();
