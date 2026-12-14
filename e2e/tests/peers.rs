@@ -12,7 +12,6 @@ use neotales_ssh::{
     session::{ClientSessions, OwnedSessionRequest, SessionDecision, SessionEvent, SessionRequest},
 };
 use std::{
-    io::Read,
     net::{SocketAddr, TcpStream},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -171,42 +170,60 @@ async fn testcontainers_openssh() -> Result<(), Error> {
     // `docker-proxy` accepts TCP connections before s6 finishes generating
     // host keys and launching `sshd`, so neither a successful connect nor a
     // single `cat` proves readiness: poll both under one 30-second deadline.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let expected: Ed25519PublicKey = loop {
-        let attempt: Result<Ed25519PublicKey, Error> = async {
-            let mut output = container
-                .exec(ExecCommand::new([
-                    "cat",
-                    "/config/ssh_host_keys/ssh_host_ed25519_key.pub",
-                ]))
-                .await?;
-            public_key(&output.stdout_to_vec().await?)
-        }
-        .await;
-        match attempt {
-            Ok(key) => break key,
-            Err(error) if Instant::now() >= deadline => return Err(error),
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    };
-    loop {
-        let attempt = (|| -> Result<(), Error> {
-            let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
-            stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-            let mut banner = [0u8; 4];
-            stream.read_exact(&mut banner)?;
-            if banner == *b"SSH-" {
-                Ok(())
-            } else {
-                Err(format!("unexpected SSH identification banner: {banner:?}").into())
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut last_error: Option<Error> = None;
+    let Ok(expected) = tokio::time::timeout_at(deadline, async {
+        let expected: Ed25519PublicKey = loop {
+            let attempt: Result<Ed25519PublicKey, Error> = async {
+                let mut output = container
+                    .exec(ExecCommand::new([
+                        "cat",
+                        "/config/ssh_host_keys/ssh_host_ed25519_key.pub",
+                    ]))
+                    .await?;
+                public_key(&output.stdout_to_vec().await?)
             }
-        })();
-        match attempt {
-            Ok(()) => break,
-            Err(error) if Instant::now() >= deadline => return Err(error),
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            .await;
+            match attempt {
+                Ok(key) => break key,
+                Err(error) => {
+                    last_error = Some(error);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        loop {
+            let attempt = tokio::time::timeout(Duration::from_secs(1), async {
+                let mut stream = tokio::net::TcpStream::connect(address).await?;
+                let mut banner = [0u8; 4];
+                tokio::io::AsyncReadExt::read_exact(&mut stream, &mut banner).await?;
+                if banner == *b"SSH-" {
+                    Ok(())
+                } else {
+                    Err(format!("unexpected SSH identification banner: {banner:?}").into())
+                }
+            })
+            .await;
+            match attempt {
+                Ok(Ok(())) => break,
+                Ok(Err(error)) => {
+                    last_error = Some(error);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(elapsed) => {
+                    last_error = Some(elapsed.into());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
         }
-    }
+        expected
+    })
+    .await
+    else {
+        return Err(last_error.unwrap_or_else(|| {
+            "timed out waiting for testcontainers SSH host key and banner".into()
+        }));
+    };
     cases(address, expected, "ssh-e2e")?;
     Ok(())
 }

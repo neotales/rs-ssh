@@ -11,7 +11,7 @@ authors.workspace = true
 [dev-dependencies]
 neotales-ssh = { path = "..", features = ["compression"] }
 testcontainers = "0.29.2"
-tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.47", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 base64 = "0.23"
 tempfile = "3.24"
 
