@@ -485,6 +485,24 @@ pub trait ChannelTransport {
     /// is available yet, or another [`ChannelTransportError`] when the
     /// transport failed.
     fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError>;
+
+    /// Reads at most one packet, returning `Ok(None)` when that packet was
+    /// handled internally by the transport (for example a transport ping
+    /// answered with a pong, or one step of a peer rekey) and no payload
+    /// remains for this step.
+    ///
+    /// The default implementation reads one whole payload through
+    /// [`Self::read_channel_payload`], which is the single-packet behaviour
+    /// for transports that do no internal handling. Transports that do
+    /// handle packets internally override this so a dispatcher consuming
+    /// one step never touches a second read.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::read_channel_payload`].
+    fn read_channel_payload_step(&mut self) -> Result<Option<Vec<u8>>, ChannelTransportError> {
+        self.read_channel_payload().map(Some)
+    }
 }
 
 impl<S> ChannelTransport for ClientTransport<S>
@@ -499,6 +517,11 @@ where
     fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
         self.read_payload().map_err(ChannelTransportError::from)
     }
+
+    fn read_channel_payload_step(&mut self) -> Result<Option<Vec<u8>>, ChannelTransportError> {
+        self.read_payload_step()
+            .map_err(ChannelTransportError::from)
+    }
 }
 
 impl<S> ChannelTransport for ServerTransport<S>
@@ -512,6 +535,11 @@ where
 
     fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
         self.read_payload().map_err(ChannelTransportError::from)
+    }
+
+    fn read_channel_payload_step(&mut self) -> Result<Option<Vec<u8>>, ChannelTransportError> {
+        self.read_payload_step()
+            .map_err(ChannelTransportError::from)
     }
 }
 
@@ -3075,10 +3103,16 @@ where
     /// exactly one call to [`Self::dispatch_decoded_payload`]. Routing lives in
     /// the helper so it does not depend on how the payload arrived.
     fn dispatch_payload(&mut self) -> Result<Option<ChannelEvent>, ChannelError> {
-        let payload = self
+        // One step reads at most one packet. A transport that handled the
+        // packet itself (a ping it answered, one rekey step) reports `None`
+        // here, and this step ends without touching a second read.
+        let Some(payload) = self
             .transport
-            .read_channel_payload()
-            .map_err(ChannelError::Transport)?;
+            .read_channel_payload_step()
+            .map_err(ChannelError::Transport)?
+        else {
+            return Ok(None);
+        };
         self.dispatch_decoded_payload(&payload)
     }
 

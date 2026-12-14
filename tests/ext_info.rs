@@ -318,7 +318,10 @@ fn second_ext_info_replaces_the_first_and_is_delivered_before_userauth_success()
     let first = server_sig_algs_extension(&["rsa-sha2-256"]);
     let second = server_sig_algs_extension(&["rsa-sha2-512"]);
     let before = vec![50_u8, 1, 2];
-    let after = vec![50_u8, 3, 4];
+    // RFC 8308 section 2.4: the second `SSH_MSG_EXT_INFO` arrives
+    // immediately before `SSH_MSG_USERAUTH_SUCCESS` (52) and replaces the
+    // first message's extensions.
+    let after = vec![52_u8];
     let mut transport = sealed_transport(&[first, before.clone(), second, after.clone()])?;
 
     assert_eq!(transport.read_payload()?, before);

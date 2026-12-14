@@ -1016,10 +1016,15 @@ impl fmt::Debug for PublicKeySigner {
 #[cfg(feature = "mldsa")]
 fn mldsa_certificate_name(algorithm: neotales_ssh::mldsa_hostkey::Algorithm) -> &'static str {
     use neotales_ssh::{cert, mldsa_hostkey::Algorithm};
-    match algorithm {
-        Algorithm::MlDsa44 => cert::SSH_MLDSA44_CERT_V01,
-        Algorithm::MlDsa65 => cert::SSH_MLDSA65_CERT_V01,
-        Algorithm::MlDsa87 => cert::SSH_MLDSA87_CERT_V01,
+    // An if-chain rather than a match: `Algorithm` is `#[non_exhaustive]`
+    // for external copies of this module (test harnesses path-include this
+    // file), and a wildcard arm would be unreachable in the defining crate.
+    if algorithm == Algorithm::MlDsa44 {
+        cert::SSH_MLDSA44_CERT_V01
+    } else if algorithm == Algorithm::MlDsa65 {
+        cert::SSH_MLDSA65_CERT_V01
+    } else {
+        cert::SSH_MLDSA87_CERT_V01
     }
 }
 

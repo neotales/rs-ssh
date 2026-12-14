@@ -38,6 +38,7 @@ const ECDSA_UNCOMPRESSED_TAG: u8 = 0x04;
 /// Supported OpenSSH 10.6+ composite post-quantum + classical signature
 /// algorithms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CompositeAlgorithm {
     /// Composite ML-DSA-44 + Ed25519 (`ssh-mldsa44-ed25519`).
     MlDsa44Ed25519,

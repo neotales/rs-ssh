@@ -26,7 +26,7 @@ use neotales_ssh::{
         OwnedChannelInbound,
     },
     client::HandshakeError as ClientHandshakeError,
-    compression::CompressionError,
+    compression::{CompressionAlgorithm, CompressionError},
     direct_tcpip::{DirectTcpipError, DirectTcpipEvent},
     ecdsa_hostkey::EcdsaHostKeyError,
     error::Error as SshWireError,
@@ -35,7 +35,7 @@ use neotales_ssh::{
     known_hosts::KnownHostsStatus,
     openssh_key::OpenSshKeyError,
     proxy::ProxyError,
-    rsa_hostkey::RsaHostKeyError,
+    rsa_hostkey::{RsaHostKeyAlgorithm, RsaHostKeyError},
     scp::ScpError,
     server::{HandshakeError as ServerHandshakeError, ServerTransportError},
     server_policy::ServerPolicyError,
@@ -140,6 +140,50 @@ fn describe_session_control(control: &SessionControl) -> &'static str {
     }
 }
 
+fn describe_rsa_algorithm(algorithm: RsaHostKeyAlgorithm) -> &'static str {
+    match algorithm {
+        RsaHostKeyAlgorithm::Sha256 => "rsa-sha2-256",
+        RsaHostKeyAlgorithm::Sha512 => "rsa-sha2-512",
+        #[cfg(feature = "legacy-algorithms")]
+        RsaHostKeyAlgorithm::LegacySha1 => "ssh-rsa",
+        _ => "other rsa algorithm",
+    }
+}
+
+fn describe_compression(algorithm: CompressionAlgorithm) -> &'static str {
+    match algorithm {
+        CompressionAlgorithm::None => "none",
+        #[cfg(feature = "compression")]
+        CompressionAlgorithm::Zlib => "zlib@openssh.com",
+        #[cfg(feature = "compression")]
+        CompressionAlgorithm::ImmediateZlib => "zlib",
+        _ => "other compression",
+    }
+}
+
+#[cfg(feature = "mldsa")]
+fn describe_mldsa_algorithm(algorithm: neotales_ssh::mldsa_hostkey::Algorithm) -> &'static str {
+    match algorithm {
+        neotales_ssh::mldsa_hostkey::Algorithm::MlDsa44 => "ssh-mldsa-44",
+        neotales_ssh::mldsa_hostkey::Algorithm::MlDsa65 => "ssh-mldsa-65",
+        neotales_ssh::mldsa_hostkey::Algorithm::MlDsa87 => "ssh-mldsa-87",
+        _ => "other mldsa algorithm",
+    }
+}
+
+#[cfg(feature = "mldsa")]
+fn describe_composite_algorithm(
+    algorithm: neotales_ssh::composite_hostkey::CompositeAlgorithm,
+) -> &'static str {
+    match algorithm {
+        neotales_ssh::composite_hostkey::CompositeAlgorithm::MlDsa44Ed25519 => {
+            "ssh-mldsa44-ed25519"
+        }
+        neotales_ssh::composite_hostkey::CompositeAlgorithm::MlDsa87P384 => "ssh-mldsa87-p384",
+        _ => "other composite algorithm",
+    }
+}
+
 fn describe_known_hosts_status(status: KnownHostsStatus) -> &'static str {
     match status {
         KnownHostsStatus::Trusted => "trusted",
@@ -230,6 +274,8 @@ fn public_api_surface_is_nameable_from_an_external_crate() {
     let _ = names::<EcdsaHostKeyError>();
     let _ = names::<OpenSshKeyError>();
     let _ = names::<CompressionError>();
+    let _ = names::<CompressionAlgorithm>();
+    let _ = names::<RsaHostKeyAlgorithm>();
     let _ = names::<DirectTcpipError>();
     let _ = names::<DirectTcpipEvent>();
     let _ = names::<TcpipForwardError>();
@@ -243,7 +289,9 @@ fn public_api_surface_is_nameable_from_an_external_crate() {
     #[cfg(feature = "mldsa")]
     {
         let _ = names::<neotales_ssh::composite_hostkey::CompositePublicKey>();
+        let _ = names::<neotales_ssh::composite_hostkey::CompositeAlgorithm>();
         let _ = names::<neotales_ssh::mldsa_hostkey::MldsaPublicKey>();
+        let _ = names::<neotales_ssh::mldsa_hostkey::Algorithm>();
     }
 
     // Non-exhaustive matching compiles from outside the crate: a wildcard
@@ -294,6 +342,47 @@ fn public_api_surface_is_nameable_from_an_external_crate() {
         "trusted"
     );
 
+    // The feature-dependent algorithm enums are `#[non_exhaustive]`: each is
+    // matched above with a wildcard arm, which is what an external crate
+    // must write, and the known variants keep their names in every feature
+    // configuration.
+    assert_eq!(
+        describe_rsa_algorithm(RsaHostKeyAlgorithm::Sha256),
+        "rsa-sha2-256"
+    );
+    assert_eq!(
+        describe_rsa_algorithm(RsaHostKeyAlgorithm::Sha512),
+        "rsa-sha2-512"
+    );
+    #[cfg(feature = "legacy-algorithms")]
+    assert_eq!(
+        describe_rsa_algorithm(RsaHostKeyAlgorithm::LegacySha1),
+        "ssh-rsa"
+    );
+    assert_eq!(describe_compression(CompressionAlgorithm::None), "none");
+    #[cfg(feature = "compression")]
+    assert_eq!(
+        describe_compression(CompressionAlgorithm::Zlib),
+        "zlib@openssh.com"
+    );
+    #[cfg(feature = "compression")]
+    assert_eq!(
+        describe_compression(CompressionAlgorithm::ImmediateZlib),
+        "zlib"
+    );
+    #[cfg(feature = "mldsa")]
+    assert_eq!(
+        describe_mldsa_algorithm(neotales_ssh::mldsa_hostkey::Algorithm::MlDsa65),
+        "ssh-mldsa-65"
+    );
+    #[cfg(feature = "mldsa")]
+    assert_eq!(
+        describe_composite_algorithm(
+            neotales_ssh::composite_hostkey::CompositeAlgorithm::MlDsa44Ed25519
+        ),
+        "ssh-mldsa44-ed25519"
+    );
+
     // The typed channel-transport error distinguishes retryable would-block
     // from a dead transport, and converts from the transport errors.
     assert!(ChannelTransportError::would_block().is_would_block());
@@ -335,6 +424,12 @@ fn public_api_surface_is_nameable_from_an_external_crate() {
             .is_would_block()
     );
     assert!(boxed.read_channel_payload().unwrap_err().is_would_block());
+    assert!(
+        boxed
+            .read_channel_payload_step()
+            .unwrap_err()
+            .is_would_block()
+    );
 
     // The convenience-client value types are constructible from outside.
     let output = ExecOutput {

@@ -1273,6 +1273,10 @@ where
             .first_kex_packet_follows;
         if guessed && !self.client_guess_is_correct {
             self.discard_optimistic_guess()?;
+            // The wrong guess has been consumed. Clear the flag before
+            // reading the real KEX init so a `WouldBlock` on that read does
+            // not make the next `advance` discard a second packet.
+            self.client_guess_is_correct = true;
         }
         let payload = self.read_handshake_packet()?;
         if payload.first() != Some(&SSH_MSG_KEX_ECDH_INIT) {
@@ -2223,6 +2227,27 @@ where
         self.read_dispatch_payload(self.authenticated)
     }
 
+    /// Reads at most one packet through the dispatch boundary, for a caller
+    /// that multiplexes this transport with other I/O sources.
+    ///
+    /// A retained inbound payload is delivered without touching the stream,
+    /// or exactly one packet is read from it. A packet the transport handles
+    /// itself — a discarded wrong-guess packet, a `SSH_MSG_PING` outside a
+    /// rekey (answered with its PONG before returning), a transport-generic
+    /// packet or ping dropped inside a rekey, or one rekey step — is
+    /// consumed and reported as `Ok(None)` instead of looping into a second
+    /// read. While a rekey is active, one call therefore consumes at most
+    /// one rekey packet; call again to continue the exchange. Any other
+    /// packet, including a keepalive PONG, which this transport surfaces to
+    /// its caller, is returned as `Ok(Some(payload))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::read_payload`].
+    pub fn read_payload_step(&mut self) -> Result<Option<Vec<u8>>, ServerTransportError> {
+        self.read_dispatch_inner(self.authenticated, true)
+    }
+
     /// Writes one nonempty protected packet for the server-side protocol.
     ///
     /// Application packets are refused while a rekey is active, as RFC 4253
@@ -2592,12 +2617,26 @@ where
         &mut self,
         allow_application: bool,
     ) -> Result<Vec<u8>, ServerTransportError> {
+        match self.read_dispatch_inner(allow_application, false)? {
+            Some(payload) => Ok(payload),
+            // The looping form never returns `None`; this only keeps the
+            // shared core total.
+            None => Err(TransportError::InvalidMessage.into()),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn read_dispatch_inner(
+        &mut self,
+        allow_application: bool,
+        single_packet: bool,
+    ) -> Result<Option<Vec<u8>>, ServerTransportError> {
         if !self.established {
             return Err(ServerTransportError::NotEstablished);
         }
         loop {
             if let Some(result) = self.take_retained_inbound_payload(allow_application) {
-                return result;
+                return result.map(Some);
             }
             // A queued transport PONG is flushed by the first read after the ping
             // that queued it. An active rekey cannot coexist with one:
@@ -2617,7 +2656,12 @@ where
             }
             if self.rekey.is_some() {
                 match self.resume_pending_rekey_write() {
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        if single_packet {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
                     Ok(false) => {}
                     Err(error) if is_would_block_error(&error) => return Err(error),
                     Err(error) => return Err(self.fail_rekey_closed(error)),
@@ -2654,6 +2698,9 @@ where
             // any type-based branch, keeps generic, extension and method
             // messages from bypassing that obligation.
             if self.discard_wrong_guess_packet(message_type)? {
+                if single_packet {
+                    return Ok(None);
+                }
                 continue;
             }
             if self.rekey.is_none() && message_type == neotales_ssh::keepalive::SSH_MSG_PING {
@@ -2674,6 +2721,13 @@ where
                             .map_err(TransportError::from)?,
                     );
                 }
+                if single_packet {
+                    // Answer the ping now and stop: looping would consume a
+                    // second packet in the same step. A write failure leaves
+                    // the reply queued for the next call.
+                    self.flush_pending_transport_reply()?;
+                    return Ok(None);
+                }
                 continue;
             }
             // A PONG is transport-level traffic with no protocol state effect.
@@ -2682,13 +2736,16 @@ where
             // in-flight window, and while an exchange is open, which is also
             // how OpenSSH's implicit handler treats it at any point of a KEX.
             if message_type == neotales_ssh::keepalive::SSH_MSG_PONG {
-                return self.accept_pong(payload);
+                return self.accept_pong(payload).map(Some);
             }
             if message_type == SSH_MSG_KEXINIT {
                 match self.accept_rekey_kexinit(&payload) {
                     Ok(()) => {}
                     Err(error) if is_would_block_error(&error) => return Err(error),
                     Err(error) => return Err(self.fail_rekey_closed(error)),
+                }
+                if single_packet {
+                    return Ok(None);
                 }
                 continue;
             }
@@ -2697,6 +2754,9 @@ where
                     Ok(()) => {}
                     Err(error) if is_would_block_error(&error) => return Err(error),
                     Err(error) => return Err(self.fail_rekey_closed(error)),
+                }
+                if single_packet {
+                    return Ok(None);
                 }
                 continue;
             }
@@ -2711,7 +2771,7 @@ where
                 return Err(ServerTransportError::UnauthenticatedMessage);
             }
             self.sequence.commit_inbound()?;
-            return Ok(payload);
+            return Ok(Some(payload));
         }
     }
 

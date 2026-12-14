@@ -929,6 +929,53 @@ fn client_initiated_rekey_retains_in_flight_server_application_data()
     Ok(())
 }
 
+/// The owned-read path must drain the packets retained during a
+/// client-initiated rekey before reading fresh stream bytes, in arrival
+/// order, exactly as `read_payload` does.
+#[test]
+fn owned_read_delivers_rekey_in_flight_packets_before_fresh_stream_packets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (peer, stream) = Peer::new()?;
+    let expected_key = *peer.borrow().signer.public_key();
+    let config = ClientConfig::with_kexinit(proposal([0x11; 16], false));
+    let mut transport = config.connect(stream, |key| {
+        assert_eq!(key, &expected_key);
+        Ok::<(), Infallible>(())
+    })?;
+    peer.borrow_mut().drive();
+
+    let in_flight = vec![vec![80, b'a', 1], vec![81, b'b', 2], vec![90, b'c', 3]];
+    peer.borrow_mut().in_flight_before_rekey_kexinit = in_flight.clone();
+
+    transport.rekey()?;
+    assert!(transport.is_established());
+    assert!(transport.rekey_complete());
+    assert!(!transport.rekey_active());
+    // The rekey harness has no userauth phase; owned reads require the
+    // transport's authenticated flag.
+    transport.authenticated = true;
+
+    // A newer packet is already on the stream; the owned read must still
+    // deliver the retained packets first.
+    peer.borrow_mut().send_application(PEER_PAYLOAD)?;
+
+    let owner = transport.start_owned_packet(b"\x5eowned")?;
+    for payload in &in_flight {
+        assert!(matches!(
+            transport.read_while_owned(&owner)?,
+            OwnedInbound::Payload(received) if received == *payload
+        ));
+    }
+    // Only once the retained queue is empty does the owned read take the
+    // fresh stream packet.
+    assert!(matches!(
+        transport.read_while_owned(&owner)?,
+        OwnedInbound::Payload(received) if received == PEER_PAYLOAD
+    ));
+    transport.drive_owned_packet(&owner)?;
+    Ok(())
+}
+
 #[test]
 fn client_partial_protected_write_resumes_the_same_packet() -> Result<(), Box<dyn std::error::Error>>
 {

@@ -50,6 +50,7 @@ pub const RSA_SHA512: &str = SSH_RSA_SHA2_512;
 
 /// The RSA host-key signature hash selected by a signer or verifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RsaHostKeyAlgorithm {
     /// Deprecated RSA PKCS#1 v1.5 with SHA-1; explicit legacy use only.
     /// Not parsed by `from_name` and never included in `supported`.

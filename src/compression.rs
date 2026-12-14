@@ -60,6 +60,7 @@ impl std::error::Error for CompressionError {}
 
 /// The internal packet compression mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CompressionAlgorithm {
     /// No compression.
     None,

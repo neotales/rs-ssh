@@ -1095,9 +1095,10 @@ impl PacketProtector {
                 CompressionAlgorithm::None
             };
         #[cfg(feature = "compression")]
-        let (payload, padding) = match selected {
-            CompressionAlgorithm::None => (self.stage_seal_input(payload), padding.to_vec()),
-            CompressionAlgorithm::Zlib | CompressionAlgorithm::ImmediateZlib => {
+        let (payload, padding) = if selected == CompressionAlgorithm::None {
+            (self.stage_seal_input(payload), padding.to_vec())
+        } else {
+            {
                 let mut compressed = self
                     .compressor
                     .get_or_insert_with(CompressionStream::default)

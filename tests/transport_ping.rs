@@ -1,5 +1,6 @@
 //! OpenSSH transport ping is separate from named connection global requests.
-use neotales_ssh::{ClientConfig, Reader, ServerConfig};
+use neotales_ssh::channel::{ChannelConnection, ChannelDispatch, ChannelEvent};
+use neotales_ssh::{ClientConfig, Reader, ServerConfig, Writer};
 use neotales_ssh::{
     hostkey::Ed25519Signer,
     keepalive::{GlobalRequest, TransportPing},
@@ -528,5 +529,156 @@ fn legacy_read_drains_all_owned_pongs_before_data_or_a_later_ping()
     assert_eq!(client.outbound_sequence(), outbound + 4);
     client.write_payload(&[5])?;
     peer.join().map_err(|_| "peer panicked")??;
+    Ok(())
+}
+
+/// `dispatch_step` over a real client transport consumes exactly one packet
+/// when that packet is a transport ping: it answers the PONG, reports
+/// `NoEvent`, and leaves the packet behind the ping untouched.
+#[test]
+fn dispatch_step_answers_ping_and_consumes_exactly_one_packet()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        let (stream, _) = listener.accept().map_err(|e| e.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        let mut server = ServerConfig::new(Ed25519Signer::from_seed(&mut [8; 32]))
+            .accept(stream)
+            .map_err(|e| e.to_string())?;
+        let policy = neotales_ssh::ServerAuthPolicy::new(4)
+            .and_then(|policy| {
+                policy.with_authorized_key(
+                    &Ed25519Signer::from_seed(&mut [49; 32])
+                        .public_key_blob()
+                        .expect("synthetic public key"),
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        neotales_ssh::authenticate_server(&mut server, &policy).map_err(|e| e.to_string())?;
+        let open = server.read_payload().map_err(|e| e.to_string())?;
+        assert_eq!(open.first(), Some(&90), "expected the channel open");
+        server.send_ping(b"step").map_err(|e| e.to_string())?;
+        let mut confirmation = Writer::new();
+        confirmation.write_byte(91);
+        confirmation.write_uint32(0);
+        confirmation.write_uint32(7);
+        confirmation.write_uint32(65_536);
+        confirmation.write_uint32(32_768);
+        server
+            .write_payload(&confirmation.into_bytes())
+            .map_err(|e| e.to_string())?;
+        // The step surfaces the PONG the client wrote for the ping.
+        let pong = server
+            .read_payload_step()
+            .map_err(|e| e.to_string())?
+            .ok_or("expected the pong payload")?;
+        assert_eq!(
+            TransportPing::decode(&pong).map_err(|e| e.to_string())?,
+            TransportPing::Pong(b"step".to_vec())
+        );
+        let data = server.read_payload().map_err(|e| e.to_string())?;
+        assert_eq!(data.first(), Some(&94), "expected channel data");
+        Ok(())
+    });
+    let stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut client = ClientConfig::new().connect(stream, |_| Ok::<(), ()>(()))?;
+    neotales_ssh::authenticate_client(
+        &mut client,
+        "user",
+        &[neotales_ssh::ClientAuthMethod::public_key(
+            neotales_ssh::auth::PublicKeySigner::ed25519(Ed25519Signer::from_seed(&mut [49; 32])),
+        )],
+        4,
+    )?;
+    let mut connection = ChannelConnection::new(client);
+    connection.open_channel(0, b"session", &[])?;
+    let inbound_before = connection.transport().inbound_sequence();
+    let outbound_before = connection.transport().outbound_sequence();
+    assert_eq!(connection.dispatch_step()?, ChannelDispatch::NoEvent);
+    // Exactly one inbound packet (the ping) was consumed and exactly one
+    // outbound packet (its PONG) was written; the confirmation behind the
+    // ping was not touched.
+    assert_eq!(
+        connection.transport().inbound_sequence(),
+        inbound_before + 1
+    );
+    assert_eq!(
+        connection.transport().outbound_sequence(),
+        outbound_before + 1
+    );
+    match connection.dispatch_step()? {
+        ChannelDispatch::Event(ChannelEvent::Opened(0)) => {}
+        other => return Err(format!("expected the channel confirmation, got {other:?}").into()),
+    }
+    assert_eq!(
+        connection.transport().inbound_sequence(),
+        inbound_before + 2
+    );
+    connection.write_data(0, b"hello")?;
+    server.join().map_err(|_| "server panicked")??;
+    Ok(())
+}
+
+/// `ServerTransport::read_payload_step` answers a ping in one step without
+/// consuming the packet behind it.
+#[test]
+fn server_read_payload_step_answers_ping_without_consuming_next_packet()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        let (stream, _) = listener.accept().map_err(|e| e.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        let mut server = ServerConfig::new(Ed25519Signer::from_seed(&mut [8; 32]))
+            .accept(stream)
+            .map_err(|e| e.to_string())?;
+        let policy = neotales_ssh::ServerAuthPolicy::new(4)
+            .and_then(|policy| {
+                policy.with_authorized_key(
+                    &Ed25519Signer::from_seed(&mut [49; 32])
+                        .public_key_blob()
+                        .expect("synthetic public key"),
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        neotales_ssh::authenticate_server(&mut server, &policy).map_err(|e| e.to_string())?;
+        let inbound_before = server.inbound_sequence();
+        assert_eq!(
+            server.read_payload_step().map_err(|e| e.to_string())?,
+            None,
+            "the ping step is handled internally"
+        );
+        assert_eq!(server.inbound_sequence(), inbound_before + 1);
+        assert_eq!(
+            server.read_payload_step().map_err(|e| e.to_string())?,
+            Some(vec![94, 9])
+        );
+        assert_eq!(server.inbound_sequence(), inbound_before + 2);
+        Ok(())
+    });
+    let stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut client = ClientConfig::new().connect(stream, |_| Ok::<(), ()>(()))?;
+    neotales_ssh::authenticate_client(
+        &mut client,
+        "user",
+        &[neotales_ssh::ClientAuthMethod::public_key(
+            neotales_ssh::auth::PublicKeySigner::ed25519(Ed25519Signer::from_seed(&mut [49; 32])),
+        )],
+        4,
+    )?;
+    client.send_ping(b"step2")?;
+    client.write_payload(&[94, 9])?;
+    assert_eq!(
+        TransportPing::decode(&client.read_payload()?)?,
+        TransportPing::Pong(b"step2".to_vec())
+    );
+    server.join().map_err(|_| "server panicked")??;
     Ok(())
 }

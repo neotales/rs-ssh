@@ -415,13 +415,12 @@ fn private_tiny_reserved_eighth_can_release_or_convert_without_draining() {
 }
 
 #[cfg(feature = "legacy-algorithms")]
-#[test]
-fn cbc_eam_invalid_length_and_bad_mac_fail_identically_and_poison() {
+fn cbc_eam_packet_and_forged() -> (PacketSuite, Vec<u8>, Vec<u8>) {
     let suite = PacketSuite::new_with_legacy("aes128-cbc", Some("hmac-sha1"), true)
         .expect("CBC encrypt-and-MAC suite");
     let material = || PacketKeyMaterial::hmac(&[0x11; 16], &[0x22; 16], &[0x33; 20]);
     let mut sender = PacketProtector::new(suite, material()).expect("sender");
-    let mut receiver = PacketProtector::new(suite, material()).expect("receiver");
+    let receiver = PacketProtector::new(suite, material()).expect("receiver");
     let payload = b"cbc-oracle";
     let padding = random_padding(payload.len(), suite).expect("padding");
     let packet = sender.seal(0, payload, &padding).expect("seal");
@@ -442,7 +441,72 @@ fn cbc_eam_invalid_length_and_bad_mac_fail_identically_and_poison() {
         }
     }
     assert!(found, "expected to find an invalid-length first block");
+    (suite, packet, forged)
+}
 
+#[cfg(feature = "legacy-algorithms")]
+fn classify_transport_error(error: &TransportError) -> &'static str {
+    match error {
+        TransportError::Io(io) if io.kind() == io::ErrorKind::WouldBlock => "would-block",
+        TransportError::Io(_) => "io",
+        TransportError::Truncated => "truncated",
+        TransportError::PacketProtection(PacketProtectionError::AuthenticationFailed) => {
+            "auth-failed"
+        }
+        TransportError::InvalidMessage => "invalid-message",
+        _ => "other",
+    }
+}
+
+/// A reader that alternates one bounded chunk with a `WouldBlock`, so a
+/// resumable read must survive repeated mid-packet blocks.
+#[cfg(feature = "legacy-algorithms")]
+struct AlternatingWouldBlockReader {
+    data: Cursor<Vec<u8>>,
+    chunk: usize,
+    blocked: bool,
+}
+
+#[cfg(feature = "legacy-algorithms")]
+impl Read for AlternatingWouldBlockReader {
+    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        self.blocked = !self.blocked;
+        if self.blocked {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let count = target.len().min(self.chunk);
+        self.data.read(&mut target[..count])
+    }
+}
+
+#[cfg(feature = "legacy-algorithms")]
+fn drive_cbc_eam_read(
+    reader: &mut impl Read,
+    buffer: &mut ProtectedReadBuffer,
+    receiver: &mut PacketProtector,
+) -> (&'static str, usize) {
+    let mut blocks = 0_usize;
+    for _ in 0..1_000_000 {
+        match read_protected_packet_buffered(reader, buffer, receiver, 0) {
+            Ok(payload) => panic!("unexpected payload: {payload:?}"),
+            Err(error) if classify_transport_error(&error) == "would-block" => blocks += 1,
+            Err(error) => return (classify_transport_error(&error), blocks),
+        }
+    }
+    panic!("read did not finish within the bounded retries");
+}
+
+#[cfg(feature = "legacy-algorithms")]
+#[test]
+fn cbc_eam_invalid_length_and_bad_mac_fail_identically_and_poison() {
+    let (suite, packet, forged) = cbc_eam_packet_and_forged();
+    let material = || PacketKeyMaterial::hmac(&[0x11; 16], &[0x22; 16], &[0x33; 20]);
+    let mut receiver = PacketProtector::new(suite, material()).expect("receiver");
+
+    // A complete drain supplies the fixed target length, so the invalid
+    // length reaches the same authentication failure as a bad MAC.
+    let mut forged = forged;
+    forged.resize(cbc_eam_drain_bytes(suite), 0);
     let mut input = Cursor::new(forged);
     let mut buffer = ProtectedReadBuffer::default();
     let length_error = read_protected_packet_buffered(&mut input, &mut buffer, &mut receiver, 0)
@@ -472,6 +536,53 @@ fn cbc_eam_invalid_length_and_bad_mac_fail_identically_and_poison() {
         mac_error,
         TransportError::PacketProtection(PacketProtectionError::AuthenticationFailed)
     ));
+}
+
+/// An invalid CBC+EAM length and a valid-length bad MAC are
+/// indistinguishable under fragmented `WouldBlock` delivery and under a
+/// truncated short end of stream: both block resumably mid-packet, both
+/// truncate on premature EOF, and both end in the uniform authentication
+/// failure once their bytes are complete.
+#[cfg(feature = "legacy-algorithms")]
+#[test]
+fn cbc_eam_invalid_length_and_bad_mac_match_under_fragmentation_and_truncation() {
+    let (suite, packet, forged) = cbc_eam_packet_and_forged();
+    let material = || PacketKeyMaterial::hmac(&[0x11; 16], &[0x22; 16], &[0x33; 20]);
+    let mut bad_mac = packet.clone();
+    *bad_mac.last_mut().expect("tag") ^= 1;
+
+    // Fragmented delivery: both kinds block and resume, then fail alike.
+    let mut drained_forged = forged.clone();
+    drained_forged.resize(cbc_eam_drain_bytes(suite), 0);
+    for bytes in [drained_forged, bad_mac.clone()] {
+        let mut receiver = PacketProtector::new(suite, material()).expect("receiver");
+        let mut buffer = ProtectedReadBuffer::default();
+        let mut reader = AlternatingWouldBlockReader {
+            data: Cursor::new(bytes),
+            chunk: 64,
+            blocked: false,
+        };
+        let (kind, blocks) = drive_cbc_eam_read(&mut reader, &mut buffer, &mut receiver);
+        assert!(blocks > 0, "the read must block mid-packet at least once");
+        assert_eq!(kind, "auth-failed");
+    }
+
+    // Short end of stream: both kinds truncate, neither poisons, and a
+    // retry reports the same truncation.
+    let short_invalid = forged.clone();
+    let mut short_mac = bad_mac.clone();
+    short_mac.truncate(20);
+    for bytes in [short_invalid, short_mac] {
+        let mut receiver = PacketProtector::new(suite, material()).expect("receiver");
+        let mut buffer = ProtectedReadBuffer::default();
+        let mut input = Cursor::new(bytes);
+        let first = read_protected_packet_buffered(&mut input, &mut buffer, &mut receiver, 0)
+            .expect_err("truncated packet must fail");
+        assert_eq!(classify_transport_error(&first), "truncated");
+        let second = read_protected_packet_buffered(&mut input, &mut buffer, &mut receiver, 0)
+            .expect_err("retrying a truncated packet must fail the same way");
+        assert_eq!(classify_transport_error(&second), "truncated");
+    }
 }
 
 struct FlushGateWriter {

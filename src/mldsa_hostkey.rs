@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 /// Draft ML-DSA parameter set; never proposed by default.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Algorithm {
     /// ML-DSA-44: 1312-byte public key, 2420-byte signature.
     MlDsa44,

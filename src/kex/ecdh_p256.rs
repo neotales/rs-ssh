@@ -160,7 +160,9 @@ impl KeyExchange for EcdhP256 {
         if bool::from(shared.is_identity()) {
             return Err(KexError::NonContributorySecret);
         }
-        SharedSecret::from_raw(shared.x().as_slice())
+        let mut x = Zeroizing::new([0_u8; 32]);
+        x.copy_from_slice(shared.x().as_slice());
+        SharedSecret::from_raw(&*x)
     }
 }
 

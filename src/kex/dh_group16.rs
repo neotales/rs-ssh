@@ -248,10 +248,11 @@ impl DhGroup16 {
         &self,
         private: [u8; DH_GROUP16_PRIVATE_LENGTH],
     ) -> Result<EphemeralKey, KexError> {
+        let private = Zeroizing::new(private);
         validate_private_bytes(&private)?;
         Ok(EphemeralKey::from_material(
             KEX_DIFFIE_HELLMAN_GROUP16_SHA512,
-            Group16Private(private),
+            Group16Private(*private),
         ))
     }
 
@@ -281,10 +282,10 @@ impl DhGroup16 {
         if private.is_empty() || private.len() > DH_GROUP16_PRIVATE_LENGTH {
             return Err(KexError::InvalidPublicKey);
         }
-        let mut bytes = [0_u8; DH_GROUP16_PRIVATE_LENGTH];
+        let mut bytes = Zeroizing::new([0_u8; DH_GROUP16_PRIVATE_LENGTH]);
         let offset = DH_GROUP16_PRIVATE_LENGTH - private.len();
         bytes[offset..].copy_from_slice(private);
-        self.from_private_bytes(bytes)
+        self.from_private_bytes(*bytes)
     }
 
     /// Generates a fresh 512-bit private exponent.
@@ -298,13 +299,13 @@ impl DhGroup16 {
     /// source fails or produces an unusable value after the bounded retries.
     pub(crate) fn generate_private(&self) -> Result<EphemeralKey, KexError> {
         for _ in 0..MAX_PRIVATE_GENERATION_ATTEMPTS {
-            let mut bytes = [0_u8; DH_GROUP16_PRIVATE_LENGTH];
-            getrandom::fill(&mut bytes).map_err(|_error| KexError::EntropyFailure)?;
+            let mut bytes = Zeroizing::new([0_u8; DH_GROUP16_PRIVATE_LENGTH]);
+            getrandom::fill(&mut *bytes).map_err(|_error| KexError::EntropyFailure)?;
             bytes[0] |= PRIVATE_TOP_BIT;
             if validate_private_bytes(&bytes).is_ok() {
                 return Ok(EphemeralKey::from_material(
                     KEX_DIFFIE_HELLMAN_GROUP16_SHA512,
-                    Group16Private(bytes),
+                    Group16Private(*bytes),
                 ));
             }
         }
@@ -1257,9 +1258,11 @@ fn modpow_odd(
 
 fn validate_private_bytes(private: &[u8; DH_GROUP16_PRIVATE_LENGTH]) -> Result<(), KexError> {
     let prime = group16_prime()?;
-    let value = private_uint(private)?;
+    // `BoxedUint` implements `Zeroize` (crypto-bigint `zeroize` feature), so
+    // the heap copy of the private exponent is wiped on every exit path.
+    let value = Zeroizing::new(private_uint(private)?);
     let upper = &prime - one();
-    if value <= one() || value >= upper {
+    if *value <= one() || *value >= upper {
         return Err(KexError::InvalidPublicKey);
     }
     Ok(())

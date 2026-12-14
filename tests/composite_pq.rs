@@ -36,6 +36,7 @@ fn make_composite_signer(algorithm: CompositeAlgorithm, tag: u8) -> TestResult<C
                 &mut scalar,
             )?)
         }
+        _ => Err("unsupported composite algorithm".into()),
     }
 }
 

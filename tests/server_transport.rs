@@ -1987,6 +1987,104 @@ fn initial_wrong_guess_discards_exactly_one_packet_after_ignorable()
     Ok(())
 }
 
+/// One fragmented wrong-guess handshake: a wrong optimistic packet is
+/// discarded exactly once even though the read of the real KEX init that
+/// follows it blocks and resumes several times.
+fn wrong_guess_fragmented_case(
+    server_proposal: KexInit,
+    client_kexinit: &KexInit,
+    real_init: Vec<u8>,
+    seed: u8,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::new(signer(seed)).with_kexinit(server_proposal);
+    let mut input = b"SSH-2.0-neotales_ssh_0.1\r\n".to_vec();
+    for payload in [
+        client_kexinit.encode()?,
+        vec![2, 0, 0, 0, 0],
+        // The wrong optimistic packet: a method number but not a valid init.
+        vec![30, 1, 2, 3],
+        real_init,
+        vec![21],
+    ] {
+        input.extend_from_slice(&build_packet_default(&payload, |padding| {
+            padding.fill(0xa5);
+        })?);
+    }
+    let output = Rc::new(RefCell::new(Vec::new()));
+    let block_reads = Rc::new(Cell::new(false));
+    let block_writes = Rc::new(Cell::new(true));
+    let stream = FragmentingIo {
+        input: Cursor::new(input),
+        output,
+        block_reads: Rc::clone(&block_reads),
+        block_writes,
+        read_toggle: false,
+        write_toggle: false,
+    };
+    // `start` blocks only on the client identification; reads after it
+    // alternate one byte with `WouldBlock`, including between the discarded
+    // guess and the real init packet behind it.
+    let mut handshake = config.start(stream)?;
+    block_reads.set(true);
+    for _ in 0..100_000 {
+        if handshake.advance()? && handshake.is_complete() {
+            break;
+        }
+    }
+    assert!(handshake.is_complete());
+    let transport = handshake.into_transport()?;
+    assert!(transport.is_established());
+    // KEXINIT, IGNORE, the discarded guess, the real method and NEWKEYS:
+    // exactly one packet was discarded across every `WouldBlock` retry, and
+    // the real method packet was processed rather than discarded.
+    assert_eq!(transport.inbound_sequence(), 5);
+    Ok(())
+}
+
+#[test]
+fn wrong_guess_with_fragmented_would_block_reads_discards_exactly_one_packet()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Non-modern baseline path: curve25519-sha256.
+    {
+        let mut client_kexinit = proposal(CURVE25519_SHA256, AES128_CTR, HMAC_SHA2_256, false);
+        client_kexinit.kex_algorithms = vec![
+            "ecdh-sha2-nistp256".to_owned(),
+            CURVE25519_SHA256.to_owned(),
+        ];
+        client_kexinit.first_kex_packet_follows = true;
+        client_kexinit.cookie = [0x33; 16];
+        let mechanism = Curve25519::standard();
+        let ephemeral = mechanism.generate_ephemeral()?;
+        let real_init = mechanism.encode_init_message(&ephemeral)?;
+        wrong_guess_fragmented_case(
+            proposal(CURVE25519_SHA256, AES128_CTR, HMAC_SHA2_256, false),
+            &client_kexinit,
+            real_init,
+            21,
+        )?;
+    }
+    // Modern path: ecdh-sha2-nistp384.
+    {
+        const P384: &str = "ecdh-sha2-nistp384";
+        let server_proposal = proposal(P384, AES128_CTR, HMAC_SHA2_256, false);
+        let mut client_kexinit = proposal(P384, AES128_CTR, HMAC_SHA2_256, false);
+        client_kexinit.kex_algorithms = vec![CURVE25519_SHA256.to_owned(), P384.to_owned()];
+        client_kexinit.first_kex_packet_follows = true;
+        client_kexinit.cookie = [0x34; 16];
+        let context = kex::modern::Context::new(
+            "SSH-2.0-neotales_ssh_0.1",
+            "SSH-2.0-neotales_ssh_0.1",
+            &client_kexinit.encode()?,
+            &server_proposal.encode()?,
+            P384,
+        )?;
+        let client = kex::modern::Client::new(context)?;
+        let real_init = client.first()?;
+        wrong_guess_fragmented_case(server_proposal, &client_kexinit, real_init, 22)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn fragmented_would_block_reads_and_writes_preserve_every_byte()
 -> Result<(), Box<dyn std::error::Error>> {

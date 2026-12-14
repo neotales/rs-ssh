@@ -24,6 +24,7 @@ fn certificate(algorithm: Algorithm, mldsa_ca: bool) -> Result<Vec<u8>> {
         Algorithm::MlDsa44 => cert::SSH_MLDSA44_CERT_V01,
         Algorithm::MlDsa65 => cert::SSH_MLDSA65_CERT_V01,
         Algorithm::MlDsa87 => cert::SSH_MLDSA87_CERT_V01,
+        _ => unreachable!("unknown ML-DSA parameter set"),
     };
     let subject = signer(algorithm, 1).public_key().to_blob()?;
     let mut key = Reader::new(&subject);

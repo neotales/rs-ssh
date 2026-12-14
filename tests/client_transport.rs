@@ -258,6 +258,40 @@ fn bounded_identification_accepts_legal_banner_and_rejects_oversize_or_missing()
 }
 
 #[test]
+fn ssh_1_99_banner_with_lf_only_terminator_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
+    // RFC 4253 section 5.1 compatibility guidance: `SSH-1.99-` (protocol
+    // 2.0 with 1.x compatibility) may terminate its identification line
+    // with a bare LF instead of CRLF.
+    let mut compatible = Cursor::new(b"SSH-1.99-test\nrest".to_vec());
+    assert_eq!(
+        transport::read_peer_identification(&mut compatible)?,
+        "SSH-1.99-test"
+    );
+    assert_eq!(
+        compatible.position(),
+        u64::try_from(b"SSH-1.99-test\n".len())?
+    );
+
+    let mut with_pre_banner = Cursor::new(b"pre-banner\r\nSSH-1.99-test\n".to_vec());
+    assert_eq!(
+        transport::read_peer_identification(&mut with_pre_banner)?,
+        "SSH-1.99-test"
+    );
+
+    let mut compatible_crlf = Cursor::new(b"SSH-1.99-test\r\n".to_vec());
+    assert_eq!(
+        transport::read_peer_identification(&mut compatible_crlf)?,
+        "SSH-1.99-test"
+    );
+
+    // Strict `SSH-2.0-` keeps the CRLF requirement: a bare LF does not
+    // terminate the line, so the stream ends mid-line.
+    let mut strict = Cursor::new(b"SSH-2.0-test\n".to_vec());
+    assert!(transport::read_peer_identification(&mut strict).is_err());
+    Ok(())
+}
+
+#[test]
 fn overlong_identification_line_is_rejected_before_packet_io() {
     let (client, mut server, _queues) = duplex_pair();
     server

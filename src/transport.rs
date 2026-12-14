@@ -276,6 +276,15 @@ pub(crate) struct ProtectedReadBuffer {
     suite: Option<PacketSuite>,
     sequence: Option<u32>,
     poisoned: bool,
+    /// A CBC encrypt-and-MAC packet whose decrypted length was invalid is
+    /// being drained to a fixed target length (CVE-2008-5161 mitigation).
+    ///
+    /// The flag lives in the buffer, like `expected_length`, so a
+    /// `WouldBlock` mid-drain resumes the same drain on retry and a short end
+    /// of stream fails exactly as it does for a valid length. Once the fixed
+    /// target is filled the buffer is poisoned and the read fails with the
+    /// same authentication error a bad MAC produces.
+    draining_invalid_cbc_eam: bool,
 }
 
 /// A sealed protected packet retained while its stream write is incomplete.
@@ -548,6 +557,7 @@ impl ProtectedReadBuffer {
         self.expected_length = None;
         self.suite = None;
         self.sequence = None;
+        self.draining_invalid_cbc_eam = false;
     }
 
     /// Clears the buffered packet and makes every later read fail.
@@ -705,52 +715,52 @@ fn read_eam_packet_buffered(
                     .map_err(|_error| PacketProtectionError::LimitExceeded)?;
             validate_eam_packet_length(protector.suite(), packet_length)
         })();
-        #[cfg(feature = "legacy-algorithms")]
-        if expected.is_err() && protector.is_cbc_eam() {
-            // CVE-2008-5161: a CBC encrypt-and-MAC packet whose decrypted
-            // length is invalid must not fail faster than a bad MAC. Drain a
-            // bounded, length-independent amount, run the MAC, and return the
-            // same uniform error a MAC failure produces.
-            drain_invalid_cbc_eam_packet(stream, buffer, protector, sequence);
-            return Err(PacketProtectionError::AuthenticationFailed.into());
+        // CVE-2008-5161: a CBC encrypt-and-MAC packet whose decrypted length
+        // is invalid must not fail faster than a bad MAC, and must not fail
+        // differently under `WouldBlock` or a short end of stream either.
+        // Record the drain in the buffer and fall through to the exact same
+        // `fill_to` a valid length takes: `WouldBlock` and `Truncated` then
+        // mean the same thing for both, mid-drain state is resumable, and
+        // only a fully drained buffer reaches the uniform failure below.
+        #[allow(unused_variables)]
+        let invalid_cbc_eam = expected.is_err() && {
+            #[cfg(feature = "legacy-algorithms")]
+            {
+                protector.is_cbc_eam()
+            }
+            #[cfg(not(feature = "legacy-algorithms"))]
+            {
+                false
+            }
+        };
+        if invalid_cbc_eam {
+            buffer.draining_invalid_cbc_eam = true;
+            buffer.set_expected(cbc_eam_drain_bytes(protector.suite()))?;
+        } else {
+            buffer.set_expected_from(expected)?;
         }
-        buffer.set_expected_from(expected)?;
     }
     let expected_length = buffer
         .expected_length
         .ok_or(TransportError::InvalidMessage)?;
     buffer.fill_to(stream, expected_length)?;
+    if buffer.draining_invalid_cbc_eam {
+        #[cfg(feature = "legacy-algorithms")]
+        protector.absorb_invalid_cbc_eam(sequence, &buffer.bytes[..expected_length]);
+        buffer.poison();
+        return Err(PacketProtectionError::AuthenticationFailed.into());
+    }
     buffer.open_packet(protector, sequence)
 }
 
-/// Drains a bounded, length-independent amount and runs a dummy MAC.
+/// The fixed amount drained for an invalid-length CBC encrypt-and-MAC packet.
 ///
-/// This implements the OpenSSH mitigation for CVE-2008-5161. The amount read
-/// is fixed by [`MAX_PACKET_CONTENT`] rather than by the attacker-supplied
-/// decrypted length, and an end of stream simply shortens the drain instead of
-/// producing a distinct error.
-#[cfg(feature = "legacy-algorithms")]
-fn drain_invalid_cbc_eam_packet(
-    stream: &mut impl Read,
-    buffer: &mut ProtectedReadBuffer,
-    protector: &PacketProtector,
-    sequence: u32,
-) {
-    let buffered = buffer.filled.min(buffer.bytes.len());
-    let mut material = Vec::with_capacity(buffered.saturating_add(4096).min(MAX_PACKET_CONTENT));
-    material.extend_from_slice(&buffer.bytes[..buffered]);
-    let mut scratch = [0_u8; 4096];
-    while material.len() < MAX_PACKET_CONTENT {
-        let want = (MAX_PACKET_CONTENT - material.len()).min(scratch.len());
-        match stream.read(&mut scratch[..want]) {
-            Ok(0) => break,
-            Ok(count) => material.extend_from_slice(&scratch[..count]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
-        }
-    }
-    protector.absorb_invalid_cbc_eam(sequence, &material);
-    buffer.poison();
+/// This implements the OpenSSH mitigation for CVE-2008-5161. The amount is
+/// the largest wire length a valid packet of this suite can have,
+/// [`MAX_PACKET_CONTENT`] plus the length and padding fields plus the tag,
+/// and never depends on the attacker-supplied decrypted length.
+fn cbc_eam_drain_bytes(suite: PacketSuite) -> usize {
+    MAX_PACKET_CONTENT + 5 + tag_length(suite)
 }
 
 fn protected_packet_wire_length(
@@ -1518,6 +1528,13 @@ where
         if self.rekey_active() {
             return Err(TransportError::OwnedPacketState);
         }
+        // Retained in-flight packets were already opened, authenticated, and
+        // sequence-committed when they arrived before the peer's KEXINIT, so
+        // they are delivered in arrival order before any fresh stream read,
+        // exactly as `read_payload` delivers them.
+        if let Some(payload) = self.take_rekey_in_flight() {
+            return Ok(OwnedInbound::Payload(payload));
+        }
         // Continuation uses the original reservation, not a second slot.
         self.owned_read_reserved = true;
         let (payload, _sequence) = match self.read_protected_packet() {
@@ -1741,10 +1758,65 @@ where
     /// PONG is owed, drive it first; otherwise skip `drive_deferred_pong` and
     /// advance the retained proposal.
     pub fn read_payload(&mut self) -> Result<Vec<u8>, TransportError> {
+        match self.read_payload_inner(false)? {
+            Some(payload) => Ok(payload),
+            // The looping form never returns `None`; this only keeps the
+            // shared core total.
+            None => Err(TransportError::InvalidMessage),
+        }
+    }
+
+    /// Reads at most one SSH packet, for a caller that multiplexes this
+    /// transport with other I/O sources.
+    ///
+    /// One retained in-flight packet is popped without touching the stream,
+    /// or exactly one packet is read from it. A packet the transport handles
+    /// itself — a `SSH_MSG_PING` (answered with its PONG before returning),
+    /// an `SSH_MSG_EXT_INFO` in its window, or one step of a peer-initiated
+    /// rekey — is consumed and reported as `Ok(None)` instead of looping
+    /// into a second read. Any other authenticated payload is returned as
+    /// `Ok(Some(payload))` with its sequence number committed exactly once.
+    ///
+    /// While a rekey is active, one call advances that rekey by one bounded
+    /// step and returns `Ok(None)`; call again to continue it. Retained
+    /// in-flight packets are delivered, in arrival order, only once no
+    /// rekey is active.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::read_payload`], except that an
+    /// active rekey is advanced one step rather than refused while a step
+    /// can be taken.
+    pub fn read_payload_step(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+        self.read_payload_inner(true)
+    }
+
+    fn read_payload_inner(
+        &mut self,
+        single_packet: bool,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
         if self.owned_packet.is_some() {
             return Err(TransportError::OwnedPacketState);
         }
         if self.rekey_active() {
+            if !single_packet {
+                return Err(TransportError::RekeyInProgress);
+            }
+            // One bounded rekey step: writing any PONG deferred behind the
+            // owned packet that retained the peer proposal comes first, then
+            // exactly one rekey packet (or the retained-proposal start) is
+            // consumed. No application packet is read in this call.
+            while self.deferred_owned_pong {
+                self.drive_deferred_pong()?;
+            }
+            let progressed = if self.retained_peer_kexinit.is_some() {
+                self.advance_retained_peer_rekey()?
+            } else {
+                self.advance_rekey().map_err(TransportError::from)?
+            };
+            if progressed {
+                return Ok(None);
+            }
             return Err(TransportError::RekeyInProgress);
         }
         // The owned path can retain several replies. Never start a legacy
@@ -1754,7 +1826,7 @@ where
             self.drive_deferred_pong()?;
         }
         if let Some(payload) = self.take_rekey_in_flight() {
-            return Ok(payload);
+            return Ok(Some(payload));
         }
         loop {
             if let Some(reply) = self.pending_transport_reply.take()
@@ -1766,7 +1838,7 @@ where
                 return Err(error);
             }
             if let Some(payload) = self.take_rekey_in_flight() {
-                return Ok(payload);
+                return Ok(Some(payload));
             }
             let (payload, sequence) = self.read_protected_packet()?;
             if payload.first() == Some(&neotales_ssh::keepalive::SSH_MSG_PING) {
@@ -1782,6 +1854,21 @@ where
                     self.pending_transport_reply =
                         Some(neotales_ssh::keepalive::TransportPing::Pong(data).encode()?);
                 }
+                if single_packet {
+                    // Answer the ping now and stop: looping would consume a
+                    // second packet in the same step. On a write failure the
+                    // reply stays queued for the next call, which flushes it
+                    // before reading.
+                    if let Some(reply) = self.pending_transport_reply.take()
+                        && let Err(error) = self.write_payload(&reply)
+                    {
+                        if self.established {
+                            self.pending_transport_reply = Some(reply);
+                        }
+                        return Err(error);
+                    }
+                    return Ok(None);
+                }
                 continue;
             }
             if payload.first() == Some(&neotales_ssh::ext_info::SSH_MSG_EXT_INFO) {
@@ -1789,6 +1876,9 @@ where
                     return Err(self.fail_protected_write(error));
                 }
                 self.sequence.commit_inbound()?;
+                if single_packet {
+                    return Ok(None);
+                }
                 continue;
             }
             if payload.first() == Some(&crate::msg::kexinit::SSH_MSG_KEXINIT) {
@@ -1797,13 +1887,19 @@ where
                 // authentication boundary that is now behind us.
                 self.ext_info = ExtensionState::Complete;
                 self.dispatch_peer_rekey(&payload, sequence)?;
+                if single_packet {
+                    // The exchange is open; the next step advances it by one
+                    // packet. Reading the application packet behind the
+                    // exchange in this call would be a second read.
+                    return Ok(None);
+                }
                 while self.rekey.is_some() {
                     self.advance_rekey()?;
                 }
                 continue;
             }
             self.sequence.commit_inbound()?;
-            return Ok(payload);
+            return Ok(Some(payload));
         }
     }
 
@@ -2119,6 +2215,18 @@ pub(crate) fn write_identification(
     Ok(())
 }
 
+/// Validates one identification line with its terminator already stripped.
+fn accepted_version(version: &[u8]) -> Result<String, TransportError> {
+    let version = std::str::from_utf8(version)
+        .map_err(|_error| TransportError::Identification(IdentificationError::InvalidVersion))?;
+    if !version.is_ascii() || version.bytes().any(|byte| byte == 0) {
+        return Err(TransportError::Identification(
+            IdentificationError::InvalidVersion,
+        ));
+    }
+    Ok(version.to_owned())
+}
+
 pub(crate) fn read_peer_identification(stream: &mut impl Read) -> Result<String, TransportError> {
     let mut line = Vec::new();
     let mut pre_banner_bytes = 0_usize;
@@ -2148,7 +2256,10 @@ pub(crate) fn read_peer_identification(stream: &mut impl Read) -> Result<String,
             }
         }
 
-        if line.len() >= MAX_IDENTIFICATION_LINE - 2 && byte != b'\r' {
+        // RFC 4253 section 5.1 compatibility: an `SSH-1.99-` line may end
+        // with a bare LF. A strict `SSH-2.0-` line still requires CRLF.
+        let compatible_lf = byte == b'\n' && line.starts_with(COMPATIBLE_VERSION_PREFIX);
+        if line.len() >= MAX_IDENTIFICATION_LINE - 2 && byte != b'\r' && !compatible_lf {
             return Err(TransportError::Identification(
                 IdentificationError::LineTooLong,
             ));
@@ -2168,6 +2279,14 @@ pub(crate) fn read_peer_identification(stream: &mut impl Read) -> Result<String,
             }
         }
 
+        if byte == b'\n' && line.starts_with(COMPATIBLE_VERSION_PREFIX) {
+            let version =
+                line.get(..line.len().saturating_sub(1))
+                    .ok_or(TransportError::Identification(
+                        IdentificationError::InvalidVersion,
+                    ))?;
+            return accepted_version(version);
+        }
         if byte != b'\r' {
             if line.len() >= MAX_IDENTIFICATION_LINE {
                 return Err(TransportError::Identification(
@@ -2191,15 +2310,7 @@ pub(crate) fn read_peer_identification(stream: &mut impl Read) -> Result<String,
                     .ok_or(TransportError::Identification(
                         IdentificationError::InvalidVersion,
                     ))?;
-            let version = std::str::from_utf8(version).map_err(|_error| {
-                TransportError::Identification(IdentificationError::InvalidVersion)
-            })?;
-            if !version.is_ascii() || version.bytes().any(|byte| byte == 0) {
-                return Err(TransportError::Identification(
-                    IdentificationError::InvalidVersion,
-                ));
-            }
-            return Ok(version.to_owned());
+            return accepted_version(version);
         }
         if line.starts_with(SSH_LINE_PREFIX) {
             return Err(TransportError::Identification(

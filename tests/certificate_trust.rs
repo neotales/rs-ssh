@@ -1,8 +1,9 @@
 //! Connection-level certificate trust. Run: cargo test -p neotales-ssh.
 //! Certificates below are synthetic in-memory fixtures; no issuance API or disk.
 use neotales_ssh::{
-    ClientAuthMethod, ClientConfig, ServerAuthPolicy, ServerConfig, Writer, authenticate_client,
-    authenticate_server, hostkey::Ed25519Signer,
+    ClientAuthMethod, ClientConfig, KexInit, ServerAuthPolicy, ServerConfig, Writer,
+    authenticate_client, authenticate_server, build_packet_default, decode_packet_default,
+    hostkey::Ed25519Signer,
 };
 use neotales_ssh::{
     auth::PublicKeySigner,
@@ -10,7 +11,10 @@ use neotales_ssh::{
     known_hosts::{KnownHosts, encode_base64},
 };
 use std::{
+    cell::RefCell,
+    io::{self, Cursor, Read, Write},
     net::{TcpListener, TcpStream},
+    rc::Rc,
     time::Duration,
 };
 
@@ -190,5 +194,105 @@ fn user_certificate_requires_ca_principal_time_signature_and_application_policy(
             true
         )?);
     }
+    Ok(())
+}
+
+/// A stream that serves a fixed server greeting and records every byte the
+/// client writes, so the test can decode the client's first packet.
+struct CaptureIo {
+    input: Cursor<Vec<u8>>,
+    output: Rc<RefCell<Vec<u8>>>,
+}
+
+impl Read for CaptureIo {
+    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        self.input.read(target)
+    }
+}
+
+impl Write for CaptureIo {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.output.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `connect_with_known_hosts` must offer only the certificate host-key
+/// algorithms the active feature set can verify: the Ed25519 certificate
+/// always, and the ML-DSA composite certificates only with `mldsa`.
+#[test]
+fn known_hosts_proposal_advertises_only_supported_certificate_algorithms()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut input = b"SSH-2.0-test\r\n".to_vec();
+    input.extend_from_slice(&build_packet_default(
+        &KexInit::new([7; 16]).encode()?,
+        |padding| padding.fill(0xa5),
+    )?);
+    let output = Rc::new(RefCell::new(Vec::new()));
+    let stream = CaptureIo {
+        input: Cursor::new(input),
+        output: Rc::clone(&output),
+    };
+    // The greeting ends after the server KEXINIT, so the handshake fails
+    // when the client looks for the KEX reply. The proposal it already
+    // wrote is the value under test.
+    let result =
+        ClientConfig::new().connect_with_known_hosts(stream, &hosts(32)?, "peer.example", 22, 200);
+    assert!(result.is_err());
+
+    let captured = output.borrow();
+    let banner_end = captured
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or("client identification was not written")?
+        + 1;
+    let packet_length = u32::from_be_bytes(
+        captured[banner_end..banner_end + 4]
+            .try_into()
+            .map_err(|_error| "packet length")?,
+    );
+    let packet_end = banner_end
+        .checked_add(usize::try_from(packet_length)?)
+        .ok_or("packet length overflow")?
+        .checked_add(4)
+        .ok_or("packet length overflow")?;
+    let packet = decode_packet_default(&captured[banner_end..packet_end])?;
+    let proposal = KexInit::decode(&packet.payload)?;
+    let offered = &proposal.server_host_key_algorithms;
+    assert!(
+        offered
+            .iter()
+            .any(|name| name == neotales_ssh::cert::SSH_ED25519_CERT_V01),
+        "the Ed25519 certificate algorithm is always offered: {offered:?}"
+    );
+    #[cfg(feature = "mldsa")]
+    for name in [
+        neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT,
+        neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
+    ] {
+        assert!(
+            offered.iter().any(|entry| entry == name),
+            "{name} is offered with the mldsa feature: {offered:?}"
+        );
+    }
+    #[cfg(not(feature = "mldsa"))]
+    for name in [
+        neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT,
+        neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
+    ] {
+        assert!(
+            !offered.iter().any(|entry| entry == name),
+            "{name} must not be offered without the mldsa feature: {offered:?}"
+        );
+    }
+    #[cfg(not(feature = "mldsa"))]
+    assert!(
+        offered.iter().all(|name| !name.contains("mldsa")),
+        "no ML-DSA algorithm of any kind is offered without the feature: {offered:?}"
+    );
     Ok(())
 }
