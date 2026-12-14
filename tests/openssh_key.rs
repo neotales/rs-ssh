@@ -601,6 +601,149 @@ fn p384_and_p521_mismatched_public_point_is_rejected() -> Result<(), Box<dyn Err
     Ok(())
 }
 
+/// Builds a complete ECDSA public-key blob from its three string fields.
+fn ecdsa_blob(algorithm: &[u8], curve: &[u8], point: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut blob = Writer::new();
+    blob.write_string(algorithm)?;
+    blob.write_string(curve)?;
+    blob.write_string(point)?;
+    Ok(blob.into_bytes())
+}
+
+#[test]
+fn malformed_sec1_points_are_rejected_for_p384_and_p521() -> Result<(), Box<dyn Error>> {
+    // P-384: wrong tag, zero point, `0x04 || zeros` (not on the curve),
+    // and a truncated point must all be refused as an invalid public key,
+    // both directly and through the OpenSSH container parser.
+    let scalar384 = [0x2a_u8; 48];
+    let valid384 = EcdsaP384Signer::from_private_bytes(scalar384)?.public_key_blob()?;
+    let point384 = ecdsa_point(&valid384)?;
+    let mut wrong_tag384 = point384.clone();
+    wrong_tag384[0] = 0x02;
+    let mut off_curve384 = vec![0_u8; point384.len()];
+    off_curve384[0] = 0x04;
+    for malformed in [
+        wrong_tag384,
+        vec![0_u8; point384.len()],
+        off_curve384,
+        point384[..point384.len() - 1].to_vec(),
+        vec![0x04_u8, 1, 2],
+    ] {
+        let blob = ecdsa_blob(b"ecdsa-sha2-nistp384", b"nistp384", &malformed)?;
+        assert!(EcdsaP384PublicKey::from_blob(&blob).is_err());
+        let fixture = ecdsa_openssh_fixture(
+            b"ecdsa-sha2-nistp384",
+            b"nistp384",
+            &blob,
+            &malformed,
+            &scalar384,
+            false,
+        )?;
+        let mut passphrase = Vec::new();
+        assert_eq!(
+            parse_openssh_private_key(&fixture, &mut passphrase).err(),
+            Some(OpenSshKeyError::InvalidPublicKey)
+        );
+    }
+
+    // P-521: the same malformed SEC1 shapes, at the P-521 point length.
+    let mut scalar521 = [0_u8; 66];
+    scalar521[65] = 9;
+    let valid521 = EcdsaP521Signer::from_private_bytes(scalar521)?.public_key_blob()?;
+    let point521 = ecdsa_point(&valid521)?;
+    let mut wrong_tag521 = point521.clone();
+    wrong_tag521[0] = 0x03;
+    let mut off_curve521 = vec![0_u8; point521.len()];
+    off_curve521[0] = 0x04;
+    for malformed in [
+        wrong_tag521,
+        vec![0_u8; point521.len()],
+        off_curve521,
+        point521[..point521.len() - 1].to_vec(),
+        vec![0x04_u8, 1, 2],
+    ] {
+        let blob = ecdsa_blob(b"ecdsa-sha2-nistp521", b"nistp521", &malformed)?;
+        assert!(EcdsaP521PublicKey::from_blob(&blob).is_err());
+        let fixture = ecdsa_openssh_fixture(
+            b"ecdsa-sha2-nistp521",
+            b"nistp521",
+            &blob,
+            &malformed,
+            &scalar521,
+            false,
+        )?;
+        let mut passphrase = Vec::new();
+        assert_eq!(
+            parse_openssh_private_key(&fixture, &mut passphrase).err(),
+            Some(OpenSshKeyError::InvalidPublicKey)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn p384_and_p521_parsed_key_and_signer_debug_output_is_redacted() -> Result<(), Box<dyn Error>> {
+    // The parsed `EcdsaP384` variant prints only its key type and field
+    // lengths, never the secret scalar, public blob bytes, or comment.
+    let scalar384 = [0x2a_u8; 48];
+    let signer384 = EcdsaP384Signer::from_private_bytes(scalar384)?;
+    let blob384 = signer384.public_key_blob()?;
+    let fixture384 = ecdsa_openssh_fixture(
+        b"ecdsa-sha2-nistp384",
+        b"nistp384",
+        &blob384,
+        &ecdsa_point(&blob384)?,
+        &scalar384,
+        false,
+    )?;
+    let mut passphrase = Vec::new();
+    let parsed384 = parse_openssh_private_key(&fixture384, &mut passphrase)?;
+    let debug384 = format!("{parsed384:?}");
+    assert_eq!(
+        debug384,
+        format!(
+            "OpenSshPrivateKey {{ key_type: \"ecdsa-sha2-nistp384\", \
+             public_blob_len: {}, comment_len: {}, private_material: \"[redacted]\" }}",
+            parsed384.public_blob().len(),
+            parsed384.comment().len()
+        )
+    );
+    assert!(!debug384.contains("fixture-comment"));
+    assert!(!debug384.contains(&format!("{scalar384:?}")));
+    // The signer's own Debug likewise never contains the secret scalar.
+    assert!(!format!("{signer384:?}").contains(&format!("{scalar384:?}")));
+
+    // The parsed `EcdsaP521` variant follows the same redaction.
+    let mut scalar521 = [0_u8; 66];
+    scalar521[65] = 9;
+    let signer521 = EcdsaP521Signer::from_private_bytes(scalar521)?;
+    let blob521 = signer521.public_key_blob()?;
+    let fixture521 = ecdsa_openssh_fixture(
+        b"ecdsa-sha2-nistp521",
+        b"nistp521",
+        &blob521,
+        &ecdsa_point(&blob521)?,
+        &scalar521,
+        false,
+    )?;
+    let mut passphrase = Vec::new();
+    let parsed521 = parse_openssh_private_key(&fixture521, &mut passphrase)?;
+    let debug521 = format!("{parsed521:?}");
+    assert_eq!(
+        debug521,
+        format!(
+            "OpenSshPrivateKey {{ key_type: \"ecdsa-sha2-nistp521\", \
+             public_blob_len: {}, comment_len: {}, private_material: \"[redacted]\" }}",
+            parsed521.public_blob().len(),
+            parsed521.comment().len()
+        )
+    );
+    assert!(!debug521.contains("fixture-comment"));
+    assert!(!debug521.contains(&format!("{scalar521:?}")));
+    assert!(!format!("{signer521:?}").contains(&format!("{scalar521:?}")));
+    Ok(())
+}
+
 #[test]
 fn rsa_private_key_crt_components_are_fully_validated() -> Result<(), Box<dyn Error>> {
     use rsa::traits::PrivateKeyParts;

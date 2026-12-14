@@ -426,6 +426,62 @@ fn certificate_authority_lookup_prioritizes_revocation_and_ignores_plain_entries
 }
 
 #[test]
+fn has_certificate_authority_matches_host_and_port_only() -> Result<(), Box<dyn Error>> {
+    let authority = key_blob(0x1c)?;
+    let pin = key_blob(0x1d)?;
+    let hosts = KnownHosts::parse(&format!(
+        "@cert-authority ca.example {ALGORITHM} {auth}\n\
+         @cert-authority *.wild.example {ALGORITHM} {auth}\n\
+         @cert-authority !blocked.wild.example,*.wild.example {ALGORITHM} {auth}\n\
+         @cert-authority [ported.example]:2200 {ALGORITHM} {auth}\n\
+         pin.example {ALGORITHM} {pin}\n\
+         @revoked revoked.example {ALGORITHM} {auth}\n",
+        auth = encode_base64(&authority),
+        pin = encode_base64(&pin),
+    ))?;
+
+    // A matching CA entry counts regardless of the stored key blob, and
+    // plain/revoked lines never count.
+    assert!(hosts.has_certificate_authority("ca.example", 22));
+    assert!(hosts.has_certificate_authority("CA.EXAMPLE", 22));
+    assert!(!hosts.has_certificate_authority("pin.example", 22));
+    assert!(!hosts.has_certificate_authority("revoked.example", 22));
+
+    // Host patterns follow the same wildcard and negation rules as the
+    // other lookups: the negated line alone does not match its host, but a
+    // separate wildcard CA line still does.
+    assert!(hosts.has_certificate_authority("host.wild.example", 22));
+    assert!(hosts.has_certificate_authority("blocked.wild.example", 22));
+
+    // Port is part of the host token: bare names are port 22 only.
+    assert!(!hosts.has_certificate_authority("ca.example", 2200));
+    assert!(hosts.has_certificate_authority("ported.example", 2200));
+    assert!(!hosts.has_certificate_authority("ported.example", 22));
+
+    // Unknown and invalid targets report no CA rather than an error.
+    assert!(!hosts.has_certificate_authority("absent.example", 22));
+    assert!(!hosts.has_certificate_authority("", 22));
+    assert!(!hosts.has_certificate_authority("ca.example", 0));
+    assert!(!KnownHosts::default().has_certificate_authority("ca.example", 22));
+    Ok(())
+}
+
+#[cfg(feature = "hashed-known-hosts")]
+#[test]
+fn has_certificate_authority_matches_hashed_entries() -> Result<(), Box<dyn Error>> {
+    let authority = key_blob(0x1e)?;
+    let hashed = hash_host_token_with_salt(&try_host_token("hashed-ca.example", 22)?, &[0x5a; 20])?;
+    let hosts = KnownHosts::parse(&format!(
+        "@cert-authority {hashed} {ALGORITHM} {}\n",
+        encode_base64(&authority)
+    ))?;
+
+    assert!(hosts.has_certificate_authority("hashed-ca.example", 22));
+    assert!(!hosts.has_certificate_authority("other.example", 22));
+    Ok(())
+}
+
+#[test]
 fn parse_limits_fail_closed() -> Result<(), Box<dyn Error>> {
     let key = key_blob(0x15)?;
     let encoded = encode_base64(&key);

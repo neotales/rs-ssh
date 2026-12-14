@@ -71,9 +71,19 @@ algorithm-aware trust callback and `connect_with_known_hosts` for CA marker,
 principal, and time checks on host certificates. An unknown host key is
 refused by default. `connect_with_known_hosts` negotiates and verifies
 Ed25519, ECDSA P-256/P-384/P-521, RSA SHA-2, and (with `mldsa`) composite PQ
-host certificates. RSA certificate blobs always carry the key type
-`ssh-rsa-cert-v01@openssh.com` while the negotiated and signature algorithm
-is `rsa-sha2-512` or `rsa-sha2-256`; the 2048-bit RSA floor applies.
+host certificates, but it prepends the host-certificate negotiation names
+only when a `@cert-authority` entry in the `KnownHosts` matches the target
+host and port. A pin-only host therefore keeps the raw proposal untouched:
+a server offering both a raw key and its certificate negotiates the raw
+key and is checked against the raw pin.
+
+Three distinct RSA names must not be conflated. The host-certificate
+*negotiation* names are `rsa-sha2-512-cert-v01@openssh.com` and
+`rsa-sha2-256-cert-v01@openssh.com`; the certificate *blob* always carries
+the key type `ssh-rsa-cert-v01@openssh.com`; and the plain SHA-2
+*signature* names inside those certificates (and for raw RSA host keys)
+are `rsa-sha2-512` and `rsa-sha2-256`, without the `-cert-...` suffix. The
+2048-bit RSA floor applies to both raw and certificate RSA keys.
 
 ## Ciphers and MACs
 
@@ -195,6 +205,17 @@ NEOTALES_SSH_E2E=1 NEOTALES_SSH_E2E_REQUIRE_DOCKER=1 cargo +1.100.0 test -p neot
 # and on Unix ssh-agent and ssh-add).
 NEOTALES_SSH_E2E=1 cargo +1.100.0 test -p neotales-ssh --all-features -- --ignored
 ```
+
+The `native_openssh_mldsa44_ed25519_pq` lane is capability-gated on the
+installed client: `ssh-mldsa44-ed25519` only exists in OpenSSH 10.6 and
+later, so the lane checks `ssh -Q key`. When the installed `ssh` lists the
+name, the lane always runs in full. When it does not (for example stock
+Ubuntu `ubuntu-latest` CI with OpenSSH 10.2p1, run with
+`NEOTALES_SSH_E2E_REQUIRE_DOCKER=1`), the lane prints a skip diagnostic to
+stderr and passes, because that gate concerns Docker, not PQ capability.
+Set `NEOTALES_SSH_E2E_REQUIRE_PQ=1` to make a missing capability a hard
+failure instead; the error names the installed `ssh -V` version and
+requires OpenSSH >= 10.6.
 
 Results from that run:
 

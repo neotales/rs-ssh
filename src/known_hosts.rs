@@ -758,6 +758,30 @@ impl KnownHosts {
         self.check_host_token_certificate_authority(&host_token, ca_key_blob)
     }
 
+    /// Returns whether any `@cert-authority` entry matches `(host, port)`.
+    ///
+    /// This uses the same host-token formation and host-pattern matching as
+    /// [`Self::check_certificate_authority`], but it does not consult any key
+    /// blob: a matching CA line for any stored key counts. It is read-only and
+    /// says nothing about whether a particular certificate would verify. An
+    /// invalid host or port argument returns `false`.
+    ///
+    /// Callers use this to decide whether certificate negotiation is wanted
+    /// for a target at all: a pin-only host with no matching
+    /// `@cert-authority` entry must not be offered certificate algorithms,
+    /// or a server offering both a raw key and its certificate could
+    /// negotiate the certificate and fail against the raw pin.
+    #[must_use]
+    pub fn has_certificate_authority(&self, host: &str, port: u16) -> bool {
+        let Ok(host_token) = try_host_token(host, port) else {
+            return false;
+        };
+        self.entries.iter().any(|entry| {
+            entry.marker == Some(KnownHostsMarker::CertificateAuthority)
+                && entry.matches_host(&host_token)
+        })
+    }
+
     /// Checks an already formed host token against CA markers only.
     ///
     /// This is the internal form of [`Self::check_certificate_authority`].

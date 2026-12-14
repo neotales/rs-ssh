@@ -301,6 +301,41 @@ fn composite_pq_keys_sign_with_flag_zero() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Without the `mldsa` feature, composite PQ key types must be refused
+/// before any signing request leaves the client: the agent client's
+/// default flag selection reports `UnsupportedKey`, and `AgentKeySigner`
+/// construction reports `AuthError::InvalidKey`. No fallback name exists.
+#[cfg(not(feature = "mldsa"))]
+#[test]
+fn composite_pq_keys_are_unsupported_without_mldsa_feature() -> Result<(), Box<dyn Error>> {
+    for algorithm in [
+        b"ssh-mldsa44-ed25519".as_slice(),
+        b"ssh-mldsa87-p384".as_slice(),
+    ] {
+        let key = key_blob(algorithm, &[0x77; 8])?;
+        let signature_blob = [0x63, 0x6f, 0x6d, 0x70];
+        // `AgentClient::sign` refuses the key type without the feature.
+        let mut client = AgentClient::new(ScriptedAgent::new(sign_response(&signature_blob)?));
+        assert!(matches!(
+            client.sign(&key, b"composite-data"),
+            Err(AgentError::UnsupportedKey)
+        ));
+        let transport = client.into_inner();
+        assert_eq!(transport.output, []);
+        assert_eq!(transport.input.position(), 0);
+
+        // `AgentKeySigner::new` (the library's) refuses it as well.
+        let library_client = neotales_ssh::agent::AgentClient::new(ScriptedAgent::new(
+            sign_response(&signature_blob)?,
+        ));
+        assert!(matches!(
+            neotales_ssh::AgentKeySigner::new(library_client, &key),
+            Err(neotales_ssh::auth::AuthError::InvalidKey)
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn socket_path_uses_the_last_explicit_auth_sock_and_ignores_the_process() {
     let environment = [

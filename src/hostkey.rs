@@ -33,9 +33,15 @@ pub enum HostPublicKey {
     Mldsa(neotales_ssh::mldsa_hostkey::MldsaPublicKey),
     /// Callback-verified OpenSSH security-key blob; no hardware provenance claim.
     SecurityKey(Vec<u8>),
-    /// Structurally parsed Ed25519 certificate with verified proof of subject
-    /// possession. CA/principal/time trust still belongs to the callback;
-    /// prefer `ClientConfig::connect_with_known_hosts` for certificate trust.
+    /// Structurally parsed host certificate with verified proof of subject
+    /// possession, for any supported host-certificate family: Ed25519,
+    /// ECDSA P-256/P-384/P-521, RSA SHA-2 (blob algorithm
+    /// `ssh-rsa-cert-v01@openssh.com`, negotiated as
+    /// `rsa-sha2-512-cert-v01@openssh.com` or
+    /// `rsa-sha2-256-cert-v01@openssh.com`), and, with the `mldsa` feature,
+    /// composite ML-DSA certificates. CA/principal/time trust still belongs
+    /// to the callback; prefer `ClientConfig::connect_with_known_hosts` for
+    /// certificate trust.
     Certificate(Vec<u8>),
     /// Ed25519 host key.
     Ed25519(Ed25519PublicKey),
@@ -638,7 +644,9 @@ pub enum HostKeyError {
     TrailingData,
     /// A public key was invalid for its selected algorithm.
     InvalidPublicKey,
-    /// A 64-byte signature was malformed or did not authenticate the exchange hash.
+    /// A host-key signature (Ed25519, ECDSA, RSA SHA-2, or, with `mldsa`,
+    /// ML-DSA/composite) was malformed or did not authenticate the exchange
+    /// hash.
     InvalidSignature,
     /// The local host-key signing operation failed.
     SigningFailed,
@@ -656,7 +664,7 @@ impl fmt::Display for HostKeyError {
             Self::InvalidFieldLength => "SSH host-key field has an invalid length",
             Self::TrailingData => "SSH host-key blob contains trailing data",
             Self::InvalidPublicKey => "SSH host public key is invalid",
-            Self::InvalidSignature => "SSH Ed25519 signature is invalid",
+            Self::InvalidSignature => "SSH host-key signature is invalid",
             Self::SigningFailed => "SSH host-key signing failed",
             Self::TrustRejected => "SSH host key was rejected by application trust policy",
             Self::VerifierPanicked => "SSH host-key trust callback panicked",

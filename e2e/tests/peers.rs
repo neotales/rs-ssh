@@ -42,6 +42,36 @@ fn peer_required() -> bool {
     std::env::var("NEOTALES_SSH_E2E_REQUIRE_DOCKER").as_deref() == Ok("1")
 }
 
+/// The ML-DSA PQ lane is mandatory only under this separate gate. Stock
+/// Ubuntu CI (`NEOTALES_SSH_E2E_REQUIRE_DOCKER=1`, OpenSSH 10.2p1) cannot
+/// run it, so that gate alone must not fail the lane; a runner with
+/// OpenSSH >= 10.6 opts in with `NEOTALES_SSH_E2E_REQUIRE_PQ=1`.
+fn pq_required() -> bool {
+    std::env::var("NEOTALES_SSH_E2E_REQUIRE_PQ").as_deref() == Ok("1")
+}
+
+/// Returns the installed `ssh -V` version text for diagnostics. OpenSSH
+/// prints it to stderr and exits non-successfully, so both streams are
+/// consulted and a failed invocation degrades to `"unknown"`.
+fn ssh_version(ssh: &std::path::Path) -> String {
+    match Command::new(ssh).arg("-V").output() {
+        Ok(output) => {
+            let version = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if version.is_empty() {
+                let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                if version.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    version
+                }
+            } else {
+                version
+            }
+        }
+        Err(_) => "unknown".to_owned(),
+    }
+}
+
 fn docker_available() -> bool {
     Command::new("docker")
         .arg("info")
@@ -1100,10 +1130,26 @@ fn native_openssh_mldsa44_ed25519_pq() -> Result<(), Error> {
         .lines()
         .any(|line| line == "ssh-mldsa44-ed25519")
     {
-        if peer_required() {
-            return Err("system ssh does not list ssh-mldsa44-ed25519 in `ssh -Q key`".into());
+        // Capability gate, compatible with stock Ubuntu CI: OpenSSH before
+        // 10.6 (e.g. Ubuntu's 10.2p1) does not list the composite name at
+        // all, so `NEOTALES_SSH_E2E_REQUIRE_DOCKER=1` alone must not fail
+        // this lane there. When the installed ssh does list the name the
+        // full test below always runs strictly. Only the explicit PQ gate
+        // turns a missing capability into a failure.
+        if pq_required() {
+            return Err(format!(
+                "installed OpenSSH ({}) does not list ssh-mldsa44-ed25519 in `ssh -Q key`; \
+                 NEOTALES_SSH_E2E_REQUIRE_PQ=1 requires OpenSSH >= 10.6 \
+                 to run native_openssh_mldsa44_ed25519_pq",
+                ssh_version(&ssh)
+            )
+            .into());
         }
-        eprintln!("skipping ML-DSA peer: ssh -Q key does not list ssh-mldsa44-ed25519");
+        eprintln!(
+            "skipping native_openssh_mldsa44_ed25519_pq: installed OpenSSH does not list \
+             ssh-mldsa44-ed25519 (requires OpenSSH >= 10.6; set \
+             NEOTALES_SSH_E2E_REQUIRE_PQ=1 to fail instead)"
+        );
         return Ok(());
     }
     let directory = tempfile::tempdir()?;

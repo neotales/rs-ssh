@@ -221,13 +221,11 @@ impl Write for CaptureIo {
     }
 }
 
-/// `connect_with_known_hosts` must offer only the certificate host-key
-/// algorithms the active feature set can verify: the composite PQ
-/// certificates only with `mldsa`, then Ed25519, ECDSA, and RSA SHA-2
-/// certificates, ahead of the default raw-key proposal.
-#[test]
-fn known_hosts_proposal_advertises_only_supported_certificate_algorithms()
--> Result<(), Box<dyn std::error::Error>> {
+/// Captures the client host-key proposal `connect_with_known_hosts` writes
+/// before the (scripted, reply-less) server KEXINIT exchange fails.
+fn captured_host_key_algorithms(
+    known_hosts: &KnownHosts,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut input = b"SSH-2.0-test\r\n".to_vec();
     input.extend_from_slice(&build_packet_default(
         &KexInit::new([7; 16]).encode()?,
@@ -242,7 +240,7 @@ fn known_hosts_proposal_advertises_only_supported_certificate_algorithms()
     // when the client looks for the KEX reply. The proposal it already
     // wrote is the value under test.
     let result =
-        ClientConfig::new().connect_with_known_hosts(stream, &hosts(32)?, "peer.example", 22, 200);
+        ClientConfig::new().connect_with_known_hosts(stream, known_hosts, "peer.example", 22, 200);
     assert!(result.is_err());
 
     let captured = output.borrow();
@@ -263,13 +261,24 @@ fn known_hosts_proposal_advertises_only_supported_certificate_algorithms()
         .ok_or("packet length overflow")?;
     let packet = decode_packet_default(&captured[banner_end..packet_end])?;
     let proposal = KexInit::decode(&packet.payload)?;
-    let offered = &proposal.server_host_key_algorithms;
-    // The complete expected proposal: every supported host-certificate name
-    // prepended in preference order (composite PQ certificates only with
-    // `mldsa`), followed by the default raw host-key proposal.
-    let mut expected: Vec<String> = Vec::new();
+    Ok(proposal.server_host_key_algorithms.clone())
+}
+
+/// Builds a pin-only `KnownHosts`: one plain raw-key line for
+/// `peer.example`, and deliberately no `@cert-authority` entry.
+fn raw_pin_hosts() -> Result<KnownHosts, Box<dyn std::error::Error>> {
+    Ok(KnownHosts::parse(&format!(
+        "peer.example ssh-ed25519 {}\n",
+        encode_base64(&signer(31).public_key_blob()?)
+    ))?)
+}
+
+/// Every host-certificate negotiation name the active feature set can
+/// verify, in the order `connect_with_known_hosts` prepends them.
+fn certificate_algorithms() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
     #[cfg(feature = "mldsa")]
-    expected.extend(
+    names.extend(
         [
             neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT,
             neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
@@ -277,7 +286,7 @@ fn known_hosts_proposal_advertises_only_supported_certificate_algorithms()
         .iter()
         .map(|name| (*name).to_owned()),
     );
-    expected.extend(
+    names.extend(
         [
             neotales_ssh::cert::SSH_ED25519_CERT_V01,
             neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01,
@@ -289,13 +298,19 @@ fn known_hosts_proposal_advertises_only_supported_certificate_algorithms()
         .iter()
         .map(|name| (*name).to_owned()),
     );
+    names
+}
+
+/// The default raw host-key proposal, in wire order.
+fn raw_host_key_algorithms() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
     #[cfg(feature = "mldsa")]
-    expected.extend(
+    names.extend(
         ["ssh-mldsa44-ed25519", "ssh-mldsa87-p384"]
             .iter()
             .map(|name| (*name).to_owned()),
     );
-    expected.extend(
+    names.extend(
         [
             "ssh-ed25519",
             "rsa-sha2-512",
@@ -307,11 +322,41 @@ fn known_hosts_proposal_advertises_only_supported_certificate_algorithms()
         .iter()
         .map(|name| (*name).to_owned()),
     );
-    assert_eq!(offered, &expected);
+    names
+}
+
+/// `connect_with_known_hosts` must prepend certificate host-key algorithms
+/// (the composite PQ certificates only with `mldsa`, then Ed25519, ECDSA,
+/// and RSA SHA-2 certificates) ahead of the default raw-key proposal only
+/// when a `@cert-authority` entry matches the target host/port. With only a
+/// raw pin it must prepend nothing, so a dual-offer server negotiates the
+/// raw key instead of a certificate the pin cannot verify.
+#[test]
+fn known_hosts_proposal_advertises_only_supported_certificate_algorithms()
+-> Result<(), Box<dyn std::error::Error>> {
+    // CA present for peer.example (`hosts` writes the `@cert-authority`
+    // line for peer.example): the full supported certificate list is
+    // prepended, ahead of the raw proposal.
+    let with_ca = captured_host_key_algorithms(&hosts(32)?)?;
+    let mut expected = certificate_algorithms();
+    expected.extend(raw_host_key_algorithms());
+    assert_eq!(with_ca, expected);
+
+    // Pin-only host: no `@cert-authority` matches, so no certificate name
+    // of any kind is prepended and the raw proposal goes out unchanged.
+    let pin_only = captured_host_key_algorithms(&raw_pin_hosts()?)?;
+    assert_eq!(pin_only, raw_host_key_algorithms());
+    for certificate_name in certificate_algorithms() {
+        assert!(
+            !pin_only.contains(&certificate_name),
+            "pin-only proposal must not offer {certificate_name}: {pin_only:?}"
+        );
+    }
     #[cfg(not(feature = "mldsa"))]
     assert!(
-        offered.iter().all(|name| !name.contains("mldsa")),
-        "no ML-DSA algorithm of any kind is offered without the feature: {offered:?}"
+        with_ca.iter().all(|name| !name.contains("mldsa"))
+            && pin_only.iter().all(|name| !name.contains("mldsa")),
+        "no ML-DSA algorithm of any kind is offered without the feature: {with_ca:?} {pin_only:?}"
     );
     Ok(())
 }
@@ -352,6 +397,133 @@ fn connect_with_config(
     drop(result);
     assert_eq!(server.join().map_err(|_| "server panicked")??, accepted);
     Ok(accepted)
+}
+
+/// The outcome of [`connect_via_known_hosts`]: whether the client
+/// accepted, and the presented host-key blob when it did.
+type HandshakeOutcome = Result<(bool, Option<Vec<u8>>), Box<dyn std::error::Error>>;
+
+/// Connects from `config` through `connect_with_known_hosts` with an
+/// explicit client config and trust store, returning whether the client
+/// accepted and, when it did, the exact host-key blob it was presented.
+/// The helper asserts the server thread agrees on the outcome.
+fn connect_via_known_hosts(
+    config: ServerConfig,
+    known_hosts: &KnownHosts,
+    client_config: &ClientConfig,
+) -> HandshakeOutcome {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || -> Result<bool, String> {
+        let (stream, _) = listener.accept().map_err(|error| error.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| error.to_string())?;
+        Ok(config.accept(stream).is_ok())
+    });
+    let stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let result =
+        client_config.connect_with_known_hosts(stream, known_hosts, "peer.example", 22, 200);
+    let accepted = result.is_ok();
+    let presented = match &result {
+        Ok(client) => Some(
+            client
+                .host_public_key()
+                .ok_or("missing host key")?
+                .to_blob()?,
+        ),
+        Err(_) => None,
+    };
+    drop(result);
+    assert_eq!(server.join().map_err(|_| "server panicked")??, accepted);
+    Ok((accepted, presented))
+}
+
+/// Builds a pin-only `KnownHosts` for `peer.example` holding `blob` under
+/// the given (blob) algorithm name.
+fn pin_hosts_for(algorithm: &str, blob: &[u8]) -> Result<KnownHosts, Box<dyn std::error::Error>> {
+    Ok(KnownHosts::parse(&format!(
+        "peer.example {algorithm} {}\n",
+        encode_base64(blob)
+    ))?)
+}
+
+/// A client proposal offering exactly one raw host-key algorithm. The
+/// dual-offer tests narrow to a single family this way so the server's
+/// always-present primary Ed25519 key cannot pre-empt the family under
+/// test; `connect_with_known_hosts` then prepends certificates only when
+/// a CA matches, which is the behaviour under test.
+fn client_config_for_host_algorithm(algorithm: &str) -> ClientConfig {
+    let mut kexinit = KexInit::client_defaults([0; 16]);
+    kexinit.server_host_key_algorithms = vec![algorithm.to_owned()];
+    ClientConfig::with_kexinit(kexinit)
+}
+
+/// Builds an ECDSA host certificate for `peer.example` (valid 100..300),
+/// signed by the Ed25519 CA `signer(32)`, from an ECDSA public blob.
+fn ecdsa_host_certificate(
+    certificate_algorithm: &str,
+    public_blob: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut subject = neotales_ssh::Reader::new(public_blob);
+    subject.read_string()?;
+    let curve = subject.read_string()?.to_vec();
+    let point = subject.read_string()?.to_vec();
+    assert!(subject.is_empty());
+    let mut writer = Writer::new();
+    writer.write_string(certificate_algorithm)?;
+    writer.write_string(&[1_u8; 32])?;
+    writer.write_string(&curve)?;
+    writer.write_string(&point)?;
+    writer.write_uint64(1);
+    writer.write_uint32(CertificateType::Host.as_u32());
+    writer.write_string("fixture")?;
+    writer.write_string(&principals_field("peer.example")?)?;
+    writer.write_uint64(100);
+    writer.write_uint64(300);
+    writer.write_string(b"")?;
+    writer.write_string(b"")?;
+    writer.write_string(b"")?;
+    writer.write_string(&signer(32).public_key_blob()?)?;
+    let signature = signer(32).sign_exchange_hash(writer.as_bytes())?;
+    writer.write_string(&signature)?;
+    Ok(writer.into_bytes())
+}
+
+fn rsa_positive_mpint(writer: &mut Writer, bytes: &[u8]) -> Result<(), neotales_ssh::Error> {
+    let mut encoded = Vec::new();
+    if bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
+        encoded.push(0);
+    }
+    encoded.extend_from_slice(bytes);
+    writer.write_mpint(&encoded)
+}
+
+/// Builds an RSA host certificate for `peer.example` (valid 100..300),
+/// signed by the Ed25519 CA `signer(32)`. The blob algorithm is always
+/// `ssh-rsa-cert-v01@openssh.com`; the SHA-2 variant is negotiated.
+fn rsa_host_certificate(key: &rsa::PrivateKey) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use rsa::traits::PublicKeyParts as _;
+
+    let mut writer = Writer::new();
+    writer.write_string(neotales_ssh::cert::SSH_RSA_CERT_V01)?;
+    writer.write_string(&[1_u8; 32])?;
+    rsa_positive_mpint(&mut writer, &key.e_bytes())?;
+    rsa_positive_mpint(&mut writer, &key.n_bytes())?;
+    writer.write_uint64(1);
+    writer.write_uint32(CertificateType::Host.as_u32());
+    writer.write_string("fixture")?;
+    writer.write_string(&principals_field("peer.example")?)?;
+    writer.write_uint64(100);
+    writer.write_uint64(300);
+    writer.write_string(b"")?;
+    writer.write_string(b"")?;
+    writer.write_string(b"")?;
+    writer.write_string(&signer(32).public_key_blob()?)?;
+    let signature = signer(32).sign_exchange_hash(writer.as_bytes())?;
+    writer.write_string(&signature)?;
+    Ok(writer.into_bytes())
 }
 
 fn principals_field(principal: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -472,5 +644,200 @@ fn rsa2048_host_certificate_handshake_verifies() -> Result<(), Box<dyn std::erro
         "peer.example",
         200
     )?);
+    Ok(())
+}
+
+#[test]
+fn p256_host_certificate_handshake_verifies() -> Result<(), Box<dyn std::error::Error>> {
+    use neotales_ssh::ecdsa_hostkey::EcdsaSigner;
+
+    let scalar = [0x22_u8; 32];
+    let public_blob = EcdsaSigner::from_private_bytes(scalar)?.public_key_blob()?;
+    let certificate = ecdsa_host_certificate(
+        neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP256_CERT_V01,
+        &public_blob,
+    )?;
+
+    let config = ServerConfig::new(signer(31))
+        .with_ecdsa_host_certificate(&certificate, EcdsaSigner::from_private_bytes(scalar)?)?;
+    assert!(connect_with_config(
+        config,
+        &certificate,
+        32,
+        "peer.example",
+        200
+    )?);
+    let config = ServerConfig::new(signer(31))
+        .with_ecdsa_host_certificate(&certificate, EcdsaSigner::from_private_bytes(scalar)?)?;
+    assert!(!connect_with_config(
+        config,
+        &certificate,
+        33,
+        "peer.example",
+        200
+    )?);
+    Ok(())
+}
+
+#[test]
+fn p521_host_certificate_handshake_verifies() -> Result<(), Box<dyn std::error::Error>> {
+    use neotales_ssh::ecdsa_hostkey::EcdsaP521Signer;
+
+    let mut scalar = [0_u8; 66];
+    scalar[64] = 1;
+    scalar[65] = 9;
+    let public_blob = EcdsaP521Signer::from_private_bytes(scalar)?.public_key_blob()?;
+    let certificate = ecdsa_host_certificate(
+        neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP521_CERT_V01,
+        &public_blob,
+    )?;
+
+    let config = ServerConfig::new(signer(31)).with_ecdsa_p521_host_certificate(
+        &certificate,
+        EcdsaP521Signer::from_private_bytes(scalar)?,
+    )?;
+    assert!(connect_with_config(
+        config,
+        &certificate,
+        32,
+        "peer.example",
+        200
+    )?);
+    let config = ServerConfig::new(signer(31)).with_ecdsa_p521_host_certificate(
+        &certificate,
+        EcdsaP521Signer::from_private_bytes(scalar)?,
+    )?;
+    assert!(!connect_with_config(
+        config,
+        &certificate,
+        33,
+        "peer.example",
+        200
+    )?);
+    Ok(())
+}
+
+/// Forces negotiation of `rsa-sha2-256-cert-v01@openssh.com` specifically
+/// (the default RSA certificate path negotiates the 512 variant first) by
+/// restricting the server proposal to that one certificate name. The
+/// signature must then be `rsa-sha2-256`, even though the certificate blob
+/// algorithm remains `ssh-rsa-cert-v01@openssh.com`.
+#[test]
+fn rsa_sha2_256_host_certificate_handshake_forced() -> Result<(), Box<dyn std::error::Error>> {
+    use neotales_ssh::rsa_hostkey::RsaHostSigner;
+
+    let key = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        2048,
+    )?;
+    let certificate = rsa_host_certificate(&key)?;
+    let mut server_kexinit = KexInit::server_defaults([0; 16]);
+    server_kexinit.server_host_key_algorithms =
+        vec!["rsa-sha2-256-cert-v01@openssh.com".to_owned()];
+    let make_config = || -> Result<ServerConfig, Box<dyn std::error::Error>> {
+        Ok(ServerConfig::new(signer(31))
+            .with_rsa_host_certificate(&certificate, RsaHostSigner::from_private_key(key.clone())?)?
+            .with_kexinit(server_kexinit.clone()))
+    };
+
+    let (accepted, presented) =
+        connect_via_known_hosts(make_config()?, &hosts(32)?, &ClientConfig::new())?;
+    assert!(accepted);
+    assert_eq!(presented.as_deref(), Some(certificate.as_slice()));
+
+    let (accepted, presented) =
+        connect_via_known_hosts(make_config()?, &hosts(33)?, &ClientConfig::new())?;
+    assert!(!accepted);
+    assert_eq!(presented, None);
+    Ok(())
+}
+
+/// Regression test for the pin-only negotiation blocker: a server offering
+/// both a raw ECDSA P-384 host key and its certificate must be accepted
+/// via the raw key when the client holds only a raw pin, and via the
+/// certificate when the client holds a matching `@cert-authority`.
+#[test]
+fn dual_offer_p384_raw_pin_negotiates_raw_and_ca_negotiates_certificate()
+-> Result<(), Box<dyn std::error::Error>> {
+    use neotales_ssh::ecdsa_hostkey::EcdsaP384Signer;
+
+    let scalar = [0x11_u8; 48];
+    let raw_blob = EcdsaP384Signer::from_private_bytes(scalar)?.public_key_blob()?;
+    let certificate = ecdsa_host_certificate(
+        neotales_ssh::cert::SSH_ECDSA_SHA2_NISTP384_CERT_V01,
+        &raw_blob,
+    )?;
+    let make_config = || -> Result<ServerConfig, Box<dyn std::error::Error>> {
+        Ok(ServerConfig::new(signer(31))
+            .with_ecdsa_p384_host_key(EcdsaP384Signer::from_private_bytes(scalar)?)
+            .with_ecdsa_p384_host_certificate(
+                &certificate,
+                EcdsaP384Signer::from_private_bytes(scalar)?,
+            )?)
+    };
+
+    // Only a raw P-384 pin: no certificate name is offered (see the
+    // capture test), negotiation selects the raw key, and the presented
+    // blob is the raw public-key blob, not the certificate.
+    let (accepted, presented) = connect_via_known_hosts(
+        make_config()?,
+        &pin_hosts_for("ecdsa-sha2-nistp384", &raw_blob)?,
+        &client_config_for_host_algorithm("ecdsa-sha2-nistp384"),
+    )?;
+    assert!(accepted);
+    assert_eq!(presented.as_deref(), Some(raw_blob.as_slice()));
+
+    // A matching `@cert-authority`: certificates are prepended and the
+    // P-384 certificate wins negotiation.
+    let (accepted, presented) = connect_via_known_hosts(
+        make_config()?,
+        &hosts(32)?,
+        &client_config_for_host_algorithm("ecdsa-sha2-nistp384"),
+    )?;
+    assert!(accepted);
+    assert_eq!(presented.as_deref(), Some(certificate.as_slice()));
+    Ok(())
+}
+
+/// The RSA analogue of the P-384 dual-offer regression: a server offering
+/// both a raw RSA-2048 host key (`rsa-sha2-512`) and its certificate.
+#[test]
+fn dual_offer_rsa2048_raw_pin_negotiates_raw_and_ca_negotiates_certificate()
+-> Result<(), Box<dyn std::error::Error>> {
+    use neotales_ssh::rsa_hostkey::RsaHostSigner;
+
+    let key = rsa::PrivateKey::new(
+        &mut getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        2048,
+    )?;
+    let certificate = rsa_host_certificate(&key)?;
+    let raw_blob = RsaHostSigner::from_private_key(key.clone())?.public_key_blob()?;
+    let make_config = || -> Result<ServerConfig, Box<dyn std::error::Error>> {
+        Ok(ServerConfig::new(signer(31))
+            .with_rsa_host_key(RsaHostSigner::from_private_key(key.clone())?)
+            .with_rsa_host_certificate(
+                &certificate,
+                RsaHostSigner::from_private_key(key.clone())?,
+            )?)
+    };
+
+    // Only a raw pin (the blob algorithm of an RSA key is `ssh-rsa`):
+    // negotiation selects the raw RSA key.
+    let (accepted, presented) = connect_via_known_hosts(
+        make_config()?,
+        &pin_hosts_for("ssh-rsa", &raw_blob)?,
+        &client_config_for_host_algorithm("rsa-sha2-512"),
+    )?;
+    assert!(accepted);
+    assert_eq!(presented.as_deref(), Some(raw_blob.as_slice()));
+
+    // A matching `@cert-authority`: the RSA certificate wins negotiation.
+    let (accepted, presented) = connect_via_known_hosts(
+        make_config()?,
+        &hosts(32)?,
+        &client_config_for_host_algorithm("rsa-sha2-512"),
+    )?;
+    assert!(accepted);
+    assert_eq!(presented.as_deref(), Some(certificate.as_slice()));
     Ok(())
 }
