@@ -10,14 +10,19 @@
 //! event or `ChannelDispatch::NoEvent` without looping into another read,
 //! so a step can never fall into a second blocking read while TCP needs
 //! service. The exception is a peer `SSH_MSG_KEXINIT`: that step drives the
-//! peer rekey exchange to completion before returning `NoEvent`, so when
-//! `NoEvent` returns the transport is ready for channel writes and
-//! [`TcpTunnel::poll_tcp`] may forward TCP bytes again; if a nonblocking
-//! stream would block part-way through the exchange, the step returns the
-//! error instead, the rekey stays active, and `poll_tcp` defers its SSH
-//! writes (including a cancellation CLOSE, which is marked pending and
-//! flushed by a later poll once the rekey completes) until a later step
-//! completes it. This module never reads the SSH stream itself, starts
+//! peer rekey exchange to completion before returning `NoEvent`.
+//! `ChannelDispatch::NoEvent` does **not** in general guarantee outbound
+//! write readiness: a step can return `NoEvent` while an existing rekey
+//! remains active, for example when the transport step handles an inbound
+//! packet during an ongoing client-initiated rekey. Callers must check
+//! [`ChannelTransport::rekey_active`] before sending channel data or control
+//! messages after `NoEvent`; [`TcpTunnel::poll_tcp`] does so and may forward
+//! TCP bytes again only once no rekey is active. If a nonblocking stream
+//! would block part-way through the exchange, the step returns the error
+//! instead, the rekey stays active, and `poll_tcp` defers its SSH writes
+//! (including a cancellation CLOSE, which is marked pending and flushed by a
+//! later poll once the rekey completes) until a later step completes it.
+//! This module never reads the SSH stream itself, starts
 //! threads, or retries a bind. SSH writes retain the transport's
 //! synchronous blocking semantics.
 

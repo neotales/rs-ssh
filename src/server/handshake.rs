@@ -5,6 +5,7 @@
 //! handshake one step at a time. Partial reads and writes stay queued, and
 //! `WouldBlock` leaves the handshake resumable instead of failing it.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -55,6 +56,13 @@ const CHACHA_IV_LENGTH: usize = 8;
 const SHA256_INTEGRITY_LENGTH: usize = 32;
 const SHA512_INTEGRITY_LENGTH: usize = 64;
 const PLAIN_PACKET_BLOCK_SIZE: usize = 8;
+
+/// Bounds inbound payloads retained while a peer-initiated rekey is driven
+/// to completion inside one `read_payload_step` call. Each keepalive PONG
+/// arriving inside that exchange is queued in arrival order; a peer that
+/// floods more than this many retained payloads fails the transport closed
+/// rather than overwriting an earlier one or growing memory without limit.
+const MAX_RETAINED_REKEY_INBOUND: usize = 64;
 
 /// The default server identification written by [`ServerConfig::new`].
 pub const DEFAULT_SERVER_IDENTIFICATION: &str = "SSH-2.0-neotales_ssh_0.1";
@@ -1171,8 +1179,7 @@ where
                 immediate: self.config.immediate_compression,
             },
             rekey: None,
-            retained_inbound_payload: None,
-            retained_inbound_sequence_committed: false,
+            retained_inbound_payloads: VecDeque::new(),
             #[cfg(feature = "test-support")]
             protected_packets_read: Some(0),
         })
@@ -1689,26 +1696,27 @@ pub struct ServerTransport<S> {
     established: bool,
     authenticated: bool,
     rekey: Option<ServerRekeyState>,
-    /// At most one inbound payload found by [`Self::advance_rekey`] that a later
-    /// read method must return: application data from the RFC 4253 §7.1
-    /// in-flight window, or a keepalive `SSH_MSG_PONG`. It is a
-    /// [`PlaintextBytes`] because it can hold an authentication request: the
-    /// retained copy is wiped on every drop, and a read method that returns it
-    /// hands the caller a separate copy. A packet retained by
-    /// [`Self::advance_rekey`] is not committed until that read method returns
-    /// it, and no further packet is read while it is held, so arrival order is
-    /// preserved and the hold is bounded to one packet. The one exception is a
-    /// keepalive PONG retained by `read_payload_step` while it drives a
-    /// peer-initiated exchange to completion in the same step: the following
-    /// exchange packet is read in that same step, so the PONG's sequence
-    /// number is committed when it is read (see
-    /// `retained_inbound_sequence_committed`), before any further packet.
-    retained_inbound_payload: Option<PlaintextBytes>,
-    /// Whether `retained_inbound_payload`'s sequence number was already
-    /// committed when the packet was read. Only the `read_payload_step`
-    /// PONG-retention path sets this; [`Self::take_retained_inbound_payload`]
+    /// Inbound payloads found by [`Self::advance_rekey`] or by
+    /// `read_payload_step` while it drives a peer-initiated exchange to
+    /// completion that a later read method must return, in exact arrival
+    /// order: application data from the RFC 4253 §7.1 in-flight window, or
+    /// keepalive `SSH_MSG_PONG`s. Each payload is a [`PlaintextBytes`]
+    /// because it can hold an authentication request: the retained copy is
+    /// wiped on every drop, and a read method that returns it hands the
+    /// caller a separate copy. The queue is bounded by
+    /// `MAX_RETAINED_REKEY_INBOUND` and fails closed instead of overwriting
+    /// an earlier entry. A packet retained by [`Self::advance_rekey`] is not
+    /// committed until a read method returns it, and no further packet is
+    /// read while it is held. The exception is a keepalive PONG retained by
+    /// `read_payload_step` while it drives a peer-initiated exchange to
+    /// completion in the same step: the following exchange packet is read in
+    /// that same step, so the PONG's sequence number is committed when it is
+    /// read, before any further packet. The `bool` in each entry records
+    /// whether that packet's sequence number was already committed when it
+    /// was read; only the `read_payload_step` PONG-retention path sets it.
+    /// [`Self::take_retained_inbound_payload`] pops from the front and
     /// commits every other retained packet exactly once.
-    retained_inbound_sequence_committed: bool,
+    retained_inbound_payloads: VecDeque<(PlaintextBytes, bool)>,
     /// Every protected packet read after NEWKEYS, including `PING`,
     /// `EXT_INFO`, and rekey traffic. Monotonic across rekey sequence resets,
     /// so a caller can count packets without relying on the wire sequence
@@ -2042,7 +2050,7 @@ where
         if self.rekey.is_none() {
             return Ok(false);
         }
-        if self.retained_inbound_payload.is_some() {
+        if !self.retained_inbound_payloads.is_empty() {
             return Err(ServerTransportError::RekeyInProgress);
         }
         let result = self.advance_rekey_inner();
@@ -2091,9 +2099,7 @@ where
             // Read, but not committed and not reordered: the next read method
             // validates, commits and returns it. The retained buffer wipes
             // itself if it is dropped unread.
-            self.retained_inbound_payload =
-                Some(PlaintextBytes::new(PlaintextSlot::RetainedInbound, payload));
-            self.retained_inbound_sequence_committed = false;
+            self.retain_inbound_payload(payload, false)?;
             return Ok(true);
         }
         self.process_rekey_payload(&payload)?;
@@ -2785,10 +2791,18 @@ where
                         let error = ServerTransportError::Transport(TransportError::Wire(error));
                         return Err(self.fail_rekey_closed(error));
                     }
+                    // Fail closed before committing when the bounded FIFO is
+                    // already full, instead of overwriting an earlier PONG.
+                    if self.retained_inbound_payloads.len() >= MAX_RETAINED_REKEY_INBOUND {
+                        let error = ServerTransportError::Transport(TransportError::Wire(
+                            WireError::LimitExceeded,
+                        ));
+                        return Err(self.fail_rekey_closed(error));
+                    }
                     self.sequence.commit_inbound()?;
-                    self.retained_inbound_payload =
-                        Some(PlaintextBytes::new(PlaintextSlot::RetainedInbound, payload));
-                    self.retained_inbound_sequence_committed = true;
+                    if let Err(error) = self.retain_inbound_payload(payload, true) {
+                        return Err(self.fail_rekey_closed(error));
+                    }
                     continue;
                 }
                 return self.accept_pong(payload).map(Some);
@@ -2839,9 +2853,34 @@ where
         }
     }
 
-    /// Takes the inbound payload that [`Self::advance_rekey`] retained, if any.
+    /// Retains one inbound payload at the back of the bounded FIFO.
     ///
-    /// A packet retained by `advance_rekey` was read but not committed, so
+    /// `sequence_already_committed` records whether the payload's sequence
+    /// number was committed when it was read (only the `read_payload_step`
+    /// PONG path). A full queue fails closed with
+    /// [`WireError::LimitExceeded`] instead of overwriting an earlier entry;
+    /// the caller fails the transport closed.
+    fn retain_inbound_payload(
+        &mut self,
+        payload: Vec<u8>,
+        sequence_already_committed: bool,
+    ) -> Result<(), ServerTransportError> {
+        if self.retained_inbound_payloads.len() >= MAX_RETAINED_REKEY_INBOUND {
+            return Err(ServerTransportError::Transport(TransportError::Wire(
+                WireError::LimitExceeded,
+            )));
+        }
+        self.retained_inbound_payloads.push_back((
+            PlaintextBytes::new(PlaintextSlot::RetainedInbound, payload),
+            sequence_already_committed,
+        ));
+        Ok(())
+    }
+
+    /// Takes the oldest inbound payload retained, if any.
+    ///
+    /// Entries are popped from the front, preserving exact arrival order. A
+    /// packet retained by `advance_rekey` was read but not committed, so
     /// this is the single place that commits it. The exception is a keepalive
     /// PONG retained by `read_payload_step` while completing a peer-initiated
     /// exchange in the same step: its sequence number was committed when it
@@ -2860,9 +2899,7 @@ where
         &mut self,
         allow_application: bool,
     ) -> Option<Result<Vec<u8>, ServerTransportError>> {
-        let payload = self.retained_inbound_payload.take()?;
-        let already_committed = self.retained_inbound_sequence_committed;
-        self.retained_inbound_sequence_committed = false;
+        let (payload, already_committed) = self.retained_inbound_payloads.pop_front()?;
         let message_type = payload.as_slice().first().copied().unwrap_or_default();
         if message_type != neotales_ssh::keepalive::SSH_MSG_PONG
             && !allow_application
@@ -3428,8 +3465,7 @@ where
         self.read_protector = None;
         self.write_protector = None;
         self.rekey = None;
-        self.retained_inbound_payload = None;
-        self.retained_inbound_sequence_committed = false;
+        self.retained_inbound_payloads.clear();
         self.established = false;
         error
     }
@@ -3437,8 +3473,7 @@ where
     fn fail_rekey_closed(&mut self, error: ServerTransportError) -> ServerTransportError {
         self.rekey = None;
         self.write_buffer.abort();
-        self.retained_inbound_payload = None;
-        self.retained_inbound_sequence_committed = false;
+        self.retained_inbound_payloads.clear();
         self.established = false;
         let _ = self.sequence.fail_rekey();
         error

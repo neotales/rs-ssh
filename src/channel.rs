@@ -3034,11 +3034,19 @@ where
     /// drives the peer rekey exchange to completion — consuming only the
     /// exchange's own packets and stopping at its boundary, with any
     /// application packet behind it left for the next call — before
-    /// returning `ChannelDispatch::NoEvent`. Once `NoEvent` returns, the
-    /// transport is ready for channel writes again. If a nonblocking stream
-    /// would block part-way through the exchange, the `WouldBlock` error
-    /// propagates instead and the exchange stays active; call this again to
-    /// continue it rather than writing channel data in between.
+    /// returning `ChannelDispatch::NoEvent`. That peer-initiated path leaves
+    /// no rekey active on return, but `ChannelDispatch::NoEvent` does **not**
+    /// in general guarantee outbound write readiness: a step can return
+    /// `NoEvent` while an existing rekey remains active, for example when
+    /// `ClientTransport::read_payload_step` handles an inbound packet during
+    /// an ongoing client-initiated rekey and reports `Ok(None)`. Callers
+    /// must therefore check [`ChannelTransport::rekey_active`] (via
+    /// `self.transport().rekey_active()`) before sending channel data or
+    /// control messages after `NoEvent`, as `TcpTunnel` does. If a
+    /// nonblocking stream would block part-way through the exchange, the
+    /// `WouldBlock` error propagates instead and the exchange stays active;
+    /// call this again to continue it rather than writing channel data in
+    /// between.
     ///
     /// Global requests and their replies are events, not eventless control
     /// packets, because RFC 4254 §4 makes honouring a request a policy decision
