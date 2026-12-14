@@ -16,7 +16,7 @@ Bump the version, commit, push, then tag that commit:
 
 ```sh
 cargo publish -p neotales-ssh --dry-run --locked
-git tag v0.3.1
+git tag -a v0.3.1 -m "neotales-ssh v0.3.1"
 git push origin dev
 git push origin v0.3.1
 ```
@@ -106,7 +106,7 @@ cannot publish this crate later.
 
 | Symptom | Cause |
 | --- | --- |
-| `version` job: tag does not match `vX.Y.Z` | `Cargo.toml` version and the tag disagree. Delete the tag, fix, re-tag. |
+| `version` job: tag does not match `vX.Y.Z` | `Cargo.toml` version and the tag disagree. Never force-delete a pushed release tag; fix the manifest and cut the next patch version instead. |
 | `audit` job: advisory, licence, ban or source failure | The tagged lockfile matches an advisory or breaks `deny.toml`. Bump the dependency and re-tag. An advisory ignore belongs in `deny.toml` with its reason and delete condition, repeated as `--ignore` for `cargo audit`; do not add one to make a red run green. |
 | Publish job: OIDC exchange fails | The crate does not exist yet, or the trusted publisher does not match: wrong repository, wrong workflow filename, or an environment name that is set on one side and not the other. |
 | Publish job: version already uploaded | The version was published before, usually by the manual first release. Bump the version. |

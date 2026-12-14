@@ -55,6 +55,9 @@ jobs:
       - name: Doc tests
         run: cargo test --workspace --doc --all-features
 
+      - name: Verify test-support feature boundary
+        run: bash tools/check-test-support-feature.sh
+
       - name: Package without publishing
         run: cargo publish -p neotales-ssh --dry-run --locked
 

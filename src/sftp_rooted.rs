@@ -54,6 +54,7 @@ struct RootedHandle {
     file: File,
     can_read: bool,
     can_write: bool,
+    append: bool,
 }
 
 impl<T: Read + Write> RootedSftpServer<T> {
@@ -164,6 +165,7 @@ impl<T: Read + Write> RootedSftpServer<T> {
                         file,
                         can_read: flags.read,
                         can_write: flags.write,
+                        append: flags.append,
                     },
                 );
                 let mut p = PacketBuilder::with_capacity(32);
@@ -202,7 +204,7 @@ impl<T: Read + Write> RootedSftpServer<T> {
                 {
                     return status(id, SSH_FX_PERMISSION_DENIED);
                 }
-                state.file.seek(SeekFrom::Start(offset))?;
+                state.file.seek(write_seek(kind, state.append, offset))?;
                 if kind == SSH_FXP_WRITE {
                     state.file.write_all(&data)?;
                     status(id, SSH_FX_OK)
@@ -222,6 +224,20 @@ impl<T: Read + Write> RootedSftpServer<T> {
             }
             _ => status(id, SSH_FX_OP_UNSUPPORTED),
         }
+    }
+}
+
+/// The position one validated `READ`/`WRITE` starts from.
+///
+/// `SSH_FXF_APPEND` means every write lands at the current end of file,
+/// whatever offset the client asked for. Seeking to the end explicitly
+/// keeps that true on platforms whose open flags do not imply append
+/// positioning, instead of relying on a POSIX `O_APPEND` mapping.
+fn write_seek(kind: u8, append: bool, offset: u64) -> SeekFrom {
+    if kind == SSH_FXP_WRITE && append {
+        SeekFrom::End(0)
+    } else {
+        SeekFrom::Start(offset)
     }
 }
 

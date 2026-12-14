@@ -5,9 +5,7 @@ All notable changes to `neotales-ssh` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-The changes below land in 0.1.0.
+## [0.1.0] - 2026-12-13
 
 ### Migration guide: 0.0.0-alpha.6 to 0.1.0
 
@@ -16,12 +14,12 @@ The changes below land in 0.1.0.
 | `pub mod recipes` and `recipes::serve` | Removed. Use the crate-root `SshClient`, `SshClientBuilder`, `ExecOutput`, `ExecOptions`, `ClientError`, and `ServerConfig` re-exports. For a server, bind and accept yourself, then call `ServerConfig::accept`, `authenticate_server`, and `ServerSessions::with_policy` |
 | `SshClient::exec` returned `Result<(Vec<u8>, u32), SessionError>` and discarded stderr | `exec` returns `Result<ExecOutput, ClientError>`. Read `output.stdout`, `output.stderr`, and `output.termination`, or call `output.exit_status()`. Combined output is capped at 16 MiB by default. Use `exec_with_options` with `ExecOptions` to change the cap, or `exec_streaming` to write into your own sinks with no cap |
 | Client lookups failed with a stringly typed error | `ClientError` is a typed `#[non_exhaustive]` enum. Match with a wildcard arm |
-| Channel transport failures were untyped | `ChannelTransport::drive` and related methods return the typed `ChannelTransportError` |
+| Channel transport failures were untyped | `ChannelTransport::write_channel_payload`, `ChannelTransport::read_channel_payload` (and `read_channel_payload_step`) return the typed `ChannelTransportError` |
 | Error, event, algorithm, and config enums were exhaustive | Evolving enums and `ResolvedConfig` are `#[non_exhaustive]`. Add a wildcard arm where you match on them. Small closed wire enums stay exhaustive |
 | Duplicate alias paths for `known_hosts`, `sftp::symlink`, `openssh_key`, `packet`, `ServerConfig::new`, and `server_policy` | One canonical path each. `neotales_ssh::known_hosts`, `SftpClient::symlink`, `neotales_ssh::openssh_key`, `neotales_ssh::packet`, `ServerConfig::new` (also at `server::ServerConfig::new`), and `neotales_ssh::server_policy` |
 | `ServerAuthState` and `ServerAuthSuccess` were `Copy` and carried no username | Both pin the username from the first authentication request (RFC 4252 section 5) and are `Clone`, not `Copy`. Read the pinned name with `username()` or `username_str()` on `ServerAuthSuccess` |
 | Server authentication steps had no progress signal | `ServerAuthStep::MethodProgress` reports a step that advanced an exchange without finishing it |
-| `SftpAttributes` accepted unpaired size, owner, group, and permissions fields | Size, uid, and gid pair strictly. Half-paired attribute sets are rejected instead of reading as zero |
+| `SftpAttributes` accepted unpaired `(uid, gid)` and `(access_time, modify_time)` field pairs | The `(uid, gid)` and `(access_time, modify_time)` pairs apply strictly (`size` is not paired). Half-paired attribute sets are rejected instead of reading as zero |
 | `expand_proxy_command` returned a plain `String` | It validates the command, host, and user, and returns `Result<String, ProxyError>` |
 | `#[cfg(doctest)] mod msg` mirror exposed `msg` types to doctests | Removed. `KexInit`, `NegotiatedAlgorithms`, `NegotiationError`, `Direction`, `SequenceError`, `KexError`, `PacketProtectionError`, `GssapiMicMechanism`, `RootedTransferError`, and `ChannelTransportError` are re-exported at the crate root |
 
@@ -46,8 +44,11 @@ The changes below land in 0.1.0.
 - `ClientError` and `ChannelTransportError` are typed errors.
 - `neotales-x509` moved to 0.1.0 with only its minimal SSH features
   (`openssh-cert` and `openssh-bcrypt`, plus `ssh-mldsa` under `mldsa`).
-  The normal dependency tree went from 174 packages to 119 with default
-  features and 113 with no default features, with zero duplicate crates.
+  The normal dependency tree went from 174 Cargo output lines for the
+  `0.0.0-alpha.6` graph (which contained `ring`, `rcgen`, `x509-parser`,
+  `asn1-rs`, `getrandom 0.2`, and `syn 3`) to 79 unique packages with default
+  features (including the root `neotales-ssh` package) and 77 with no default
+  features, with 0 duplicate crate versions in either graph.
 - The server identification string is `SSH-2.0-neotales_ssh_0.1`.
 
 ### Removed

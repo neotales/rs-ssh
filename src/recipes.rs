@@ -27,8 +27,19 @@
 //! [`DEFAULT_MAX_EXEC_OUTPUT_BYTES`] for `stdout` and `stderr` combined. Bytes
 //! that would exceed the limit fail closed with
 //! [`ClientError::OutputLimitExceeded`] and the channel is closed instead of
-//! granting more window credit. [`SshClient::exec_streaming`] never buffers the
-//! full output: each chunk is written to caller-owned sinks.
+//! granting more window credit. The bound is enforced on every chunk,
+//! including output that arrives before the `exec` request succeeds.
+//! [`SshClient::exec_streaming`] never buffers the full output: each chunk —
+//! including early output that arrives before success — is written straight
+//! to caller-owned sinks. A buffered or streaming `exec` supplies no stdin
+//! data, so it sends local `EOF` immediately after the server accepts the
+//! request, which is what lets a `cat`-style command that reads stdin to
+//! EOF finish instead of waiting forever. Streams returned by
+//! [`SshClient::shell`], [`SshClient::upload`], [`SshClient::download`] and
+//! [`SshClient::sftp`] discard `stderr`; discarded bytes are capped at
+//! [`DEFAULT_MAX_DISCARDED_STDERR_BYTES`] per stream (and 256 consecutive
+//! packets per operation), after which the stream fails closed and grants
+//! no further window credit.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -65,6 +76,33 @@ pub const DEFAULT_MAX_KNOWN_HOSTS_BYTES: usize = 4 * 1024 * 1024;
 
 /// The RFC 4254 extended-data type code that carries `stderr`.
 const STDERR_EXTENDED_DATA_CODE: u32 = 1;
+
+/// The most output buffered for a [`SessionStream`] path while setup waits
+/// for the request reply.
+///
+/// Buffered and streaming `exec` paths never accumulate output here: the
+/// buffered path counts early chunks against [`ExecOptions`], and the
+/// streaming path writes them straight to the caller sinks. This cap covers
+/// `shell`, `upload`, `download` and `sftp` setup. Output beyond the cap
+/// fails closed before any window credit is replenished for it.
+pub const MAX_EARLY_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// The most `stderr` one [`SessionStream`] discards over its lifetime.
+///
+/// `shell`, `upload`, `download` and `sftp` streams have no `stderr` sink,
+/// so extended data of type 1 is counted and dropped. A peer that floods a
+/// stream with discarded `stderr` trips this cap (or the per-operation
+/// consecutive-packet cap in `read`/`write`) and the stream fails closed
+/// instead of granting window credit without bound.
+pub const DEFAULT_MAX_DISCARDED_STDERR_BYTES: usize = 1024 * 1024;
+
+/// The most consecutive discarded-`stderr` packets one blocking stream
+/// operation tolerates before failing closed.
+///
+/// A peer can spin a single `read` forever with tiny `stderr` packets that
+/// never reach the byte cap quickly; this bounds the packets one operation
+/// will skip in a row. Stdout data resets the consecutive count.
+const MAX_CONSECUTIVE_DISCARDED_STDERR_PACKETS: usize = 256;
 
 /// A typed convenience-client failure.
 ///
@@ -1317,19 +1355,22 @@ impl<'a, T: ChannelTransport> SshSession<'a, T> {
         SessionStream {
             guard: self.guard,
             incoming: VecDeque::new(),
+            discarded_stderr_bytes: 0,
+            consecutive_discarded_stderr_packets: 0,
+            stderr_poisoned: false,
         }
     }
 
     fn request_shell(&mut self) -> Result<(), ClientError> {
         let session = self.guard.state.session;
         self.guard.sessions.request_shell(session, true)?;
-        await_request_reply(self.guard.sessions, &mut self.guard.state)
+        await_request_reply(self.guard.sessions, &mut self.guard.state, None)
     }
 
     fn request_sftp(&mut self) -> Result<(), ClientError> {
         let session = self.guard.state.session;
         self.guard.sessions.request_sftp(session, true)?;
-        await_request_reply(self.guard.sessions, &mut self.guard.state)
+        await_request_reply(self.guard.sessions, &mut self.guard.state, None)
     }
 
     fn request_scp_upload(&mut self, path: &[u8]) -> Result<(), ClientError> {
@@ -1337,7 +1378,7 @@ impl<'a, T: ChannelTransport> SshSession<'a, T> {
         self.guard
             .sessions
             .request_scp_upload(session, path, true)?;
-        await_request_reply(self.guard.sessions, &mut self.guard.state)
+        await_request_reply(self.guard.sessions, &mut self.guard.state, None)
     }
 
     fn request_scp_download(&mut self, path: &[u8]) -> Result<(), ClientError> {
@@ -1345,7 +1386,7 @@ impl<'a, T: ChannelTransport> SshSession<'a, T> {
         self.guard
             .sessions
             .request_scp_download(session, path, true)?;
-        await_request_reply(self.guard.sessions, &mut self.guard.state)
+        await_request_reply(self.guard.sessions, &mut self.guard.state, None)
     }
 
     fn collect_exec(
@@ -1355,12 +1396,17 @@ impl<'a, T: ChannelTransport> SshSession<'a, T> {
     ) -> Result<Option<SessionTermination>, ClientError> {
         let session = self.guard.state.session;
         self.guard.sessions.request_exec(session, command, true)?;
-        await_request_reply(self.guard.sessions, &mut self.guard.state)?;
+        // Early output is delivered to (and, for a buffered sink, charged
+        // against) the sink during setup, inside `await_request_reply`, so
+        // nothing accumulates unboundedly while success is still pending.
+        await_request_reply(self.guard.sessions, &mut self.guard.state, Some(sink))?;
+        // This path supplies no stdin data, so signal EOF right away: a
+        // command that reads stdin to EOF (`cat`) must not wait for an EOF
+        // that only the close handshake would eventually send. `script`
+        // shares this engine and likewise writes no stdin bytes, so the
+        // same timing applies to it.
+        send_local_eof(self.guard.sessions, &mut self.guard.state)?;
         let mut termination = self.guard.state.early_termination.take();
-        while let Some(chunk) = self.guard.state.early.pop_front() {
-            deliver_chunk(sink, &chunk)?;
-            grant_credit(self.guard.sessions, &mut self.guard.state, chunk.data.len())?;
-        }
         loop {
             if self.guard.state.remote_closed
                 || (self.guard.state.remote_eof && termination.is_some())
@@ -1402,6 +1448,9 @@ impl<'a, T: ChannelTransport> SshSession<'a, T> {
 pub struct SessionStream<'a, T: ChannelTransport> {
     guard: Guard<'a, T>,
     incoming: VecDeque<u8>,
+    discarded_stderr_bytes: usize,
+    consecutive_discarded_stderr_packets: usize,
+    stderr_poisoned: bool,
 }
 
 impl<T: ChannelTransport> fmt::Debug for SessionStream<'_, T> {
@@ -1425,7 +1474,33 @@ impl<T: ChannelTransport> SessionStream<'_, T> {
         self.guard.finish()
     }
 
+    /// Counts one discarded `stderr` packet against the stream caps and, only
+    /// if both caps still hold, grants window credit for it.
+    ///
+    /// Exceeding either cap poisons the stream: the error is returned here
+    /// and by every later operation, and no credit is granted for the packet
+    /// that crossed the cap or any packet after it.
+    fn discard_stderr(&mut self, bytes: usize) -> io::Result<()> {
+        if self.stderr_poisoned {
+            return Err(discarded_stderr_error());
+        }
+        let total = self.discarded_stderr_bytes.saturating_add(bytes);
+        let consecutive = self.consecutive_discarded_stderr_packets.saturating_add(1);
+        if total > DEFAULT_MAX_DISCARDED_STDERR_BYTES
+            || consecutive > MAX_CONSECUTIVE_DISCARDED_STDERR_PACKETS
+        {
+            self.stderr_poisoned = true;
+            return Err(discarded_stderr_error());
+        }
+        self.discarded_stderr_bytes = total;
+        self.consecutive_discarded_stderr_packets = consecutive;
+        grant_credit(self.guard.sessions, &mut self.guard.state, bytes).map_err(io::Error::other)
+    }
+
     fn dispatch(&mut self) -> io::Result<()> {
+        if self.stderr_poisoned {
+            return Err(discarded_stderr_error());
+        }
         let event = self
             .guard
             .sessions
@@ -1442,10 +1517,12 @@ impl<T: ChannelTransport> SessionStream<'_, T> {
                 data_type_code,
                 data,
             } if data_type_code == STDERR_EXTENDED_DATA_CODE => {
-                grant_credit(self.guard.sessions, &mut self.guard.state, data.len())
-                    .map_err(io::Error::other)?;
+                self.discard_stderr(data.len())?;
             }
-            RoutedEvent::Data { data, .. } => self.incoming.extend(data),
+            RoutedEvent::Data { data, .. } => {
+                self.consecutive_discarded_stderr_packets = 0;
+                self.incoming.extend(data);
+            }
             RoutedEvent::Termination(_)
             | RoutedEvent::RequestSucceeded
             | RoutedEvent::RequestFailed
@@ -1457,17 +1534,35 @@ impl<T: ChannelTransport> SessionStream<'_, T> {
     }
 }
 
+/// The fail-closed error for a [`SessionStream`] whose discarded-`stderr`
+/// budget is spent. The message is fixed text; it never echoes peer data.
+fn discarded_stderr_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "discarded stderr exceeded limit",
+    )
+}
+
 impl<T: ChannelTransport> Read for SessionStream<'_, T> {
     fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
         if target.is_empty() {
             return Ok(0);
         }
+        if self.stderr_poisoned {
+            return Err(discarded_stderr_error());
+        }
+        self.consecutive_discarded_stderr_packets = 0;
         loop {
             while let Some(chunk) = self.guard.state.early.pop_front() {
+                self.guard.state.early_bytes = self
+                    .guard
+                    .state
+                    .early_bytes
+                    .saturating_sub(chunk.data.len());
                 if chunk.data_type_code == STDERR_EXTENDED_DATA_CODE {
-                    grant_credit(self.guard.sessions, &mut self.guard.state, chunk.data.len())
-                        .map_err(io::Error::other)?;
+                    self.discard_stderr(chunk.data.len())?;
                 } else {
+                    self.consecutive_discarded_stderr_packets = 0;
                     self.incoming.extend(chunk.data);
                 }
             }
@@ -1497,6 +1592,10 @@ impl<T: ChannelTransport> Write for SessionStream<'_, T> {
         if bytes.is_empty() {
             return Ok(0);
         }
+        if self.stderr_poisoned {
+            return Err(discarded_stderr_error());
+        }
+        self.consecutive_discarded_stderr_packets = 0;
         loop {
             if self.guard.state.local_closed || self.guard.state.remote_closed {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "session closed"));
@@ -1545,6 +1644,7 @@ struct SessionState {
     local_eof: bool,
     local_closed: bool,
     early: VecDeque<EarlyChunk>,
+    early_bytes: usize,
     early_termination: Option<SessionTermination>,
 }
 
@@ -1557,6 +1657,7 @@ impl SessionState {
             local_eof: false,
             local_closed: false,
             early: VecDeque::new(),
+            early_bytes: 0,
             early_termination: None,
         }
     }
@@ -1665,11 +1766,46 @@ fn next_event<T: ChannelTransport>(
         .ok_or_else(|| SessionError::UnexpectedMessage.into())
 }
 
-/// Waits for the request reply, ignoring or buffering legitimate intervening
-/// traffic such as `WINDOW_ADJUST` and early output bytes.
+/// Sends local `EOF` once, if the channel is still in a state that allows it.
+///
+/// A channel that already sent `EOF`, already sent `CLOSE`, or already
+/// received the peer `CLOSE` (or failed) is left alone; the close handshake
+/// in [`finish_session`] applies the same rule.
+fn send_local_eof<T: ChannelTransport>(
+    sessions: &mut ClientSessions<T>,
+    state: &mut SessionState,
+) -> Result<(), ClientError> {
+    if state.local_eof || state.local_closed || state.remote_closed {
+        return Ok(());
+    }
+    let sendable = sessions
+        .connection()
+        .channel(state.session)
+        .is_some_and(|channel| {
+            !channel.failed() && !channel.local_close_sent() && !channel.remote_close_received()
+        });
+    if sendable {
+        sessions.send_eof(state.session)?;
+        state.local_eof = true;
+    }
+    Ok(())
+}
+
+/// Waits for the request reply, ignoring legitimate intervening traffic such
+/// as `WINDOW_ADJUST`.
+///
+/// Early output data is handled per path. With an `exec` sink, each chunk is
+/// delivered to the sink as it arrives — a buffered sink refuses chunks past
+/// its [`ExecOptions`] cap and a streaming sink writes them straight out —
+/// and window credit is granted only after that delivery succeeds, so an
+/// over-limit chunk fails closed with no credit. Without a sink (the
+/// `SessionStream` setups), chunks are buffered in `state.early` under the
+/// [`MAX_EARLY_BUFFER_BYTES`] cap and likewise earn no credit here; the
+/// stream grants credit when it later consumes them.
 fn await_request_reply<T: ChannelTransport>(
     sessions: &mut ClientSessions<T>,
     state: &mut SessionState,
+    mut sink: Option<&mut dyn ExecSink>,
 ) -> Result<(), ClientError> {
     loop {
         match next_event(sessions, state)? {
@@ -1680,10 +1816,24 @@ fn await_request_reply<T: ChannelTransport>(
             RoutedEvent::Data {
                 data_type_code,
                 data,
-            } => state.early.push_back(EarlyChunk {
-                data_type_code,
-                data,
-            }),
+            } => {
+                if let Some(sink) = sink.as_deref_mut() {
+                    deliver_chunk(sink, data_type_code, &data)?;
+                    grant_credit(sessions, state, data.len())?;
+                } else {
+                    let total = state.early_bytes.saturating_add(data.len());
+                    if total > MAX_EARLY_BUFFER_BYTES {
+                        return Err(ClientError::OutputLimitExceeded {
+                            limit: MAX_EARLY_BUFFER_BYTES,
+                        });
+                    }
+                    state.early_bytes = total;
+                    state.early.push_back(EarlyChunk {
+                        data_type_code,
+                        data,
+                    });
+                }
+            }
             RoutedEvent::Termination(reported) => {
                 if state.early_termination.is_none() {
                     state.early_termination = Some(reported);
@@ -1707,16 +1857,7 @@ fn finish_session<T: ChannelTransport>(
     sessions: &mut ClientSessions<T>,
     state: &mut SessionState,
 ) -> Result<(), ClientError> {
-    if !state.remote_closed
-        && !state.local_eof
-        && let Some(channel) = sessions.connection().channel(state.session)
-        && !channel.failed()
-        && !channel.local_close_sent()
-        && !channel.remote_close_received()
-    {
-        sessions.send_eof(state.session)?;
-        state.local_eof = true;
-    }
+    send_local_eof(sessions, state)?;
     if !state.local_closed {
         match sessions.send_close(state.session) {
             Ok(())
@@ -1783,11 +1924,15 @@ trait ExecSink {
     fn write_stderr(&mut self, data: &[u8]) -> Result<(), ClientError>;
 }
 
-fn deliver_chunk(sink: &mut dyn ExecSink, chunk: &EarlyChunk) -> Result<(), ClientError> {
-    if chunk.data_type_code == STDERR_EXTENDED_DATA_CODE {
-        sink.write_stderr(&chunk.data)
+fn deliver_chunk(
+    sink: &mut dyn ExecSink,
+    data_type_code: u32,
+    data: &[u8],
+) -> Result<(), ClientError> {
+    if data_type_code == STDERR_EXTENDED_DATA_CODE {
+        sink.write_stderr(data)
     } else {
-        sink.write_stdout(&chunk.data)
+        sink.write_stdout(data)
     }
 }
 
@@ -1996,6 +2141,109 @@ mod tests {
             self.outgoing.push(payload.to_vec());
             Ok(())
         }
+    }
+
+    /// A `cat`-style peer: it answers the `exec` request with success, then
+    /// refuses to produce any output until the client sends local `EOF`.
+    /// A client that waits for output before sending `EOF` deadlocks against
+    /// this peer (its reads fail closed instead of hanging the test).
+    struct CatPeer {
+        outgoing: Vec<Vec<u8>>,
+        stage: usize,
+        channel: u32,
+    }
+
+    impl CatPeer {
+        fn new() -> Self {
+            Self {
+                outgoing: Vec::new(),
+                stage: 0,
+                channel: 0,
+            }
+        }
+
+        fn sent_opcodes(&self) -> Vec<u8> {
+            self.outgoing
+                .iter()
+                .filter_map(|packet| packet.first().copied())
+                .collect()
+        }
+
+        fn saw_eof(&self) -> bool {
+            self.outgoing
+                .iter()
+                .any(|packet| packet.first() == Some(&SSH_MSG_CHANNEL_EOF))
+        }
+    }
+
+    impl ChannelTransport for CatPeer {
+        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ChannelTransportError> {
+            let closed = ChannelTransportError::closed;
+            match self.stage {
+                0 => {
+                    let open = self
+                        .outgoing
+                        .iter()
+                        .find(|packet| packet.first() == Some(&SSH_MSG_CHANNEL_OPEN))
+                        .ok_or_else(closed)?;
+                    // OPEN payload: opcode, channel-type string, sender channel.
+                    let name_length = u32::from_be_bytes(
+                        open.get(1..5)
+                            .ok_or_else(closed)?
+                            .try_into()
+                            .map_err(|_| closed())?,
+                    ) as usize;
+                    let sender = 5usize.saturating_add(name_length);
+                    let channel: [u8; 4] = open
+                        .get(sender..sender.saturating_add(4))
+                        .ok_or_else(closed)?
+                        .try_into()
+                        .map_err(|_| closed())?;
+                    self.channel = u32::from_be_bytes(channel);
+                    self.stage = 1;
+                    Ok(opened(self.channel, 42))
+                }
+                1 => {
+                    self.stage = 2;
+                    Ok(success(self.channel))
+                }
+                2 => {
+                    if !self.saw_eof() {
+                        return Err(ChannelTransportError::closed());
+                    }
+                    self.stage = 3;
+                    Ok(data(self.channel, b"cat-out"))
+                }
+                3 => {
+                    self.stage = 4;
+                    Ok(exit_status(self.channel, 0))
+                }
+                4 => {
+                    self.stage = 5;
+                    Ok(eof(self.channel))
+                }
+                5 => {
+                    self.stage = 6;
+                    Ok(close(self.channel))
+                }
+                _ => Err(ChannelTransportError::closed()),
+            }
+        }
+
+        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ChannelTransportError> {
+            self.outgoing.push(payload.to_vec());
+            Ok(())
+        }
+    }
+
+    fn count_opcode(opcodes: &[u8], opcode: u8) -> usize {
+        let mut count = 0;
+        for item in opcodes {
+            if *item == opcode {
+                count += 1;
+            }
+        }
+        count
     }
 
     fn client(packets: impl IntoIterator<Item = Vec<u8>>) -> SshClient<Peer> {
@@ -2372,6 +2620,201 @@ mod tests {
         assert_eq!(stdout, b"out-1out-2");
         assert_eq!(stderr, b"err-1");
         assert_eq!(termination, Some(SessionTermination::ExitStatus(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn exec_sends_eof_immediately_after_success_for_stdin_reading_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = SshClient {
+            sessions: ClientSessions::new(CatPeer::new()),
+        };
+        let output = client.exec(b"cat")?;
+        assert_eq!(output.stdout, b"cat-out");
+        assert_eq!(output.exit_status(), Some(0));
+        let peer = client.sessions.into_inner();
+        // EOF is the first thing written after the request succeeds: the
+        // `cat` peer produced output only because it arrived.
+        assert_eq!(
+            peer.sent_opcodes(),
+            [
+                SSH_MSG_CHANNEL_OPEN,
+                SSH_MSG_CHANNEL_REQUEST,
+                SSH_MSG_CHANNEL_EOF,
+                SSH_MSG_CHANNEL_WINDOW_ADJUST,
+                SSH_MSG_CHANNEL_CLOSE,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exec_streaming_sends_eof_immediately_after_success_for_stdin_reading_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = SshClient {
+            sessions: ClientSessions::new(CatPeer::new()),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let termination = client.exec_streaming(b"cat", &mut stdout, &mut stderr)?;
+        assert_eq!(stdout, b"cat-out");
+        assert_eq!(stderr, b"");
+        assert_eq!(termination, Some(SessionTermination::ExitStatus(0)));
+        let peer = client.sessions.into_inner();
+        assert_eq!(
+            peer.sent_opcodes(),
+            [
+                SSH_MSG_CHANNEL_OPEN,
+                SSH_MSG_CHANNEL_REQUEST,
+                SSH_MSG_CHANNEL_EOF,
+                SSH_MSG_CHANNEL_WINDOW_ADJUST,
+                SSH_MSG_CHANNEL_CLOSE,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_early_output_before_success_fails_closed_without_credit() {
+        // One early chunk already over the cap: no window credit at all.
+        let mut single = client([
+            opened(0, 42),
+            data(0, b"abcd"),
+            success(0),
+            eof(0),
+            close(0),
+        ]);
+        let error = single
+            .exec_with_options(b"cmd", ExecOptions::new().with_max_output_bytes(2))
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::OutputLimitExceeded { limit: 2 }),
+            "{error:?}"
+        );
+        assert_eq!(single.sessions.connection().channel_count(), 0);
+        let peer = single.sessions.into_inner();
+        assert!(
+            !peer.sent_opcodes().contains(&SSH_MSG_CHANNEL_WINDOW_ADJUST),
+            "credit was granted for output over the limit: {:?}",
+            peer.sent_opcodes()
+        );
+
+        // Cumulative: the first early chunk fits and earns credit, the chunk
+        // that crosses the cap does not.
+        let mut cumulative = client([
+            opened(0, 42),
+            data(0, b"ab"),
+            data(0, b"cde"),
+            success(0),
+            eof(0),
+            close(0),
+        ]);
+        let error = cumulative
+            .exec_with_options(b"cmd", ExecOptions::new().with_max_output_bytes(4))
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::OutputLimitExceeded { limit: 4 }),
+            "{error:?}"
+        );
+        let peer = cumulative.sessions.into_inner();
+        let adjusts = count_opcode(&peer.sent_opcodes(), SSH_MSG_CHANNEL_WINDOW_ADJUST);
+        assert_eq!(adjusts, 1, "only the in-limit chunk may earn credit");
+    }
+
+    #[test]
+    fn exec_streaming_streams_early_output_before_success() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut client = client([
+            opened(0, 42),
+            data(0, b"early-out"),
+            extended(0, 1, b"early-err"),
+            success(0),
+            data(0, b"late"),
+            exit_status(0, 0),
+            eof(0),
+            close(0),
+        ]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let termination = client.exec_streaming(b"cmd", &mut stdout, &mut stderr)?;
+        assert_eq!(stdout, b"early-outlate");
+        assert_eq!(stderr, b"early-err");
+        assert_eq!(termination, Some(SessionTermination::ExitStatus(0)));
+        let peer = client.sessions.into_inner();
+        // Credit for both early chunks went out during setup — before the
+        // success was consumed, hence before the local EOF that follows it.
+        assert_eq!(
+            peer.sent_opcodes(),
+            [
+                SSH_MSG_CHANNEL_OPEN,
+                SSH_MSG_CHANNEL_REQUEST,
+                SSH_MSG_CHANNEL_WINDOW_ADJUST,
+                SSH_MSG_CHANNEL_WINDOW_ADJUST,
+                SSH_MSG_CHANNEL_EOF,
+                SSH_MSG_CHANNEL_WINDOW_ADJUST,
+                SSH_MSG_CHANNEL_CLOSE,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn session_stream_early_buffer_is_capped_during_setup() {
+        let mut sessions =
+            ClientSessions::new(Peer::new([opened(0, 42), data(0, b"abcd"), success(0)]));
+        let session = sessions.open_session().expect("open session");
+        match sessions.dispatch_one().expect("open confirmation") {
+            SessionEvent::Opened { session: opened } if opened == session => {}
+            _ => panic!("expected open confirmation"),
+        }
+        let mut state = SessionState::new(session);
+        state.early_bytes = MAX_EARLY_BUFFER_BYTES - 2;
+        let error = await_request_reply(&mut sessions, &mut state, None).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ClientError::OutputLimitExceeded {
+                    limit: MAX_EARLY_BUFFER_BYTES
+                }
+            ),
+            "{error:?}"
+        );
+        let peer = sessions.into_inner();
+        assert!(
+            !peer.sent_opcodes().contains(&SSH_MSG_CHANNEL_WINDOW_ADJUST),
+            "credit was granted past the early-buffer cap"
+        );
+    }
+
+    #[test]
+    fn session_stream_stderr_flood_fails_closed_and_poisons()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut packets = vec![opened(0, 42), success(0)];
+        for _ in 0..300 {
+            packets.push(extended(0, 1, b"x"));
+        }
+        packets.push(close(0));
+        let mut client = client(packets);
+        let mut shell = client.shell()?;
+        let mut buffer = [0u8; 8];
+        let error = shell.read(&mut buffer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error
+                .to_string()
+                .contains("discarded stderr exceeded limit"),
+            "{error}"
+        );
+        // Poisoned: the next read fails the same way without touching the peer.
+        let error = shell.read(&mut buffer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        drop(shell);
+        let peer = client.sessions.into_inner();
+        let adjusts = count_opcode(&peer.sent_opcodes(), SSH_MSG_CHANNEL_WINDOW_ADJUST);
+        assert_eq!(
+            adjusts, MAX_CONSECUTIVE_DISCARDED_STDERR_PACKETS,
+            "credit stopped at the consecutive-stderr cap, got {adjusts}"
+        );
         Ok(())
     }
 

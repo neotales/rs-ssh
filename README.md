@@ -23,9 +23,12 @@ cargo add neotales-ssh
 | `sntrup` | no | `sntrup761x25519-sha512@openssh.com`, after you name it in an explicit `KexInit` |
 | `test-support` | no | Test-only hooks. Never part of the public API or a default build |
 
-Enabling a feature compiles a mechanism in. It never adds that mechanism to a
-default proposal. A connection offers an optional mechanism only after your
-code asks for it.
+Enabling a feature compiles a mechanism in. One default feature is the
+exception: `mldsa` (enabled by default) adds the ML-DSA and composite
+host-key variants to the default host-key proposals. The opt-in features
+(`sntrup`, `legacy-algorithms`, and `compression`) never alter default
+proposals: each still requires explicit runtime opt-in via `KexInit` or
+builder methods before a connection offers that mechanism.
 
 ## What you can do 🔧
 

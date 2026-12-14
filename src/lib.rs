@@ -35,9 +35,13 @@
 //! # Cargo features
 //!
 //! The crate has one required surface, five opt-in capabilities, and one
-//! test-only feature. Every one is additive: enabling a feature compiles a
-//! mechanism in, and no feature changes a default proposal. A connection only
-//! offers an optional mechanism after the caller asks for it.
+//! test-only feature. Enabling a feature compiles a mechanism in. The one
+//! default feature that changes a proposal is `mldsa`: enabled by default, it
+//! adds the ML-DSA and composite host-key variants to the default host-key
+//! proposals. The opt-in features (`sntrup`, `legacy-algorithms` and
+//! `compression`) never alter default proposals; each still requires explicit
+//! runtime opt-in via `KexInit` or builder methods before a connection
+//! offers that mechanism.
 //!
 //! | Feature | Default | What it adds |
 //! | --- | --- | --- |
@@ -103,9 +107,10 @@ pub mod proxy;
 #[path = "recipes.rs"]
 mod recipes_impl;
 pub use recipes_impl::{
-    ClientError, DEFAULT_MAX_EXEC_OUTPUT_BYTES, DEFAULT_MAX_IDENTITY_FILE_BYTES,
-    DEFAULT_MAX_KNOWN_HOSTS_BYTES, ExecOptions, ExecOutput, SessionStream, SessionTermination,
-    SshClient, SshClientBuilder, SshSession,
+    ClientError, DEFAULT_MAX_DISCARDED_STDERR_BYTES, DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+    DEFAULT_MAX_IDENTITY_FILE_BYTES, DEFAULT_MAX_KNOWN_HOSTS_BYTES, ExecOptions, ExecOutput,
+    MAX_EARLY_BUFFER_BYTES, SessionStream, SessionTermination, SshClient, SshClientBuilder,
+    SshSession,
 };
 pub mod rsa_hostkey;
 pub mod scp;
