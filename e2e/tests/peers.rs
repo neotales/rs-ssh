@@ -12,6 +12,7 @@ use neotales_ssh::{
     session::{ClientSessions, OwnedSessionRequest, SessionDecision, SessionEvent, SessionRequest},
 };
 use std::{
+    io::Read,
     net::{SocketAddr, TcpStream},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -167,14 +168,45 @@ async fn testcontainers_openssh() -> Result<(), Error> {
     let address = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
     // Wait for the real listener before retrieving its independently trusted
     // public key through Docker's exec API. Never read a private key.
-    drop(connect(address)?);
-    let mut output = container
-        .exec(ExecCommand::new([
-            "cat",
-            "/config/ssh_host_keys/ssh_host_ed25519_key.pub",
-        ]))
-        .await?;
-    let expected = public_key(&output.stdout_to_vec().await?)?;
+    // `docker-proxy` accepts TCP connections before s6 finishes generating
+    // host keys and launching `sshd`, so neither a successful connect nor a
+    // single `cat` proves readiness: poll both under one 30-second deadline.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let expected: Ed25519PublicKey = loop {
+        let attempt: Result<Ed25519PublicKey, Error> = async {
+            let mut output = container
+                .exec(ExecCommand::new([
+                    "cat",
+                    "/config/ssh_host_keys/ssh_host_ed25519_key.pub",
+                ]))
+                .await?;
+            public_key(&output.stdout_to_vec().await?)
+        }
+        .await;
+        match attempt {
+            Ok(key) => break key,
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    loop {
+        let attempt = (|| -> Result<(), Error> {
+            let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+            stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+            let mut banner = [0u8; 4];
+            stream.read_exact(&mut banner)?;
+            if banner == *b"SSH-" {
+                Ok(())
+            } else {
+                Err(format!("unexpected SSH identification banner: {banner:?}").into())
+            }
+        })();
+        match attempt {
+            Ok(()) => break,
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
     cases(address, expected, "ssh-e2e")?;
     Ok(())
 }
@@ -1117,7 +1149,7 @@ fn native_openssh_mldsa44_ed25519_pq() -> Result<(), Error> {
     ) else {
         if peer_required() || pq_required() {
             return Err(
-                "NEOTALES_SSH_E2E_REQUIRE_DOCKER=1 but sshd, ssh-keygen, ssh, ssh-agent or ssh-add is missing"
+                "NEOTALES_SSH_E2E_REQUIRE_DOCKER=1 or NEOTALES_SSH_E2E_REQUIRE_PQ=1 but sshd, ssh-keygen, ssh, ssh-agent or ssh-add is missing"
                     .into(),
             );
         }
