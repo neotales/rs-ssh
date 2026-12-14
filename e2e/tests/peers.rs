@@ -46,6 +46,7 @@ fn peer_required() -> bool {
 /// Ubuntu CI (`NEOTALES_SSH_E2E_REQUIRE_DOCKER=1`, OpenSSH 10.2p1) cannot
 /// run it, so that gate alone must not fail the lane; a runner with
 /// OpenSSH >= 10.6 opts in with `NEOTALES_SSH_E2E_REQUIRE_PQ=1`.
+#[cfg(unix)]
 fn pq_required() -> bool {
     std::env::var("NEOTALES_SSH_E2E_REQUIRE_PQ").as_deref() == Ok("1")
 }
@@ -53,6 +54,7 @@ fn pq_required() -> bool {
 /// Returns the installed `ssh -V` version text for diagnostics. OpenSSH
 /// prints it to stderr and exits non-successfully, so both streams are
 /// consulted and a failed invocation degrades to `"unknown"`.
+#[cfg(unix)]
 fn ssh_version(ssh: &std::path::Path) -> String {
     match Command::new(ssh).arg("-V").output() {
         Ok(output) => {

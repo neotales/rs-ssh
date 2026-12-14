@@ -300,7 +300,7 @@ fn nofollow_nonblock_flags() -> i32 {
     } else if cfg!(target_os = "haiku") {
         0x0008_0000 | 0x0000_0080
     } else if cfg!(target_os = "nto") {
-        0o010000 | 0o000200
+        0o010_000 | 0o000_200
     } else {
         0
     }
