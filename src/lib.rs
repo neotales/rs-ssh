@@ -37,8 +37,10 @@
 //! The crate has one required surface, five opt-in capabilities, and one
 //! test-only feature. Enabling a feature compiles a mechanism in. The one
 //! default feature that changes a proposal is `mldsa`: enabled by default, it
-//! adds the ML-DSA and composite host-key variants to the default host-key
-//! proposals. The opt-in features (`sntrup`, `legacy-algorithms` and
+//! adds the composite ML-DSA host keys (`ssh-mldsa44-ed25519`,
+//! `ssh-mldsa87-p384`) to the default host-key proposals, while pure ML-DSA
+//! (`ssh-mldsa-44`, `ssh-mldsa-65`, `ssh-mldsa-87`) remains explicitly
+//! opt-in. The opt-in features (`sntrup`, `legacy-algorithms` and
 //! `compression`) never alter default proposals; each still requires explicit
 //! runtime opt-in via `KexInit` or builder methods before a connection
 //! offers that mechanism.
@@ -109,8 +111,8 @@ mod recipes_impl;
 pub use recipes_impl::{
     ClientError, DEFAULT_MAX_DISCARDED_STDERR_BYTES, DEFAULT_MAX_EXEC_OUTPUT_BYTES,
     DEFAULT_MAX_IDENTITY_FILE_BYTES, DEFAULT_MAX_KNOWN_HOSTS_BYTES, ExecOptions, ExecOutput,
-    MAX_EARLY_BUFFER_BYTES, SessionStream, SessionTermination, SshClient, SshClientBuilder,
-    SshSession,
+    MAX_EARLY_BUFFER_BYTES, MAX_EARLY_BUFFER_PACKETS, SessionStream, SessionTermination, SshClient,
+    SshClientBuilder, SshSession,
 };
 pub mod rsa_hostkey;
 pub mod scp;

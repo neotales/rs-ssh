@@ -1771,16 +1771,27 @@ where
     ///
     /// One retained in-flight packet is popped without touching the stream,
     /// or exactly one packet is read from it. A packet the transport handles
-    /// itself — a `SSH_MSG_PING` (answered with its PONG before returning),
-    /// an `SSH_MSG_EXT_INFO` in its window, or one step of a peer-initiated
-    /// rekey — is consumed and reported as `Ok(None)` instead of looping
-    /// into a second read. Any other authenticated payload is returned as
-    /// `Ok(Some(payload))` with its sequence number committed exactly once.
+    /// itself — a `SSH_MSG_PING` (answered with its PONG before returning)
+    /// or an `SSH_MSG_EXT_INFO` in its window — is consumed and reported as
+    /// `Ok(None)` instead of looping into a second read. Any other
+    /// authenticated payload is returned as `Ok(Some(payload))` with its
+    /// sequence number committed exactly once.
     ///
-    /// While a rekey is active, one call advances that rekey by one bounded
-    /// step and returns `Ok(None)`; call again to continue it. Retained
-    /// in-flight packets are delivered, in arrival order, only once no
-    /// rekey is active.
+    /// A step that reads an inbound `SSH_MSG_KEXINIT` completes the whole
+    /// peer-initiated exchange (this side's KEXINIT and method reply, then
+    /// both NEWKEYS boundaries) before returning `Ok(None)`, so the caller
+    /// is never handed back mid-rekey with `write_payload` unavailable.
+    /// Only the exchange's own packets are consumed: reading stops at the
+    /// exchange boundary and the application packet behind it is left for
+    /// the next call. If a nonblocking stream would block part-way through
+    /// the exchange, the error propagates instead and the exchange stays
+    /// active for the next call.
+    ///
+    /// While a rekey is already active on entry (one this side began, or
+    /// one whose completion blocked), one call advances that rekey by one
+    /// bounded step and returns `Ok(None)`; call again to continue it.
+    /// Retained in-flight packets are delivered, in arrival order, only
+    /// once no rekey is active.
     ///
     /// # Errors
     ///
@@ -1887,14 +1898,22 @@ where
                 // authentication boundary that is now behind us.
                 self.ext_info = ExtensionState::Complete;
                 self.dispatch_peer_rekey(&payload, sequence)?;
-                if single_packet {
-                    // The exchange is open; the next step advances it by one
-                    // packet. Reading the application packet behind the
-                    // exchange in this call would be a second read.
-                    return Ok(None);
-                }
+                // Complete the peer-initiated exchange before reporting this
+                // step. Returning `Ok(None)` with the exchange still open
+                // would hand the caller back while `write_payload` refuses
+                // application data, so a multiplexing caller polling another
+                // I/O source (a TCP tunnel) between steps could read bytes
+                // it then cannot send. Driving to completion here consumes
+                // only this exchange's own packets — never the application
+                // packet behind it — so the ping/ignorable single-packet
+                // guarantee above is unchanged. A `WouldBlock` part-way
+                // propagates as an error with the exchange still active;
+                // only a completed exchange reports `Ok(None)`.
                 while self.rekey.is_some() {
                     self.advance_rekey()?;
+                }
+                if single_packet {
+                    return Ok(None);
                 }
                 continue;
             }

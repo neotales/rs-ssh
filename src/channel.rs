@@ -503,6 +503,20 @@ pub trait ChannelTransport {
     fn read_channel_payload_step(&mut self) -> Result<Option<Vec<u8>>, ChannelTransportError> {
         self.read_channel_payload().map(Some)
     }
+
+    /// Returns whether a post-establishment rekey currently refuses
+    /// application writes.
+    ///
+    /// A caller multiplexing this transport with another I/O source (a TCP
+    /// tunnel forwarding socket bytes into the channel) consults this
+    /// before reading bytes it would immediately have to write: bytes read
+    /// from the other source during a rekey cannot be sent yet and, if the
+    /// read already consumed them, would be lost when the write refuses.
+    /// The default is `false` for transports with no rekey state.
+    #[must_use]
+    fn rekey_active(&self) -> bool {
+        false
+    }
 }
 
 impl<S> ChannelTransport for ClientTransport<S>
@@ -522,6 +536,10 @@ where
         self.read_payload_step()
             .map_err(ChannelTransportError::from)
     }
+
+    fn rekey_active(&self) -> bool {
+        self.rekey_active()
+    }
 }
 
 impl<S> ChannelTransport for ServerTransport<S>
@@ -540,6 +558,10 @@ where
     fn read_channel_payload_step(&mut self) -> Result<Option<Vec<u8>>, ChannelTransportError> {
         self.read_payload_step()
             .map_err(ChannelTransportError::from)
+    }
+
+    fn rekey_active(&self) -> bool {
+        self.rekey_active()
     }
 }
 

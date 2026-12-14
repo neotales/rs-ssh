@@ -495,7 +495,16 @@ impl TcpTunnel {
             return Ok(());
         };
         let mut stream = &socket.stream;
-        if !self.pending.is_empty() {
+        // While a rekey refuses application writes, leave buffered bytes and
+        // socket bytes where they are: granting window credit below writes
+        // to SSH, and TCP bytes read now could not be sent yet — they would
+        // be consumed from the socket and then dropped when the SSH write
+        // refuses. `read_payload_step` completes a peer-initiated rekey
+        // before reporting its step, so this only covers a rekey that is
+        // active on entry or blocked part-way on a nonblocking stream; the
+        // next poll after the exchange completes resumes both directions.
+        let rekey_active = connection.transport().rekey_active();
+        if !rekey_active && !self.pending.is_empty() {
             match stream.write(self.pending.as_slices().0) {
                 Ok(0) => {
                     return Err(io::Error::new(
@@ -541,7 +550,7 @@ impl TcpTunnel {
             return Ok(());
         };
         if state.remote_close_received() {
-            if self.pending.is_empty() {
+            if self.pending.is_empty() && !rekey_active {
                 if !state.local_close_sent() {
                     connection.send_close(self.channel).map_err(channel_error)?;
                 }
@@ -552,7 +561,7 @@ impl TcpTunnel {
         if state.remote_id().is_none() || state.local_close_sent() {
             return Ok(());
         }
-        if !state.local_eof_sent() && state.remote_window() > 0 {
+        if !rekey_active && !state.local_eof_sent() && state.remote_window() > 0 {
             let mut buffer = [0; PACKET as usize];
             let limit = buffer
                 .len()
@@ -573,7 +582,8 @@ impl TcpTunnel {
                 Err(error) => return Err(error),
             }
         }
-        if self.receive == Receive::Shutdown
+        if !rekey_active
+            && self.receive == Receive::Shutdown
             && connection
                 .channel(self.channel)
                 .is_some_and(|state| state.local_eof_sent())

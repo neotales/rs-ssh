@@ -87,6 +87,16 @@ const STDERR_EXTENDED_DATA_CODE: u32 = 1;
 /// fails closed before any window credit is replenished for it.
 pub const MAX_EARLY_BUFFER_BYTES: usize = 1024 * 1024;
 
+/// The most early output chunks buffered for a [`SessionStream`] path while
+/// setup waits for the request reply.
+///
+/// The byte cap alone does not bound the queue: a peer sending empty or
+/// one-byte chunks stays far under [`MAX_EARLY_BUFFER_BYTES`] while growing
+/// the entry count without limit. This cap bounds the queue entries
+/// themselves; setup output beyond it fails closed before any window credit
+/// is replenished for it.
+pub const MAX_EARLY_BUFFER_PACKETS: usize = 256;
+
 /// The most `stderr` one [`SessionStream`] discards over its lifetime.
 ///
 /// `shell`, `upload`, `download` and `sftp` streams have no `stderr` sink,
@@ -1800,8 +1810,11 @@ fn send_local_eof<T: ChannelTransport>(
 /// and window credit is granted only after that delivery succeeds, so an
 /// over-limit chunk fails closed with no credit. Without a sink (the
 /// `SessionStream` setups), chunks are buffered in `state.early` under the
-/// [`MAX_EARLY_BUFFER_BYTES`] cap and likewise earn no credit here; the
-/// stream grants credit when it later consumes them.
+/// [`MAX_EARLY_BUFFER_BYTES`] byte cap and the
+/// [`MAX_EARLY_BUFFER_PACKETS`] entry cap — the entry cap is what stops a
+/// flood of empty or tiny chunks growing the queue past the byte cap — and
+/// likewise earn no credit here; the stream grants credit when it later
+/// consumes them.
 fn await_request_reply<T: ChannelTransport>(
     sessions: &mut ClientSessions<T>,
     state: &mut SessionState,
@@ -1821,6 +1834,11 @@ fn await_request_reply<T: ChannelTransport>(
                     deliver_chunk(sink, data_type_code, &data)?;
                     grant_credit(sessions, state, data.len())?;
                 } else {
+                    if state.early.len() >= MAX_EARLY_BUFFER_PACKETS {
+                        return Err(ClientError::OutputLimitExceeded {
+                            limit: MAX_EARLY_BUFFER_PACKETS,
+                        });
+                    }
                     let total = state.early_bytes.saturating_add(data.len());
                     if total > MAX_EARLY_BUFFER_BYTES {
                         return Err(ClientError::OutputLimitExceeded {
@@ -2783,6 +2801,42 @@ mod tests {
         assert!(
             !peer.sent_opcodes().contains(&SSH_MSG_CHANNEL_WINDOW_ADJUST),
             "credit was granted past the early-buffer cap"
+        );
+    }
+
+    #[test]
+    fn session_stream_early_buffer_packet_count_is_capped_during_setup() {
+        // One-byte chunks stay far under the byte cap, so only the entry
+        // cap can stop the queue growing: the chunk past
+        // `MAX_EARLY_BUFFER_PACKETS` fails closed, the queue holds exactly
+        // the cap, and no credit was granted for any of it.
+        let mut packets = vec![opened(0, 42)];
+        for _ in 0..=MAX_EARLY_BUFFER_PACKETS {
+            packets.push(data(0, b"x"));
+        }
+        packets.push(success(0));
+        let mut sessions = ClientSessions::new(Peer::new(packets));
+        let session = sessions.open_session().expect("open session");
+        match sessions.dispatch_one().expect("open confirmation") {
+            SessionEvent::Opened { session: opened } if opened == session => {}
+            _ => panic!("expected open confirmation"),
+        }
+        let mut state = SessionState::new(session);
+        let error = await_request_reply(&mut sessions, &mut state, None).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ClientError::OutputLimitExceeded {
+                    limit: MAX_EARLY_BUFFER_PACKETS
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(state.early.len(), MAX_EARLY_BUFFER_PACKETS);
+        let peer = sessions.into_inner();
+        assert!(
+            !peer.sent_opcodes().contains(&SSH_MSG_CHANNEL_WINDOW_ADJUST),
+            "credit was granted past the early-buffer packet cap"
         );
     }
 

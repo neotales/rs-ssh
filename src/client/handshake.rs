@@ -680,12 +680,14 @@ impl ClientConfig {
         // ML-DSA composite certificate names are advertised only when the
         // `mldsa` feature is compiled in; without it this client cannot
         // verify such a host key, so it must never offer the names.
-        let mut cert_algs = vec![neotales_ssh::cert::SSH_ED25519_CERT_V01];
-        #[cfg(feature = "mldsa")]
-        cert_algs.push(neotales_ssh::cert::SSH_MLDSA87_P384_CERT);
-        #[cfg(feature = "mldsa")]
-        cert_algs.push(neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT);
-        for cert_alg in cert_algs {
+        let cert_algs: &[&str] = &[
+            neotales_ssh::cert::SSH_ED25519_CERT_V01,
+            #[cfg(feature = "mldsa")]
+            neotales_ssh::cert::SSH_MLDSA87_P384_CERT,
+            #[cfg(feature = "mldsa")]
+            neotales_ssh::cert::SSH_MLDSA44_ED25519_CERT,
+        ];
+        for &cert_alg in cert_algs {
             if !config
                 .kexinit
                 .server_host_key_algorithms

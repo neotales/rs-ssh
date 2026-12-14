@@ -24,8 +24,10 @@ cargo add neotales-ssh
 | `test-support` | no | Test-only hooks. Never part of the public API or a default build |
 
 Enabling a feature compiles a mechanism in. One default feature is the
-exception: `mldsa` (enabled by default) adds the ML-DSA and composite
-host-key variants to the default host-key proposals. The opt-in features
+exception: `mldsa` (enabled by default) adds the composite ML-DSA host keys
+(`ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`) to the default host-key
+proposals, while pure ML-DSA (`ssh-mldsa-44`, `ssh-mldsa-65`,
+`ssh-mldsa-87`) remains explicitly opt-in. The opt-in features
 (`sntrup`, `legacy-algorithms`, and `compression`) never alter default
 proposals: each still requires explicit runtime opt-in via `KexInit` or
 builder methods before a connection offers that mechanism.

@@ -1903,8 +1903,8 @@ where
 
     /// Returns whether a post-establishment rekey is active.
     #[must_use]
-    pub const fn rekey_active(&self) -> bool {
-        self.sequence.rekey_active()
+    pub fn rekey_active(&self) -> bool {
+        self.rekey.is_some() || self.sequence.rekey_active()
     }
 
     /// Returns the current post-establishment rekey phase.
@@ -2233,13 +2233,25 @@ where
     /// A retained inbound payload is delivered without touching the stream,
     /// or exactly one packet is read from it. A packet the transport handles
     /// itself — a discarded wrong-guess packet, a `SSH_MSG_PING` outside a
-    /// rekey (answered with its PONG before returning), a transport-generic
-    /// packet or ping dropped inside a rekey, or one rekey step — is
+    /// rekey (answered with its PONG before returning), or a
+    /// transport-generic packet or ping dropped inside a rekey — is
     /// consumed and reported as `Ok(None)` instead of looping into a second
-    /// read. While a rekey is active, one call therefore consumes at most
-    /// one rekey packet; call again to continue the exchange. Any other
-    /// packet, including a keepalive PONG, which this transport surfaces to
-    /// its caller, is returned as `Ok(Some(payload))`.
+    /// read. Any other packet, including a keepalive PONG, which this
+    /// transport surfaces to its caller, is returned as
+    /// `Ok(Some(payload))`.
+    ///
+    /// A step that reads an inbound `SSH_MSG_KEXINIT` completes the whole
+    /// peer-initiated exchange (both KEXINITs, the method reply, and both
+    /// NEWKEYS boundaries) before returning `Ok(None)`, so the caller is
+    /// never handed back mid-rekey with `write_payload` unavailable. Only
+    /// the exchange's own packets are consumed: reading stops at the
+    /// exchange boundary and the application packet behind it is left for
+    /// the next call; a keepalive PONG arriving inside the exchange is
+    /// retained and surfaced by the next call. If a nonblocking stream
+    /// would block part-way through the exchange, the error propagates
+    /// instead and the exchange stays active for the next call. While a
+    /// rekey is already active on entry, one call consumes at most one
+    /// rekey packet; call again to continue the exchange.
     ///
     /// # Errors
     ///
@@ -2634,8 +2646,17 @@ where
         if !self.established {
             return Err(ServerTransportError::NotEstablished);
         }
+        // Set when this single-packet call reads a KEXINIT: the exchange it
+        // opened is then driven to completion inside the call (see the
+        // KEXINIT branch) instead of returning after its first packet.
+        let mut complete_rekey_in_step = false;
         loop {
-            if let Some(result) = self.take_retained_inbound_payload(allow_application) {
+            if complete_rekey_in_step && self.rekey.is_none() {
+                return Ok(None);
+            }
+            if !complete_rekey_in_step
+                && let Some(result) = self.take_retained_inbound_payload(allow_application)
+            {
                 return result.map(Some);
             }
             // A queued transport PONG is flushed by the first read after the ping
@@ -2657,7 +2678,7 @@ where
             if self.rekey.is_some() {
                 match self.resume_pending_rekey_write() {
                     Ok(true) => {
-                        if single_packet {
+                        if single_packet && !complete_rekey_in_step {
                             return Ok(None);
                         }
                         continue;
@@ -2698,7 +2719,7 @@ where
             // any type-based branch, keeps generic, extension and method
             // messages from bypassing that obligation.
             if self.discard_wrong_guess_packet(message_type)? {
-                if single_packet {
+                if single_packet && !complete_rekey_in_step {
                     return Ok(None);
                 }
                 continue;
@@ -2736,6 +2757,20 @@ where
             // in-flight window, and while an exchange is open, which is also
             // how OpenSSH's implicit handler treats it at any point of a KEX.
             if message_type == neotales_ssh::keepalive::SSH_MSG_PONG {
+                if complete_rekey_in_step {
+                    // Completing the exchange inside this step outranks
+                    // surfacing the PONG now: validate it, retain it
+                    // uncommitted for the next call, and keep driving the
+                    // exchange. The loop head stops at the NEWKEYS boundary
+                    // before the retained packet is delivered.
+                    if let Err(error) = neotales_ssh::keepalive::TransportPing::decode(&payload) {
+                        let error = ServerTransportError::Transport(TransportError::Wire(error));
+                        return Err(self.fail_rekey_closed(error));
+                    }
+                    self.retained_inbound_payload =
+                        Some(PlaintextBytes::new(PlaintextSlot::RetainedInbound, payload));
+                    continue;
+                }
                 return self.accept_pong(payload).map(Some);
             }
             if message_type == SSH_MSG_KEXINIT {
@@ -2745,7 +2780,16 @@ where
                     Err(error) => return Err(self.fail_rekey_closed(error)),
                 }
                 if single_packet {
-                    return Ok(None);
+                    // Drive the exchange this KEXINIT opened to completion
+                    // before reporting the step: returning `Ok(None)` with
+                    // it still open would hand the caller back while
+                    // `write_payload` refuses application data, so a
+                    // multiplexing caller polling another I/O source (a TCP
+                    // tunnel) between steps could read bytes it then cannot
+                    // send. The loop keeps consuming only this exchange's
+                    // packets and stops at its boundary; a `WouldBlock`
+                    // part-way propagates as an error instead.
+                    complete_rekey_in_step = true;
                 }
                 continue;
             }
@@ -2755,7 +2799,7 @@ where
                     Err(error) if is_would_block_error(&error) => return Err(error),
                     Err(error) => return Err(self.fail_rekey_closed(error)),
                 }
-                if single_packet {
+                if single_packet && !complete_rekey_in_step {
                     return Ok(None);
                 }
                 continue;

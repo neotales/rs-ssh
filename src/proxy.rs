@@ -540,6 +540,10 @@ impl ChannelTransport for OwnedChannelTransport<'_> {
     fn read_channel_payload_step(&mut self) -> Result<Option<Vec<u8>>, ChannelTransportError> {
         self.inner.read_channel_payload_step()
     }
+
+    fn rekey_active(&self) -> bool {
+        self.inner.rekey_active()
+    }
 }
 
 type HopChannels<'stream> = ClientDirectTcpip<OwnedChannelTransport<'stream>>;
